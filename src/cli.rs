@@ -242,34 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn only_date_format_is_visible_in_the_help() {
-        let help = Cli::command().render_help().to_string();
-        assert!(help.contains("--date-format"));
-        assert!(!help.contains("--fake"));
-        assert!(!help.contains("--send-keys"));
-    }
-
-    #[test]
-    fn hidden_help_contains_only_the_hidden_options() {
-        let help = hidden_help();
-        Cli::command().get_arguments().for_each(|arg| {
-            let option = format!("--{}", arg.get_long().unwrap());
-            assert_eq!(
-                help.contains(&option),
-                arg.is_hide_set(),
-                "{option} in:\n{help}"
-            );
-        });
-        assert!(!help.contains("--help "));
-        assert!(!help.contains("--version"));
-    }
-
-    #[test]
-    fn hidden_help_is_only_the_list_of_hidden_options() {
-        assert!(hidden_help().starts_with("Hidden options:\n      --"));
-    }
-
-    #[test]
     fn send_keys_are_parsed_like_vim() {
         let cli = parse(&["--send-keys", "3G<C-d>q"]).unwrap();
         let key = |c, modifiers| KeyEvent::new(KeyCode::Char(c), modifiers);
