@@ -1,11 +1,31 @@
 //! The styles used by the rendering, for each colorscheme.
 
+use clap::ColorChoice;
 use ratatui::style::Color;
 use ratatui::style::Style;
 use terminal_colorsaurus::QueryOptions;
 use terminal_colorsaurus::ThemeMode;
 
 use crate::config::Colorscheme;
+
+/// Whether the environment allows colors with `--color=auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorEnvironment {
+    Allowed,
+    /// `NO_COLOR` is set and not empty, or `TERM` is `dumb`, or unset outside of Windows.
+    Disabled,
+}
+
+impl ColorEnvironment {
+    /// Reads the environment.
+    pub fn current() -> Self {
+        if anstyle_query::no_color() || !anstyle_query::term_supports_color() {
+            Self::Disabled
+        } else {
+            Self::Allowed
+        }
+    }
+}
 
 /// The background color of the terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +204,7 @@ impl Theme {
 
     /// The theme of `colorscheme`, or if it is unset, the one matching the background of the
     /// terminal returned by `detect` (dark if it cannot be detected).
-    pub fn choose(
+    fn from_colorscheme(
         colorscheme: Option<Colorscheme>,
         detect: impl FnOnce() -> Option<Background>,
     ) -> Self {
@@ -196,6 +216,25 @@ impl Theme {
                 Some(Background::Light) => Self::light(),
                 Some(Background::Dark) | None => Self::dark(),
             },
+        }
+    }
+
+    /// The theme for `--color=color_mode`:
+    /// - monochrome if `color_mode` is `never`, or `auto` with a `Disabled` `environment`
+    /// - otherwise [`from_colorscheme()`](Self::from_colorscheme)
+    pub fn from_color_mode_and_colorscheme(
+        color_mode: ColorChoice,
+        environment: ColorEnvironment,
+        colorscheme: Option<Colorscheme>,
+        detect: impl FnOnce() -> Option<Background>,
+    ) -> Self {
+        match (color_mode, environment) {
+            (ColorChoice::Never, _) | (ColorChoice::Auto, ColorEnvironment::Disabled) => {
+                Self::monochrome()
+            }
+            (ColorChoice::Auto, ColorEnvironment::Allowed) | (ColorChoice::Always, _) => {
+                Self::from_colorscheme(colorscheme, detect)
+            }
         }
     }
 }
@@ -212,6 +251,9 @@ pub fn detect() -> Option<Background> {
 mod tests {
     use super::*;
 
+    /// Differs from monochrome and from the dark theme used when the background is undetected.
+    const COLORED: Option<Colorscheme> = Some(Colorscheme::Light);
+
     #[test]
     fn shades_are_lighter_or_darker_by_the_same_step_on_each_channel() {
         let color = Color::Rgb(0x10, 0x80, 0xf0);
@@ -222,17 +264,22 @@ mod tests {
 
     #[test]
     fn colorscheme_is_used_without_detecting_the_background() {
-        let undetected = || -> Option<Background> { panic!("the background is detected") };
         assert_eq!(
-            Theme::choose(Some(Colorscheme::Light), undetected),
+            Theme::from_colorscheme(Some(Colorscheme::Light), || panic!(
+                "the background is detected"
+            )),
             Theme::light()
         );
         assert_eq!(
-            Theme::choose(Some(Colorscheme::Dark), undetected),
+            Theme::from_colorscheme(Some(Colorscheme::Dark), || panic!(
+                "the background is detected"
+            )),
             Theme::dark()
         );
         assert_eq!(
-            Theme::choose(Some(Colorscheme::Monochrome), undetected),
+            Theme::from_colorscheme(Some(Colorscheme::Monochrome), || panic!(
+                "the background is detected"
+            )),
             Theme::monochrome()
         );
     }
@@ -240,17 +287,90 @@ mod tests {
     #[test]
     fn unset_colorscheme_uses_the_background_of_the_terminal() {
         assert_eq!(
-            Theme::choose(None, || Some(Background::Light)),
+            Theme::from_colorscheme(None, || Some(Background::Light)),
             Theme::light()
         );
         assert_eq!(
-            Theme::choose(None, || Some(Background::Dark)),
+            Theme::from_colorscheme(None, || Some(Background::Dark)),
             Theme::dark()
         );
     }
 
     #[test]
     fn theme_is_dark_if_the_background_cannot_be_detected() {
-        assert_eq!(Theme::choose(None, || None), Theme::dark());
+        assert_eq!(Theme::from_colorscheme(None, || None), Theme::dark());
+    }
+
+    #[test]
+    fn never_color_is_monochrome_whatever_the_colorscheme() {
+        [
+            None,
+            Some(Colorscheme::Light),
+            Some(Colorscheme::Dark),
+            Some(Colorscheme::Monochrome),
+        ]
+        .into_iter()
+        .for_each(|colorscheme| {
+            assert_eq!(
+                Theme::from_color_mode_and_colorscheme(
+                    ColorChoice::Never,
+                    ColorEnvironment::Allowed,
+                    colorscheme,
+                    || panic!("the background is detected")
+                ),
+                Theme::monochrome(),
+                "{colorscheme:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn auto_color_uses_the_colorscheme_and_the_background_of_the_terminal() {
+        let allowed = ColorEnvironment::Allowed;
+        assert_eq!(
+            Theme::from_color_mode_and_colorscheme(ColorChoice::Auto, allowed, COLORED, || panic!(
+                "the background is detected"
+            )),
+            Theme::light()
+        );
+        assert_eq!(
+            Theme::from_color_mode_and_colorscheme(ColorChoice::Auto, allowed, None, || Some(
+                Background::Light
+            )),
+            Theme::light()
+        );
+    }
+
+    #[test]
+    fn auto_color_is_monochrome_if_the_environment_disables_the_colors() {
+        assert_eq!(
+            Theme::from_color_mode_and_colorscheme(
+                ColorChoice::Auto,
+                ColorEnvironment::Disabled,
+                COLORED,
+                || panic!("the background is detected")
+            ),
+            Theme::monochrome()
+        );
+    }
+
+    #[test]
+    fn always_color_ignores_the_environment() {
+        let disabled = ColorEnvironment::Disabled;
+        assert_eq!(
+            Theme::from_color_mode_and_colorscheme(
+                ColorChoice::Always,
+                disabled,
+                COLORED,
+                || panic!("the background is detected")
+            ),
+            Theme::light()
+        );
+        assert_eq!(
+            Theme::from_color_mode_and_colorscheme(ColorChoice::Always, disabled, None, || Some(
+                Background::Light
+            )),
+            Theme::light()
+        );
     }
 }

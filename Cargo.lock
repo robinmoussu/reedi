@@ -2710,6 +2710,7 @@ dependencies = [
 name = "reedi"
 version = "0.0.14"
 dependencies = [
+ "anstyle-query",
  "clap",
  "compact_str",
  "divan",

@@ -19,6 +19,7 @@ use reedi::git;
 use reedi::log;
 use reedi::settings::Settings;
 use reedi::theme;
+use reedi::theme::ColorEnvironment;
 use reedi::theme::Theme;
 use reedi_gix_compat::locale::Locale;
 
@@ -68,8 +69,8 @@ type UnknownSettings = (PathBuf, Vec<UnknownSetting>);
 /// The settings, read from the command line and the config file, and the path and unrecognized
 /// settings of the config file, if there are any.
 ///
-/// If the colorscheme is unset, the background of the terminal is detected, before entering the
-/// alternate screen.
+/// If neither `--color` nor the environment disables colors and the colorscheme is unset, the
+/// terminal background is detected before entering the alternate screen.
 ///
 /// Fails if the config file cannot be used.
 fn settings(cli: &Cli) -> Result<(Settings, Option<UnknownSettings>), Box<dyn Error>> {
@@ -77,7 +78,12 @@ fn settings(cli: &Cli) -> Result<(Settings, Option<UnknownSettings>), Box<dyn Er
         .ok_or("cannot locate the config file: no $XDG_CONFIG_HOME nor home directory")?;
     let file = config::read(&path)?;
     let settings = Settings {
-        theme: Theme::choose(file.config.colorscheme, theme::detect),
+        theme: Theme::from_color_mode_and_colorscheme(
+            cli.color_mode,
+            ColorEnvironment::current(),
+            file.config.colorscheme,
+            theme::detect,
+        ),
         dates: dates(cli)?,
     };
     let unknown_settings = if file.unknown_settings.is_empty() {

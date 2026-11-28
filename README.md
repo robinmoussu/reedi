@@ -425,6 +425,11 @@ Settings
 - embedded editor style can be set to vim (default) / emacs / CUA / helix
 - tab width is 4 spaces by default
 - theme has light, dark, and monochrome variant (terminal theme by default, dark otherwise)
+- `--color` (default `auto`):
+    - `never`: monochrome theme
+    - `auto`: monochrome theme if `NO_COLOR` is set and not empty, or `TERM` is `dumb` (or unset,
+      except on Windows)
+    - `always`: ignores `NO_COLOR` and `TERM`
 - each invisible character replacements can be configured. Default:
     - tab: `⇥`, followed by spaces up to the next tab stop
     - space, when trailing or before a wrapping break: `∙`

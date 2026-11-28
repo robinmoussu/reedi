@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::ArgGroup;
+use clap::ColorChoice;
 use clap::CommandFactory;
 use clap::Parser;
 use jiff::Timestamp;
@@ -45,6 +46,9 @@ pub struct Cli {
     /// setting, then to `human`.
     #[arg(long)]
     pub date_format: Option<DateFormat>,
+    /// When to use colors.
+    #[arg(long = "color", value_name = "WHEN", default_value_t, value_enum)]
+    pub color_mode: ColorChoice,
     /// Keys pressed once the rows are displayed, before those of the terminal, in Vim's key
     /// notation (`3jG<C-d>q`).
     #[arg(long, hide = true)]
@@ -186,6 +190,25 @@ mod tests {
         assert_eq!(cli.send_keys, None);
         assert_eq!(cli.timing, None);
         assert!(!cli.draw_every_key);
+    }
+
+    #[test]
+    fn color_is_auto_by_default() {
+        assert_eq!(parse(&[]).unwrap().color_mode, ColorChoice::Auto);
+    }
+
+    #[test]
+    fn color_is_never_auto_or_always() {
+        let color_mode = |value| parse(&["--color", value]).unwrap().color_mode;
+        assert_eq!(color_mode("never"), ColorChoice::Never);
+        assert_eq!(color_mode("auto"), ColorChoice::Auto);
+        assert_eq!(color_mode("always"), ColorChoice::Always);
+    }
+
+    #[test]
+    fn invalid_color_is_an_error() {
+        let error = parse(&["--color", "sometimes"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidValue);
     }
 
     #[test]

@@ -590,6 +590,12 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
    default background gets the cursor background; in the monochrome theme, only the characters that
    are not inverted are inverted
 
+ - [x] add a visible `--color` option (default `auto`):
+   - `never`: monochrome theme, no background detection
+   - `auto`: monochrome theme if `NO_COLOR` is set and not empty, or `TERM` is `dumb` (or unset,
+     except on Windows)
+   - `always`: ignores `NO_COLOR` and `TERM`
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain
