@@ -604,6 +604,8 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] `d`/`u` move the screen `max(1, rounddown((height - 2) / 2))` rows instead of
    `height / 2`, so that `dd`/`uu` display every row
 
+ - [x] implement `pagedown`/`pageup` and `ctrl+f`/`ctrl+b`
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain

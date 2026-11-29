@@ -70,6 +70,10 @@ enum Action {
     HalfPageDown,
     /// `u` or `ctrl+u`.
     HalfPageUp,
+    /// `pagedown` or `ctrl+f`.
+    PageDown,
+    /// `pageup` or `ctrl+b`.
+    PageUp,
     /// `g`.
     First,
     /// `G`.
@@ -150,6 +154,16 @@ fn half_page_len(height: usize) -> usize {
     (height.saturating_sub(view::STICKY_HEADER_MAX_HIDDEN_ROWS_COUNT) / 2).max(1)
 }
 
+/// Number of rows `pagedown`/`pageup` move the screen, `height` rows tall: as many as `dd`/`uu`,
+/// or as `d`/`u` on a 1-row screen, where `dd`/`uu` would skip rows.
+fn page_len(height: usize) -> usize {
+    if height <= 1 {
+        half_page_len(height)
+    } else {
+        2 * half_page_len(height)
+    }
+}
+
 /// Apply the movement `action`, repeated `count` times (or the number it is given, for `First`
 /// and `Last`), to `viewport` on the `rows`, displayed on a screen `height` rows tall (without
 /// the status bar). Other actions do nothing.
@@ -177,6 +191,10 @@ fn navigate(
         Action::HalfPageUp => {
             viewport.scroll_up(half_page_len(height).saturating_mul(repeat_count))
         }
+        Action::PageDown => {
+            viewport.scroll_down(page_len(height).saturating_mul(repeat_count), len, height);
+        }
+        Action::PageUp => viewport.scroll_up(page_len(height).saturating_mul(repeat_count)),
         Action::First => viewport.jump(repeat_count.saturating_sub(1), len, height),
         Action::Last => {
             let row_index = count.map_or(len.saturating_sub(1), |row_number| {
@@ -749,6 +767,12 @@ fn action(event: &Event) -> Option<Action> {
         }
         (KeyCode::Char('u'), KeyModifiers::NONE | KeyModifiers::CONTROL) => {
             Some(Action::HalfPageUp)
+        }
+        (KeyCode::PageDown, KeyModifiers::NONE) | (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+            Some(Action::PageDown)
+        }
+        (KeyCode::PageUp, KeyModifiers::NONE) | (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
+            Some(Action::PageUp)
         }
         (KeyCode::Char('g'), KeyModifiers::NONE) => Some(Action::First),
         (KeyCode::Char('G'), KeyModifiers::NONE | KeyModifiers::SHIFT) => Some(Action::Last),
@@ -1407,6 +1431,18 @@ mod tests {
     }
 
     #[test]
+    fn pagedown_and_pageup_move_a_page() {
+        assert_eq!(action(&key(KeyCode::PageDown)), Some(Action::PageDown));
+        assert_eq!(action(&key(KeyCode::PageUp)), Some(Action::PageUp));
+    }
+
+    #[test]
+    fn ctrl_f_and_ctrl_b_are_the_same_as_pagedown_and_pageup() {
+        assert_eq!(action(&ctrl('f')), Some(Action::PageDown));
+        assert_eq!(action(&ctrl('b')), Some(Action::PageUp));
+    }
+
+    #[test]
     fn g_goes_to_the_first_row_and_shift_g_to_the_last_row() {
         assert_eq!(action(&key(KeyCode::Char('g'))), Some(Action::First));
         assert_eq!(action(&key(KeyCode::Char('G'))), Some(Action::Last));
@@ -1574,6 +1610,10 @@ mod tests {
             (key(KeyCode::Char('u')), Action::HalfPageUp),
             (ctrl('d'), Action::HalfPageDown),
             (ctrl('u'), Action::HalfPageUp),
+            (key(KeyCode::PageDown), Action::PageDown),
+            (key(KeyCode::PageUp), Action::PageUp),
+            (ctrl('f'), Action::PageDown),
+            (ctrl('b'), Action::PageUp),
             (key(KeyCode::Char('g')), Action::First),
             (shift('G'), Action::Last),
             (shift('J'), Action::NextRevision),
@@ -1943,10 +1983,12 @@ mod tests {
     }
 
     /// Indexes of the `rows` displayed at least once on a screen `height` rows tall, from
-    /// `viewport`, while `action` is repeated twice (`dd` or `uu`) until the screen stops.
+    /// `viewport`, while `action` is repeated `count` times (`dd` or `uu` with 2) until the screen
+    /// stops.
     fn row_indexes_displayed_while_moving(
         rows: &[Row],
         action: Action,
+        count: Option<usize>,
         viewport: Viewport,
         height: usize,
     ) -> BTreeSet<usize> {
@@ -1954,13 +1996,7 @@ mod tests {
         let mut row_indexes: BTreeSet<_> = displayed_row_indexes(rows, viewport, height).collect();
         loop {
             let before = viewport;
-            navigate(
-                action,
-                /* count */ Some(2),
-                &mut viewport,
-                rows,
-                height,
-            );
+            navigate(action, count, &mut viewport, rows, height);
             if viewport == before {
                 return row_indexes;
             }
@@ -1976,13 +2012,25 @@ mod tests {
         for height in 2..=HEIGHT + 1 {
             let first = Viewport::default();
             assert_eq!(
-                row_indexes_displayed_while_moving(&rows, Action::HalfPageDown, first, height),
+                row_indexes_displayed_while_moving(
+                    &rows,
+                    Action::HalfPageDown,
+                    /* count */ Some(2),
+                    first,
+                    height
+                ),
                 (0..len).collect(),
                 "height {height}"
             );
             let last = Viewport { cursor: len - height, top: len - height };
             assert_eq!(
-                row_indexes_displayed_while_moving(&rows, Action::HalfPageUp, last, height),
+                row_indexes_displayed_while_moving(
+                    &rows,
+                    Action::HalfPageUp,
+                    /* count */ Some(2),
+                    last,
+                    height
+                ),
                 (0..len).collect(),
                 "height {height}"
             );
@@ -2062,6 +2110,95 @@ mod tests {
             ),
             Viewport { cursor: 10, top: 0 }
         );
+    }
+
+    #[test]
+    fn navigate_page_moves_like_twice_half_a_page() {
+        let rows = rows_of_a_long_commit();
+        // The screen stays at least 10 rows away from the first and last rows.
+        let start = Viewport { cursor: 35, top: 30 };
+        for height in 2..=HEIGHT + 1 {
+            for (page, half_page) in [
+                (Action::PageDown, Action::HalfPageDown),
+                (Action::PageUp, Action::HalfPageUp),
+            ] {
+                let mut paged = start;
+                navigate(page, None, &mut paged, &rows, height);
+                let mut half_paged_twice = start;
+                navigate(half_page, None, &mut half_paged_twice, &rows, height);
+                navigate(half_page, None, &mut half_paged_twice, &rows, height);
+                let mut half_paged_with_count = start;
+                navigate(
+                    half_page,
+                    /* count */ Some(2),
+                    &mut half_paged_with_count,
+                    &rows,
+                    height,
+                );
+                assert_eq!(paged, half_paged_twice, "height {height}, {page:?}");
+                assert_eq!(paged, half_paged_with_count, "height {height}, {page:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn navigate_page_moves_like_half_a_page_on_a_one_row_screen() {
+        let rows = rows_of_a_long_commit();
+        let start = Viewport { cursor: 30, top: 30 };
+        for (page, half_page) in [
+            (Action::PageDown, Action::HalfPageDown),
+            (Action::PageUp, Action::HalfPageUp),
+        ] {
+            let mut paged = start;
+            navigate(page, None, &mut paged, &rows, /* height */ 1);
+            let mut half_paged = start;
+            navigate(half_page, None, &mut half_paged, &rows, /* height */ 1);
+            assert_eq!(paged, half_paged, "{page:?}");
+        }
+    }
+
+    #[test]
+    fn navigate_page_is_repeated() {
+        let rows = rows_of_a_long_commit();
+        // A page of the `HEIGHT` rows is 18 rows.
+        assert_eq!(
+            navigated(
+                &rows,
+                Action::PageDown,
+                /* count */ Some(2),
+                Viewport { cursor: 20, top: 10 }
+            ),
+            Viewport { cursor: 56, top: 46 }
+        );
+        assert_eq!(
+            navigated(
+                &rows,
+                Action::PageUp,
+                /* count */ Some(2),
+                Viewport { cursor: 60, top: 50 }
+            ),
+            Viewport { cursor: 24, top: 14 }
+        );
+    }
+
+    #[test]
+    fn navigate_page_by_page_displays_every_row() {
+        let rows = rows_of_a_long_commit();
+        let len = rows.len();
+        for height in 1..=HEIGHT + 1 {
+            let first = Viewport::default();
+            assert_eq!(
+                row_indexes_displayed_while_moving(&rows, Action::PageDown, None, first, height),
+                (0..len).collect(),
+                "height {height}"
+            );
+            let last = Viewport { cursor: len - height, top: len - height };
+            assert_eq!(
+                row_indexes_displayed_while_moving(&rows, Action::PageUp, None, last, height),
+                (0..len).collect(),
+                "height {height}"
+            );
+        }
     }
 
     #[test]
