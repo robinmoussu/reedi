@@ -598,6 +598,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
 
  - [x] monochrome theme: `-`/`+` marker instead of the space after the `│ <line number> │` block
 
+ - [x] `ctrl+e`/`ctrl+y`, `d`/`u` and the mouse wheel move only the screen: the cursor stays on its
+   row of the screen, even inside the scrolloff margins and when the screen cannot move
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain

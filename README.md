@@ -172,9 +172,10 @@ Cursor:
   displayed on one row and is now split in 2, the cursor stays on the first one, and if a line was
   displayed on 2 rows, now merged, and the cursor was on the second one, the merged row goes at the
   position of the cursor.
-- When the cursor or the screen would move into (or further into) the `scrolloff` rows at the
-  top/bottom of the screen, the other one moves instead (see `scrolloff` in Settings), unless the
-  beginning/end of the file is reached.
+- When the cursor would move into (or further into) the `scrolloff` rows at the top/bottom of the
+  screen, the screen moves instead (see `scrolloff` in Settings), unless the beginning/end of the
+  file is reached.
+- The screen stops moving up/down when the first/last row is displayed
 
 Review mode:
 
@@ -193,12 +194,8 @@ Review mode:
 - `f`/`F` jump to the next/previous file (and move the cursor row to the top of the screen)
 - `[`/`]` jumps to the next/previous merge conflict
 
-- `ctrl+e`/`ctrl+y` or mouse wheel move the screen and the cursor one line down/up, so that the
-  cursor stays on the same row of the screen. While the cursor is inside the scrolloff margin, or
-  when the screen cannot move anymore, only the cursor moves, like `j`/`k`
-- `d`/`u` or `ctrl+d`/`ctrl+u` move the screen and the cursor half a screen down/up. The screen
-  stops when the last/first row is displayed. Then, the cursor is moved. It ignores `scrolloff`
-  rules
+- `ctrl+e`/`ctrl+y` or mouse wheel move the screen one row down/up
+- `d`/`u` or `ctrl+d`/`ctrl+u` move the screen half a screen down/up
 
 - numbers before a move repeat that move by this amount
 - `${number}g` or `${number}G` move the cursor to the `number`th row from the top (like
@@ -417,7 +414,9 @@ Settings
     scrolloff margins
     - Moving the cursor into (or further into if it’s already inside) the scrolloff moves the
     screen instead
-    - Likewise, moving the screen into the scrolloff moves the cursor instead
+    - Moving the screen ignores the scrolloff
+    - When the screen moves, the cursor stays on the same row of the screen, even inside the
+    scrolloff margins
     - Setting the cursor position ignores the scrolloff
 - external editor (by default `$VISUAL`, then `$EDITOR`) can be changed
 - search case setting can be set to smartcase (default), ignorecase, and noignorecase

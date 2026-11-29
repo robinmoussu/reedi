@@ -160,9 +160,11 @@ fn navigate(
         Action::Down => viewport.move_down(repeat_count, len, height),
         Action::Up => viewport.move_up(repeat_count, height),
         Action::ScrollDown => viewport.scroll_down(repeat_count, len, height),
-        Action::ScrollUp => viewport.scroll_up(repeat_count, height),
-        Action::HalfPageDown => viewport.half_page_down(repeat_count, len, height),
-        Action::HalfPageUp => viewport.half_page_up(repeat_count, height),
+        Action::ScrollUp => viewport.scroll_up(repeat_count),
+        Action::HalfPageDown => {
+            viewport.scroll_down((height / 2).saturating_mul(repeat_count), len, height);
+        }
+        Action::HalfPageUp => viewport.scroll_up((height / 2).saturating_mul(repeat_count)),
         Action::First => viewport.jump(repeat_count.saturating_sub(1), len, height),
         Action::Last => {
             let row_index = count.map_or(len.saturating_sub(1), |row_number| {
@@ -1751,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn navigate_scroll_down_and_up_move_a_cursor_inside_the_scrolloff_margin_like_j_and_k() {
+    fn navigate_scroll_down_and_up_move_a_cursor_inside_the_scrolloff_margin_with_the_screen() {
         let rows = rows_of_a_long_commit();
         let len = rows.len();
         // The cursor is the 3rd row of the screen.
@@ -1762,7 +1764,7 @@ mod tests {
                 None,
                 Viewport { cursor: 2, top: 0 }
             ),
-            Viewport { cursor: 3, top: 0 }
+            Viewport { cursor: 3, top: 1 }
         );
         // The cursor is the 2nd row from the bottom of the screen.
         let top = len - HEIGHT;
@@ -1773,7 +1775,7 @@ mod tests {
                 None,
                 Viewport { cursor: len - 2, top }
             ),
-            Viewport { cursor: len - 3, top }
+            Viewport { cursor: len - 3, top: top - 1 }
         );
     }
 
@@ -1801,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn navigate_scroll_only_moves_the_cursor_at_both_ends() {
+    fn navigate_scroll_does_nothing_at_both_ends() {
         let rows = rows_of_a_long_commit();
         let len = rows.len();
         let top = len - HEIGHT;
@@ -1812,7 +1814,7 @@ mod tests {
                 /* count */ Some(2),
                 Viewport { cursor: len - 5, top }
             ),
-            Viewport { cursor: len - 3, top }
+            Viewport { cursor: len - 5, top }
         );
         assert_eq!(
             navigated(
@@ -1821,7 +1823,7 @@ mod tests {
                 /* count */ Some(2),
                 Viewport { cursor: 5, top: 0 }
             ),
-            Viewport { cursor: 3, top: 0 }
+            Viewport { cursor: 5, top: 0 }
         );
     }
 
@@ -1901,7 +1903,7 @@ mod tests {
     }
 
     #[test]
-    fn navigate_half_page_moves_the_cursor_alone_when_the_last_or_first_row_is_displayed() {
+    fn navigate_half_page_does_nothing_when_the_last_or_first_row_is_displayed() {
         let rows = rows_of_a_long_commit();
         let len = rows.len();
         let top = len - HEIGHT;
@@ -1912,7 +1914,7 @@ mod tests {
                 None,
                 Viewport { cursor: len - 15, top }
             ),
-            Viewport { cursor: len - 5, top }
+            Viewport { cursor: len - 15, top }
         );
         assert_eq!(
             navigated(
@@ -1921,12 +1923,12 @@ mod tests {
                 None,
                 Viewport { cursor: 15, top: 0 }
             ),
-            Viewport { cursor: 5, top: 0 }
+            Viewport { cursor: 15, top: 0 }
         );
     }
 
     #[test]
-    fn navigate_half_page_scrolls_by_fewer_rows_then_moves_the_cursor_alone_if_the_screen_stops() {
+    fn navigate_half_page_scrolls_by_fewer_rows_when_the_last_or_first_row_is_reached() {
         let rows = rows_of_a_long_commit();
         let len = rows.len();
         // Only 3 rows are left below the screen.
@@ -1950,7 +1952,10 @@ mod tests {
                 Some(usize::MAX),
                 Viewport { cursor: 20, top: 10 }
             ),
-            Viewport { cursor: len - 1, top: len - HEIGHT }
+            Viewport {
+                cursor: len - HEIGHT + 10,
+                top: len - HEIGHT
+            }
         );
         assert_eq!(
             navigated(
@@ -1968,7 +1973,7 @@ mod tests {
                 Some(usize::MAX),
                 Viewport { cursor: 20, top: 10 }
             ),
-            Viewport { cursor: 0, top: 0 }
+            Viewport { cursor: 10, top: 0 }
         );
     }
 
