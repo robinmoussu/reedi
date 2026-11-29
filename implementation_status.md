@@ -606,6 +606,8 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
 
  - [x] implement `pagedown`/`pageup` and `ctrl+f`/`ctrl+b`
 
+ - [x] implement `H`/`M`/`L`
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain

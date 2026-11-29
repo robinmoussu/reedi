@@ -125,6 +125,52 @@ impl Viewport {
         self.cursor = self.cursor.saturating_sub(scrolled_count);
     }
 
+    /// Move the cursor to the `number`th row from the top of the screen (`H`), `height` rows tall,
+    /// without moving the screen, staying out of the scrolloff margins (see
+    /// [`Viewport::screen_cursor_bounds()`]).
+    pub fn move_to_screen_row_from_top(&mut self, number: usize, len: usize, height: usize) {
+        let (highest, lowest) = self.screen_cursor_bounds(len, height);
+        self.cursor = (self.top + number.saturating_sub(1)).clamp(highest, lowest);
+    }
+
+    /// Move the cursor to the `number`th row from the bottom of the screen (`L`), `height` rows
+    /// tall, without moving the screen, staying out of the scrolloff margins (see
+    /// [`Viewport::screen_cursor_bounds()`]).
+    pub fn move_to_screen_row_from_bottom(&mut self, number: usize, len: usize, height: usize) {
+        let (highest, lowest) = self.screen_cursor_bounds(len, height);
+        let last_displayed = (self.top + height.max(1)).min(len).saturating_sub(1);
+        self.cursor = last_displayed
+            .saturating_sub(number.saturating_sub(1))
+            .clamp(highest, lowest);
+    }
+
+    /// Move the cursor to the middle row of the `len` rows displayed on the screen (`M`), `height`
+    /// rows tall, the upper one of the two middle rows of an even number of displayed rows,
+    /// without moving the screen.
+    pub fn move_to_screen_middle(&mut self, len: usize, height: usize) {
+        let displayed_count = height.max(1).min(len.saturating_sub(self.top));
+        self.cursor = self.top + displayed_count.saturating_sub(1) / 2;
+    }
+
+    /// The highest and lowest rows of the `len` rows displayed on the screen, `height` rows tall,
+    /// where `H` and `L` can put the cursor: outside the scrolloff margins, except for the top
+    /// margin when the first row is displayed, and the bottom one when the last row is.
+    fn screen_cursor_bounds(&self, len: usize, height: usize) -> (usize, usize) {
+        let scrolloff = scrolloff(height);
+        let last_displayed = (self.top + height.max(1)).min(len).saturating_sub(1);
+        let highest = if self.top == 0 {
+            0
+        } else {
+            self.top + scrolloff
+        };
+        let lowest = if last_displayed + 1 >= len {
+            last_displayed
+        } else {
+            last_displayed - scrolloff
+        };
+        (highest.min(lowest), lowest)
+    }
+
     /// Move the cursor to the row `cursor`, keeping it at the same screen position (unless the
     /// screen would have to start before the first row).
     pub fn move_cursor(&mut self, cursor: usize) {
@@ -687,5 +733,85 @@ mod tests {
         assert_eq!(viewport, Viewport { cursor: 10, top: 0 });
         viewport.scroll_up(usize::MAX);
         assert_eq!(viewport, Viewport { cursor: 10, top: 0 });
+    }
+
+    /// A screen of 20 rows, with a scrolloff of 5 rows, in the middle of 100 rows.
+    const MIDDLE: Viewport = Viewport { cursor: 50, top: 40 };
+
+    #[test]
+    fn move_to_screen_row_from_top_stays_below_the_top_scrolloff_margin() {
+        for (number, cursor) in [(1, 45), (3, 45), (8, 47), (30, 54)] {
+            let mut viewport = MIDDLE;
+            viewport.move_to_screen_row_from_top(number, /* len */ 100, /* height */ 20);
+            assert_eq!(viewport, Viewport { cursor, top: 40 }, "{number}H");
+        }
+    }
+
+    #[test]
+    fn move_to_screen_row_from_bottom_stays_above_the_bottom_scrolloff_margin() {
+        for (number, cursor) in [(1, 54), (3, 54), (8, 52), (30, 45)] {
+            let mut viewport = MIDDLE;
+            viewport
+                .move_to_screen_row_from_bottom(number, /* len */ 100, /* height */ 20);
+            assert_eq!(viewport, Viewport { cursor, top: 40 }, "{number}L");
+        }
+    }
+
+    #[test]
+    fn move_to_screen_row_reaches_the_first_and_last_rows_when_they_are_displayed() {
+        let mut viewport = Viewport { cursor: 10, top: 0 };
+        viewport.move_to_screen_row_from_top(
+            /* number */ 1, /* len */ 100, /* height */ 20,
+        );
+        assert_eq!(viewport, Viewport { cursor: 0, top: 0 });
+        viewport.move_to_screen_row_from_top(
+            /* number */ 3, /* len */ 100, /* height */ 20,
+        );
+        assert_eq!(viewport, Viewport { cursor: 2, top: 0 });
+        let mut viewport = Viewport { cursor: 90, top: 80 };
+        viewport.move_to_screen_row_from_bottom(
+            /* number */ 1, /* len */ 100, /* height */ 20,
+        );
+        assert_eq!(viewport, Viewport { cursor: 99, top: 80 });
+    }
+
+    #[test]
+    fn move_to_screen_middle_goes_to_the_upper_middle_row() {
+        let mut viewport = MIDDLE;
+        viewport.move_to_screen_middle(/* len */ 100, /* height */ 20);
+        assert_eq!(viewport, Viewport { cursor: 49, top: 40 });
+        let mut viewport = MIDDLE;
+        viewport.move_to_screen_middle(/* len */ 100, /* height */ 21);
+        assert_eq!(viewport, Viewport { cursor: 50, top: 40 });
+    }
+
+    #[test]
+    fn move_to_screen_rows_use_the_displayed_rows_when_the_screen_is_not_filled() {
+        // 7 rows on a screen of 20 rows.
+        let mut viewport = Viewport { cursor: 0, top: 0 };
+        viewport.move_to_screen_row_from_bottom(
+            /* number */ 1, /* len */ 7, /* height */ 20,
+        );
+        assert_eq!(viewport, Viewport { cursor: 6, top: 0 });
+        viewport.move_to_screen_middle(/* len */ 7, /* height */ 20);
+        assert_eq!(viewport, Viewport { cursor: 3, top: 0 });
+        viewport.move_to_screen_row_from_top(
+            /* number */ 30, /* len */ 7, /* height */ 20,
+        );
+        assert_eq!(viewport, Viewport { cursor: 6, top: 0 });
+    }
+
+    #[test]
+    fn move_to_screen_row_uses_a_smaller_scrolloff_on_a_small_screen() {
+        // The scrolloff is 2 rows on a screen of 5 rows.
+        let mut viewport = Viewport { cursor: 42, top: 40 };
+        viewport.move_to_screen_row_from_top(
+            /* number */ 1, /* len */ 100, /* height */ 5,
+        );
+        assert_eq!(viewport, Viewport { cursor: 42, top: 40 });
+        viewport.move_to_screen_row_from_bottom(
+            /* number */ 1, /* len */ 100, /* height */ 5,
+        );
+        assert_eq!(viewport, Viewport { cursor: 42, top: 40 });
     }
 }

@@ -189,6 +189,8 @@ Review mode:
 - `tab`/`shift+tab` or `left`/`right` move the cursor to the next/previous editable area (this does
   include `commit_subject`, `author` and `date` that are on the same line)
 - `g`/`G` move the cursor to first/last row
+- `H`/`M`/`L` move the cursor to the first/middle/last row of the screen, outside the scrolloff
+  margins unless the first/last row is displayed. The screen doesn't move
 - `J`/`K` or `ctrl+down`/`ctrl+up` jump to the next/previous revision (and move the cursor row to
   the top of the screen)
 - `f`/`F` jump to the next/previous file (and move the cursor row to the top of the screen)
@@ -206,6 +208,8 @@ Review mode:
 - numbers before a move repeat that move by this amount
 - `${number}g` or `${number}G` move the cursor to the `number`th row from the top (like
   `${number}G` in vim)
+- `${number}H` or `${number}L` move the cursor to the `number`th row from the top/bottom of the
+  screen, outside the scrolloff margins
 
 - `enter` edit the current editable area (or the next one if on a line with only non-editable
   elements)

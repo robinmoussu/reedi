@@ -78,6 +78,12 @@ enum Action {
     First,
     /// `G`.
     Last,
+    /// `H`.
+    ScreenTop,
+    /// `M`.
+    ScreenMiddle,
+    /// `L`.
+    ScreenBottom,
     /// `J` or `ctrl+down`.
     NextRevision,
     /// `K` or `ctrl+up`.
@@ -96,7 +102,8 @@ enum Action {
     ClearScreen,
 }
 
-/// The number typed before a command, which repeats it (or is the row `g` and `G` go to).
+/// The number typed before a command, which repeats it (or is the row `g`, `G`, `H` and `L` go
+/// to).
 #[derive(Debug, Default)]
 struct Count(Option<usize>);
 
@@ -164,8 +171,8 @@ fn page_len(height: usize) -> usize {
     }
 }
 
-/// Apply the movement `action`, repeated `count` times (or the number it is given, for `First`
-/// and `Last`), to `viewport` on the `rows`, displayed on a screen `height` rows tall (without
+/// Apply the movement `action`, repeated `count` times (or the number it is given, for `First`,
+/// `Last`, `ScreenTop` and `ScreenBottom`), to `viewport` on the `rows`, displayed on a screen `height` rows tall (without
 /// the status bar). Other actions do nothing.
 fn navigate(
     action: Action,
@@ -202,6 +209,9 @@ fn navigate(
             });
             viewport.jump(row_index, len, height);
         }
+        Action::ScreenTop => viewport.move_to_screen_row_from_top(repeat_count, len, height),
+        Action::ScreenMiddle => viewport.move_to_screen_middle(len, height),
+        Action::ScreenBottom => viewport.move_to_screen_row_from_bottom(repeat_count, len, height),
         Action::NextRevision => viewport.jump_and_scroll_to_top_margin(
             view::next_revision(rows, viewport.cursor, repeat_count),
             len,
@@ -776,6 +786,13 @@ fn action(event: &Event) -> Option<Action> {
         }
         (KeyCode::Char('g'), KeyModifiers::NONE) => Some(Action::First),
         (KeyCode::Char('G'), KeyModifiers::NONE | KeyModifiers::SHIFT) => Some(Action::Last),
+        (KeyCode::Char('H'), KeyModifiers::NONE | KeyModifiers::SHIFT) => Some(Action::ScreenTop),
+        (KeyCode::Char('M'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            Some(Action::ScreenMiddle)
+        }
+        (KeyCode::Char('L'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            Some(Action::ScreenBottom)
+        }
         (KeyCode::Char('J'), KeyModifiers::NONE | KeyModifiers::SHIFT)
         | (KeyCode::Down, KeyModifiers::CONTROL) => Some(Action::NextRevision),
         (KeyCode::Char('K'), KeyModifiers::NONE | KeyModifiers::SHIFT)
@@ -1443,6 +1460,21 @@ mod tests {
     }
 
     #[test]
+    fn shift_h_m_l_go_to_the_top_middle_and_bottom_of_the_screen() {
+        for (letter, expected) in [
+            ('H', Action::ScreenTop),
+            ('M', Action::ScreenMiddle),
+            ('L', Action::ScreenBottom),
+        ] {
+            assert_eq!(action(&key(KeyCode::Char(letter))), Some(expected));
+            assert_eq!(
+                action(&press(KeyCode::Char(letter), KeyModifiers::SHIFT)),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn g_goes_to_the_first_row_and_shift_g_to_the_last_row() {
         assert_eq!(action(&key(KeyCode::Char('g'))), Some(Action::First));
         assert_eq!(action(&key(KeyCode::Char('G'))), Some(Action::Last));
@@ -1616,6 +1648,9 @@ mod tests {
             (ctrl('b'), Action::PageUp),
             (key(KeyCode::Char('g')), Action::First),
             (shift('G'), Action::Last),
+            (shift('H'), Action::ScreenTop),
+            (shift('M'), Action::ScreenMiddle),
+            (shift('L'), Action::ScreenBottom),
             (shift('J'), Action::NextRevision),
             (shift('K'), Action::PreviousRevision),
             (key(KeyCode::Char('f')), Action::NextFile),
@@ -2199,6 +2234,30 @@ mod tests {
                 "height {height}"
             );
         }
+    }
+
+    #[test]
+    fn navigate_screen_top_and_bottom_go_to_the_row_given_by_the_number() {
+        let rows = rows_of_a_long_commit();
+        // Far from the scrolloff margins of the `HEIGHT` rows.
+        assert_eq!(
+            navigated(
+                &rows,
+                Action::ScreenTop,
+                /* count */ Some(8),
+                Viewport { cursor: 20, top: 10 }
+            ),
+            Viewport { cursor: 17, top: 10 }
+        );
+        assert_eq!(
+            navigated(
+                &rows,
+                Action::ScreenBottom,
+                /* count */ Some(8),
+                Viewport { cursor: 20, top: 10 }
+            ),
+            Viewport { cursor: 22, top: 10 }
+        );
     }
 
     #[test]
