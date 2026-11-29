@@ -58,7 +58,16 @@ impl Shade {
     }
 }
 
-/// All the styles used by the rendering.
+/// What the space immediately after the `│ <line number> │` block of a diff row displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineMarkers {
+    /// Always a space.
+    Blank,
+    /// `-` on the rows of a removed line, `+` on those of an added line, a space otherwise.
+    Signs,
+}
+
+/// All the styles used by the rendering, and the markers of the modified lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
     pub hash: Style,
@@ -104,6 +113,7 @@ pub struct Theme {
     pub status_bar: Style,
     /// The content of the status bar, after the mode.
     pub status_bar_content: Style,
+    pub line_markers: LineMarkers,
 }
 
 impl Theme {
@@ -142,6 +152,7 @@ impl Theme {
             review_mode: Style::new().fg(Color::Black).bg(Color::Blue).bold(),
             status_bar: Style::new(),
             status_bar_content: Style::new().fg(Color::Indexed(248)),
+            line_markers: LineMarkers::Blank,
         }
     }
 
@@ -167,8 +178,8 @@ impl Theme {
         }
     }
 
-    /// No color, only the default foreground and background of the terminal. Bold is kept, and the
-    /// row of the cursor and the mode use reverse video.
+    /// No color, only the default foreground and background of the terminal. Bold is kept, the row
+    /// of the cursor and the mode use reverse video, and the modified lines are marked with signs.
     pub fn monochrome() -> Self {
         Self {
             hash: Style::new(),
@@ -199,6 +210,7 @@ impl Theme {
             review_mode: Style::new().reversed().bold(),
             status_bar: Style::new(),
             status_bar_content: Style::new(),
+            line_markers: LineMarkers::Signs,
         }
     }
 

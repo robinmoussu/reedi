@@ -52,6 +52,7 @@ use crate::model::Revision;
 use crate::model::WorkingDirectory;
 use crate::settings::MAX_PAIRING_DISTANCE;
 use crate::settings::TAB_WIDTH;
+use crate::theme::LineMarkers;
 use crate::theme::Shade;
 use crate::theme::Theme;
 use crate::viewport::Viewport;
@@ -65,6 +66,10 @@ use crate::wrap::TooNarrow;
 /// Displayed in the last column of each half of a diff row followed by a continuation row of the
 /// same line.
 const WRAP_MARKER: &str = "↵";
+
+/// The end of the line number column of the rows that don't display a modified line: the border
+/// followed by a space instead of a modification marker.
+const BLANK_CLOSING_BORDER: &str = " │ ";
 
 /// Displayed below the last rows of a hunk, in the half of the version of the file that doesn't
 /// end with a newline, if the other version does.
@@ -122,7 +127,7 @@ pub enum Content {
 const MIN_HALF_WIDTH: u16 = 5;
 
 /// Number of columns of a half of a split row that display neither the line number nor the text:
-/// `│ `, ` │ `, and the column of the marker.
+/// `│ `, ` │` followed by the modification marker, and the column of the `↵` marker.
 const HALF_FRAME_WIDTH: usize = 6;
 
 /// The part of the width of the screen taken by the left half of the split rows.
@@ -518,10 +523,11 @@ fn header_parts(commit: &Commit, theme: &Theme, dates: &DateDisplay) -> Vec<Part
     .collect()
 }
 
-/// The line number column of a diff row: `│ $line │ `, with `$line` displayed with its style, or
-/// `│     │ ` without `number`.
+/// The line number column of a diff row: `│ $line$closing_border`, with `$line` displayed with its
+/// style, or `│     $closing_border` without `number`.
 fn number_column(
     number: Option<(usize, Style)>,
+    closing_border: &'static str,
     width: usize,
     theme: &Theme,
 ) -> [Span<'static>; 3] {
@@ -532,13 +538,28 @@ fn number_column(
     [
         Span::styled("│ ", theme.line_number),
         number,
-        Span::styled(" │ ", theme.line_number),
+        Span::styled(closing_border, theme.line_number),
     ]
+}
+
+/// The end of the line number column of the rows of a line of `kind`: the border followed by the
+/// modification marker of the line, in a single span to keep the rows small.
+fn closing_border(kind: LineKind, theme: &Theme) -> &'static str {
+    match (theme.line_markers, kind) {
+        (LineMarkers::Signs, LineKind::Removed) => " │-",
+        (LineMarkers::Signs, LineKind::Added) => " │+",
+        (LineMarkers::Blank, _) | (LineMarkers::Signs, LineKind::Unchanged) => BLANK_CLOSING_BORDER,
+    }
 }
 
 /// A half of a row displaying only the line number column, without number.
 fn filler(number_width: usize, theme: &Theme) -> Line<'static> {
-    Line::from_iter(number_column(None, number_width, theme))
+    Line::from_iter(number_column(
+        None,
+        BLANK_CLOSING_BORDER,
+        number_width,
+        theme,
+    ))
 }
 
 /// The style of the text area of a line of `kind`: a background if it is modified.
@@ -583,7 +604,7 @@ fn line_number_style(kind: LineKind, theme: &Theme) -> Style {
 /// number column is `number_width` wide.
 ///
 /// If the line is modified, its text area (up to the end of the half) has the background of its
-/// kind.
+/// kind, and each row has its modification marker (see [`LineMarkers`]).
 ///
 /// A carriage return ending the line is replaced if `final_cr` is [`FinalCr::Shown`], and hidden
 /// otherwise.
@@ -617,11 +638,16 @@ fn half_rows(
             } else {
                 Vec::new()
             };
-            let spans: Vec<_> = number_column(number, number_width, theme)
-                .into_iter()
-                .chain(spans)
-                .chain(marker)
-                .collect();
+            let spans: Vec<_> = number_column(
+                number,
+                closing_border(line.kind, theme),
+                number_width,
+                theme,
+            )
+            .into_iter()
+            .chain(spans)
+            .chain(marker)
+            .collect();
             (start, Line::from(spans).style(background))
         })
         .collect())
@@ -645,7 +671,7 @@ fn missing_newline_rows(
     Ok(rows
         .into_iter()
         .map(|(start, _, spans)| {
-            let spans: Vec<_> = number_column(None, number_width, theme)
+            let spans: Vec<_> = number_column(None, BLANK_CLOSING_BORDER, number_width, theme)
                 .into_iter()
                 .chain(spans)
                 .collect();
@@ -2901,8 +2927,8 @@ mod tests {
         assert_eq!(
             texts,
             [
-                ("│ 1 │ aaaa".to_string(), "│   │ ".to_string()),
-                ("│   │ ".to_string(), "│ 1 │ bbbb".to_string()),
+                ("│ 1 │-aaaa".to_string(), "│   │ ".to_string()),
+                ("│   │ ".to_string(), "│ 1 │+bbbb".to_string()),
             ]
         );
         let anchor_offsets: Vec<_> = rows
@@ -2914,6 +2940,59 @@ mod tests {
             [
                 (0, AnchorOffset::Split { left: Some(0), right: None }),
                 (1, AnchorOffset::Split { left: None, right: Some(0) }),
+            ]
+        );
+    }
+
+    #[test]
+    fn modified_lines_have_a_modification_marker_in_monochrome() {
+        // The leading spaces of the removed line show that the marker replaces the space of the
+        // layout, not one of the text.
+        let mut hunk = hunk("  aaaa", "bbbb");
+        hunk.lines.insert(
+            /* index */ 0,
+            DiffLine {
+                kind: LineKind::Unchanged,
+                text: "z".to_string(),
+                missing_newline: false,
+            },
+        );
+        let rows = new_rows(
+            /* width */ 30,
+            &Theme::monochrome(),
+            &DateDisplay::for_snapshots(),
+        )
+        .hunk_rows(&hunk, FinalCr::Hidden)
+        .unwrap();
+        let texts: Vec<_> = rows.iter().map(text_of_row).collect();
+        assert_eq!(
+            texts,
+            [
+                ("│ 1 │ z".to_string(), "│ 1 │ z".to_string()),
+                ("│ 2 │-  aaaa".to_string(), "│   │ ".to_string()),
+                ("│   │ ".to_string(), "│ 2 │+bbbb".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_row_of_a_wrapped_line_has_its_modification_marker_in_monochrome() {
+        // Each half is 12 columns wide: 6 for the line number column, 5 for the text, and 1 for
+        // the `↵` marker.
+        let rows = new_rows(
+            /* width */ 24,
+            &Theme::monochrome(),
+            &DateDisplay::for_snapshots(),
+        )
+        .hunk_rows(&hunk("aaaa bbbb cccc", "aaaa"), FinalCr::Hidden)
+        .unwrap();
+        let texts: Vec<_> = rows.iter().map(text_of_row).collect();
+        assert_eq!(
+            texts,
+            [
+                ("│ 1 │-aaaa ↵".to_string(), "│ 1 │+aaaa".to_string()),
+                ("│   │-bbbb ↵".to_string(), "│   │ ".to_string()),
+                ("│   │-cccc".to_string(), "│   │ ".to_string()),
             ]
         );
     }
@@ -2943,9 +3022,9 @@ mod tests {
             let (left, right) = halves(&rows[1]);
             assert_eq!(style_in(&left, "2"), theme.removed_line_number);
             assert_eq!(style_in(&right, "2"), theme.added_line_number);
-            // The borders keep their color.
+            // The borders, and the space after them, keep their color.
             assert_eq!(style_in(&left, "│ "), theme.line_number);
-            assert_eq!(style_in(&left, " │ "), theme.line_number);
+            assert_eq!(styles_of(&left, " │ "), [theme.line_number; 3]);
         }
     }
 
@@ -3041,10 +3120,10 @@ mod tests {
             texts,
             [
                 (
-                    "│ 1 │ aaaa bbbb cccc".to_string(),
-                    "│ 1 │ aaaa bbbb cccc dddd eeee ffff    ↵".to_string()
+                    "│ 1 │-aaaa bbbb cccc".to_string(),
+                    "│ 1 │+aaaa bbbb cccc dddd eeee ffff    ↵".to_string()
                 ),
-                ("│   │ ".to_string(), "│   │ gggg hhhh".to_string()),
+                ("│   │ ".to_string(), "│   │+gggg hhhh".to_string()),
                 (
                     "│   │ \\ No newline at end of file".to_string(),
                     "│   │ ".to_string()
@@ -3094,8 +3173,8 @@ mod tests {
         assert_eq!(
             texts,
             [
-                ("│ 1 │ aaaa".to_string(), "│ 1 │ aaaa".to_string()),
-                ("│   │ ".to_string(), "│ 2 │ bbbb".to_string()),
+                ("│ 1 │-aaaa".to_string(), "│ 1 │+aaaa".to_string()),
+                ("│   │ ".to_string(), "│ 2 │+bbbb".to_string()),
                 (
                     "│   │ \\ No newline at end of file".to_string(),
                     "│   │ ".to_string()
@@ -4154,7 +4233,7 @@ mod tests {
             &Theme::monochrome(),
         );
         // `CFLAGS` is 6 columns wide, the next tab stop is at column 8.
-        assert_eq!(text_of_row(&makefile[3]).1, "│ 1 │ CFLAGS⇥ = -O2");
+        assert_eq!(text_of_row(&makefile[3]).1, "│ 1 │+CFLAGS⇥ = -O2");
     }
 
     #[test]
@@ -4166,8 +4245,8 @@ mod tests {
             &Theme::monochrome(),
         );
         let (left, right) = row_starting_with(&emoji, "│ 7 │");
-        assert_eq!(left, "│ 7 │ const JOINED: &str = \"ab\";");
-        assert_eq!(right, "│ 7 │ const JOINED: &str = \"a⌁b⌁\";");
+        assert_eq!(left, "│ 7 │-const JOINED: &str = \"ab\";");
+        assert_eq!(right, "│ 7 │+const JOINED: &str = \"a⌁b⌁\";");
     }
 
     #[test]
@@ -4179,8 +4258,8 @@ mod tests {
             &Theme::monochrome(),
         );
         let (left, right) = row_starting_with(&script, "│ 3 │");
-        assert_eq!(left, "│ 3 │ exit /b 0␍");
-        assert_eq!(right, "│ 3 │ exit /b 0");
+        assert_eq!(left, "│ 3 │-exit /b 0␍");
+        assert_eq!(right, "│ 3 │+exit /b 0");
     }
 
     #[test]
@@ -5083,7 +5162,7 @@ mod tests {
         let dates = DateDisplay::for_snapshots();
         let theme = Theme::monochrome();
         // The left half is 12 columns wide: 6 for the line number column, 5 for the text, and 1
-        // for the marker. The right half is 28 columns wide.
+        // for the `↵` marker. The right half is 28 columns wide.
         let rows = Rows::new(
             /* width */ 40,
             /* left_width */ 12,
@@ -5097,8 +5176,8 @@ mod tests {
         assert_eq!(
             texts,
             [
-                ("│ 1 │ aaaa ↵".to_string(), "│ 1 │ aaaa bbbb".to_string()),
-                ("│   │ bbbb".to_string(), "│   │ ".to_string()),
+                ("│ 1 │-aaaa ↵".to_string(), "│ 1 │+aaaa bbbb".to_string()),
+                ("│   │-bbbb".to_string(), "│   │ ".to_string()),
             ]
         );
     }

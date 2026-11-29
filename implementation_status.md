@@ -596,6 +596,8 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
      except on Windows)
    - `always`: ignores `NO_COLOR` and `TERM`
 
+ - [x] monochrome theme: `-`/`+` marker instead of the space after the `│ <line number> │` block
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain

@@ -605,7 +605,15 @@ Line-level diff:
 - change the background color of the whole affected line (including leading and trailing
   whitespace)
 - moves are blue, move-copy are italic + dim blue, deletion red, addition green
-- monochrome uses inverted display for all, move-copy are italic
+- monochrome:
+  - no background
+  - the space immediately after the `│ <line number> │` block is replaced by a marker, on every
+    row of a wrapped line:
+    - `-`: removed line
+    - `+`: added line
+    - `>`: moved line
+    - `<`: move-copy line
+    - `!`: path of the other file of a move across files
 
 Word-level diff:
 - light/dark themes use bold + another shade of the same background color
