@@ -144,6 +144,12 @@ impl Count {
     }
 }
 
+/// Number of rows `d`/`u` move the screen, `height` rows tall: at least one, and at most half of
+/// the rows that the sticky header cannot hide, so that `dd`/`uu` display every row.
+fn half_page_len(height: usize) -> usize {
+    (height.saturating_sub(view::STICKY_HEADER_MAX_HIDDEN_ROWS_COUNT) / 2).max(1)
+}
+
 /// Apply the movement `action`, repeated `count` times (or the number it is given, for `First`
 /// and `Last`), to `viewport` on the `rows`, displayed on a screen `height` rows tall (without
 /// the status bar). Other actions do nothing.
@@ -162,9 +168,15 @@ fn navigate(
         Action::ScrollDown => viewport.scroll_down(repeat_count, len, height),
         Action::ScrollUp => viewport.scroll_up(repeat_count),
         Action::HalfPageDown => {
-            viewport.scroll_down((height / 2).saturating_mul(repeat_count), len, height);
+            viewport.scroll_down(
+                half_page_len(height).saturating_mul(repeat_count),
+                len,
+                height,
+            );
         }
-        Action::HalfPageUp => viewport.scroll_up((height / 2).saturating_mul(repeat_count)),
+        Action::HalfPageUp => {
+            viewport.scroll_up(half_page_len(height).saturating_mul(repeat_count))
+        }
         Action::First => viewport.jump(repeat_count.saturating_sub(1), len, height),
         Action::Last => {
             let row_index = count.map_or(len.saturating_sub(1), |row_number| {
@@ -774,6 +786,9 @@ fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+
     use ratatui::crossterm::event::KeyEventKind;
 
     use super::*;
@@ -1828,8 +1843,9 @@ mod tests {
     }
 
     #[test]
-    fn navigate_half_page_moves_the_screen_and_the_cursor_by_half_the_height() {
+    fn navigate_half_page_moves_the_screen_and_the_cursor_by_half_the_rows_not_hidden() {
         let rows = rows_of_a_long_commit();
+        // The sticky header can hide 2 of the `HEIGHT` rows: half of the 18 others is 9 rows.
         assert_eq!(
             navigated(
                 &rows,
@@ -1837,7 +1853,7 @@ mod tests {
                 None,
                 Viewport { cursor: 20, top: 10 }
             ),
-            Viewport { cursor: 30, top: 20 }
+            Viewport { cursor: 29, top: 19 }
         );
         assert_eq!(
             navigated(
@@ -1846,37 +1862,27 @@ mod tests {
                 None,
                 Viewport { cursor: 40, top: 30 }
             ),
-            Viewport { cursor: 30, top: 20 }
+            Viewport { cursor: 31, top: 21 }
         );
     }
 
     #[test]
-    fn navigate_half_page_keeps_the_cursor_at_the_same_screen_position() {
+    fn navigate_half_page_rounds_down_and_moves_at_least_one_row() {
         let rows = rows_of_a_long_commit();
-        // Half of a screen of 40 rows is 20 rows.
-        let mut viewport = Viewport { cursor: 20, top: 10 };
-        navigate(
-            Action::HalfPageDown,
-            None,
-            &mut viewport,
-            &rows,
-            /* height */ 40,
-        );
-        assert_eq!(viewport, Viewport { cursor: 40, top: 30 });
-    }
-
-    #[test]
-    fn navigate_half_page_rounds_the_half_of_an_odd_height_down() {
-        let rows = rows_of_a_long_commit();
-        let mut viewport = Viewport { cursor: 20, top: 10 };
-        navigate(
-            Action::HalfPageDown,
-            None,
-            &mut viewport,
-            &rows,
-            /* height */ 21,
-        );
-        assert_eq!(viewport, Viewport { cursor: 30, top: 20 });
+        // 1 row: fewer than the sticky header can hide. 2 rows: as many as it can hide. 21 rows:
+        // an odd number of rows not hidden.
+        for (height, scrolled_count) in [(1, 1), (2, 1), (21, 9)] {
+            let mut viewport = Viewport { cursor: 10, top: 10 };
+            navigate(Action::HalfPageDown, None, &mut viewport, &rows, height);
+            assert_eq!(
+                viewport,
+                Viewport {
+                    cursor: 10 + scrolled_count,
+                    top: 10 + scrolled_count
+                },
+                "height {height}"
+            );
+        }
     }
 
     #[test]
@@ -1889,7 +1895,7 @@ mod tests {
                 /* count */ Some(3),
                 Viewport { cursor: 20, top: 10 }
             ),
-            Viewport { cursor: 50, top: 40 }
+            Viewport { cursor: 47, top: 37 }
         );
         assert_eq!(
             navigated(
@@ -1898,8 +1904,89 @@ mod tests {
                 /* count */ Some(2),
                 Viewport { cursor: 40, top: 30 }
             ),
-            Viewport { cursor: 20, top: 10 }
+            Viewport { cursor: 22, top: 12 }
         );
+    }
+
+    #[test]
+    fn navigate_half_page_down_and_up_by_the_same_count_go_back_to_the_starting_position() {
+        let rows = rows_of_a_long_commit();
+        // The screen stays at least 10 rows away from the first and last rows.
+        let start = Viewport { cursor: 35, top: 30 };
+        for height in [HEIGHT, HEIGHT + 1] {
+            for count in [Some(1), Some(2)] {
+                let mut viewport = start;
+                navigate(Action::HalfPageDown, count, &mut viewport, &rows, height);
+                navigate(Action::HalfPageUp, count, &mut viewport, &rows, height);
+                assert_eq!(viewport, start, "height {height}, count {count:?}");
+                navigate(Action::HalfPageUp, count, &mut viewport, &rows, height);
+                navigate(Action::HalfPageDown, count, &mut viewport, &rows, height);
+                assert_eq!(viewport, start, "height {height}, count {count:?}");
+            }
+        }
+    }
+
+    /// Indexes of the `rows` displayed from `viewport.top` on a screen `height` rows tall, without
+    /// those hidden behind the sticky header: none while its rule is drawn over the actual rule
+    /// (its file name is then drawn over the rows of the actual file name), otherwise all the
+    /// rows it covers.
+    fn displayed_row_indexes(rows: &[Row], viewport: Viewport, height: usize) -> Range<usize> {
+        let hidden_count = view::sticky_header(rows, viewport, height)
+            .filter(|header| {
+                !matches!(
+                    rows[viewport.top + header.rule_row].content,
+                    Content::Rule(_)
+                )
+            })
+            .map_or(0, |header| header.rule_row + 1);
+        (viewport.top + hidden_count).min(rows.len())..(viewport.top + height).min(rows.len())
+    }
+
+    /// Indexes of the `rows` displayed at least once on a screen `height` rows tall, from
+    /// `viewport`, while `action` is repeated twice (`dd` or `uu`) until the screen stops.
+    fn row_indexes_displayed_while_moving(
+        rows: &[Row],
+        action: Action,
+        viewport: Viewport,
+        height: usize,
+    ) -> BTreeSet<usize> {
+        let mut viewport = viewport;
+        let mut row_indexes: BTreeSet<_> = displayed_row_indexes(rows, viewport, height).collect();
+        loop {
+            let before = viewport;
+            navigate(
+                action,
+                /* count */ Some(2),
+                &mut viewport,
+                rows,
+                height,
+            );
+            if viewport == before {
+                return row_indexes;
+            }
+            row_indexes.extend(displayed_row_indexes(rows, viewport, height));
+        }
+    }
+
+    #[test]
+    fn navigate_half_page_twice_displays_every_row() {
+        let rows = rows_of_a_long_commit();
+        let len = rows.len();
+        // From 5 rows, the sticky rule stops on the second screen row and hides a row.
+        for height in 2..=HEIGHT + 1 {
+            let first = Viewport::default();
+            assert_eq!(
+                row_indexes_displayed_while_moving(&rows, Action::HalfPageDown, first, height),
+                (0..len).collect(),
+                "height {height}"
+            );
+            let last = Viewport { cursor: len - height, top: len - height };
+            assert_eq!(
+                row_indexes_displayed_while_moving(&rows, Action::HalfPageUp, last, height),
+                (0..len).collect(),
+                "height {height}"
+            );
+        }
     }
 
     #[test]

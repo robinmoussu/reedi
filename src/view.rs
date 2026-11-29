@@ -1511,6 +1511,10 @@ fn highlight_cursor_row(buf: &mut Buffer, area: Rect, cursor: Style, shade: Shad
 /// screen row instead of scrolling above the screen like the other rows.
 const MIN_SCROLLOFF_FOR_STICKY_RULE: usize = 2;
 
+/// Maximal number of content rows hidden behind the sticky header: one behind its file name and
+/// one behind its rule, which stops on the second screen row.
+pub const STICKY_HEADER_MAX_HIDDEN_ROWS_COUNT: usize = 2;
+
 /// The file name and the rule of the file displayed on the first screen row, drawn over the top
 /// rows of the screen once the first row of that file name is above the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

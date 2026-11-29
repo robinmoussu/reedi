@@ -196,6 +196,10 @@ Review mode:
 
 - `ctrl+e`/`ctrl+y` or mouse wheel move the screen one row down/up
 - `d`/`u` or `ctrl+d`/`ctrl+u` move the screen half a screen down/up
+- `${count}d` then `${count}u` (or the opposite) go back to the starting position, unless the
+  first/last row stops the screen
+- moving page by page (`dd`/`uu`) always displays every row: none is hidden behind the sticky file
+  name
 
 - numbers before a move repeat that move by this amount
 - `${number}g` or `${number}G` move the cursor to the `number`th row from the top (like

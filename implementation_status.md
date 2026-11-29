@@ -601,6 +601,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] `ctrl+e`/`ctrl+y`, `d`/`u` and the mouse wheel move only the screen: the cursor stays on its
    row of the screen, even inside the scrolloff margins and when the screen cannot move
 
+ - [x] `d`/`u` move the screen `max(1, rounddown((height - 2) / 2))` rows instead of
+   `height / 2`, so that `dd`/`uu` display every row
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain
