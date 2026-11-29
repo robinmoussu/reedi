@@ -280,6 +280,11 @@ pub fn revisions_stream(cli: &Cli, directory: &Path) -> Result<RevisionStream, L
             fake::all().into_iter().map(Revision::Commit).collect(),
         ));
     }
+    if cli.fake_small {
+        return Ok(RevisionStream::loaded(vec![
+            Revision::Commit(fake::small()),
+        ]));
+    }
     if cli.fake_dirty_directory {
         let (index, working_directory) = fake::dirty_directory();
         return Ok(RevisionStream::loaded(vec![
@@ -1504,6 +1509,15 @@ mod tests {
         let cli = Cli::parse_from(["reedi", "--fake"]);
         let commits = commits(displayed_revisions(&cli, directory.path()).unwrap());
         assert_eq!(hashes(&commits), hashes(&fake::all()));
+    }
+
+    /// The directory is not a repository, so reading it would fail.
+    #[test]
+    fn fake_small_option_displays_the_small_fake_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let cli = Cli::parse_from(["reedi", "--fake-small"]);
+        let commits = commits(displayed_revisions(&cli, directory.path()).unwrap());
+        assert_eq!(hashes(&commits), hashes(&[fake::small()]));
     }
 
     /// The directory is not a repository, so reading it would fail.

@@ -1,0 +1,8 @@
+# A commit displayed on fewer rows than a small screen.
+hash = "5e2b9d4a7c1f08e3b6d92a5c4f7e1b0d8a3c6f29"
+parents = ["d8f3a6c1e9b2047f5a3d8c6e1b9f2a4d7c0e5b13"]
+author = "Hugo Bernard"
+email = "hugo.bernard@example.org"
+date = "2026-10-03 09:47:12 +0200"
+subject = "readme: fix a typo"
+body = ""

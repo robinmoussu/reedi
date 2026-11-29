@@ -36,6 +36,8 @@ pub const METADATA_FILE: &str = "metadata.toml";
 pub const INDEX_FOLDER: &str = "index";
 /// The folder of the fake working directory.
 pub const WORKING_DIRECTORY_FOLDER: &str = "working_directory";
+/// The folder of the fake commit of `--fake-small`.
+pub const SMALL_FOLDER: &str = "small";
 
 /// The format of the date of a commit, like `git log --date=iso`. Unlike the formats accepted by
 /// `git commit --date`, it is always absolute, like the dates stored by git.

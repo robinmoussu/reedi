@@ -1,5 +1,5 @@
-//! Realistic fake data, displayed by the `--fake` and `--fake-dirty-directory` options. It is read
-//! from the files of `etc/fake_commits/`, embedded in the binary.
+//! Realistic fake data, displayed by the `--fake`, `--fake-dirty-directory` and `--fake-small`
+//! options. It is read from the files of `etc/fake_commits/`, embedded in the binary.
 
 mod loader;
 
@@ -42,6 +42,11 @@ pub fn dirty_directory() -> (Index, WorkingDirectory) {
     let working_directory = loader::folder(loader::WORKING_DIRECTORY_FOLDER);
     loader::index_and_working_directory(&index.files, &working_directory.files)
         .unwrap_or_else(|error| panic!("{} and {}: {error}", index.name, working_directory.name))
+}
+
+/// A fake commit displayed on fewer rows than a small screen: the folder `etc/fake_commits/small`.
+pub fn small() -> Commit {
+    commit_of(&loader::folder(loader::SMALL_FOLDER))
 }
 
 fn commit_of(folder: &loader::Folder) -> Commit {
@@ -125,7 +130,17 @@ mod tests {
 
     use super::*;
     use crate::test_support::file_at;
+    use crate::test_support::rows_of;
     use crate::test_support::single;
+    use crate::view;
+
+    #[test]
+    fn small_commit_is_displayed_on_fewer_rows_than_a_small_screen() {
+        // The rows of a terminal of 80x24 above the status bar.
+        let height = 24 - usize::from(view::STATUS_BAR_HEIGHT);
+        let rows = rows_of(&[small()], /* width */ 80);
+        assert!(rows.len() < height, "{} rows", rows.len());
+    }
 
     #[test]
     fn folders_are_numbered_from_00_without_gap() {

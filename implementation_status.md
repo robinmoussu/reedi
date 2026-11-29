@@ -608,6 +608,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
 
  - [x] implement `H`/`M`/`L`
 
+ - [x] add a hidden `--fake-small` option: a single small fake commit, to test the behavior when
+   the screen is bigger than the number of rows
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain

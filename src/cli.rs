@@ -26,7 +26,7 @@ const FAKE_DATA_OPTIONS: &str = "fake_data";
 
 /// `reedi` is a review editor: a TUI to review (and edit) unpushed commits, or uncommitted changes.
 #[derive(Debug, Parser)]
-#[command(version, group(ArgGroup::new(FAKE_DATA_OPTIONS).args(["fake", "fake_dirty_directory"])))]
+#[command(version, group(ArgGroup::new(FAKE_DATA_OPTIONS).args(["fake", "fake_dirty_directory", "fake_small"])))]
 pub struct Cli {
     /// Display the fake commits instead of those of the repository.
     #[arg(long, hide = true)]
@@ -34,6 +34,9 @@ pub struct Cli {
     /// Display the fake index and working directory instead of those of the repository.
     #[arg(long, hide = true)]
     pub fake_dirty_directory: bool,
+    /// Display a single small fake commit instead of the commits of the repository.
+    #[arg(long, hide = true)]
+    pub fake_small: bool,
     /// The current date (any format of `git commit --date`), used by the `relative` and `human`
     /// date formats.
     #[arg(long, hide = true, requires = FAKE_DATA_OPTIONS)]
@@ -186,6 +189,7 @@ mod tests {
         let cli = parse(&[]).unwrap();
         assert!(!cli.fake);
         assert!(!cli.fake_dirty_directory);
+        assert!(!cli.fake_small);
         assert_eq!(cli.date_format, None);
         assert_eq!(cli.send_keys, None);
         assert_eq!(cli.timing, None);
@@ -232,6 +236,14 @@ mod tests {
         let error = parse(&["--date-format", "bogus"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
         assert!(error.to_string().contains("unknown date format bogus"));
+    }
+
+    #[test]
+    fn fake_small_conflicts_with_the_other_fake_data_options() {
+        for other in ["--fake", "--fake-dirty-directory"] {
+            let error = parse(&["--fake-small", other]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{other}");
+        }
     }
 
     #[test]
