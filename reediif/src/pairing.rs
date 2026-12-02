@@ -209,7 +209,10 @@ pub(crate) fn prepared(line: &str, tab_width: usize) -> String {
 
 /// A prepared line (see [`prepared()`]), tokenized for its comparisons with other lines.
 pub(crate) struct Tokenized<'a> {
+    text: &'a str,
     tokens: Vec<&'a str>,
+    /// The offset in `text` of each token, then the length of `text`: the tokens cover it.
+    offsets: Vec<usize>,
     /// The tokens, interned: equal tokens have the same id.
     ids: Vec<Token>,
     /// Width of all the tokens.
@@ -229,11 +232,24 @@ impl Tokenized<'_> {
             .filter(|(token, _)| token.chars().any(char::is_alphanumeric))
             .map(|(_, id)| id.0)
     }
+
+    /// The width of the text of the tokens `tokens`, without the whitespace at both ends.
+    fn trimmed_width(&self, tokens: Range<usize>) -> usize {
+        self.text[self.offsets[tokens.start]..self.offsets[tokens.end]]
+            .trim()
+            .width()
+    }
 }
 
 /// `text` tokenized, its tokens interned in `ids`.
 pub(crate) fn tokenized<'a>(text: &'a str, ids: &mut HashMap<&'a str, u32>) -> Tokenized<'a> {
     let tokens = tokenize(text);
+    let offsets = iter::once(0)
+        .chain(tokens.iter().scan(0, |offset, token| {
+            *offset += token.len();
+            Some(*offset)
+        }))
+        .collect();
     let token_ids = tokens
         .iter()
         .map(|token| {
@@ -255,7 +271,9 @@ pub(crate) fn tokenized<'a>(text: &'a str, ids: &mut HashMap<&'a str, u32>) -> T
         .map(|(_, width, _)| width)
         .sum();
     Tokenized {
+        text,
         tokens,
+        offsets,
         ids: token_ids,
         width,
         nonblank_width,
@@ -317,7 +335,6 @@ pub(crate) fn is_similar(x: &Tokenized, y: &Tokenized, max_distance: f64) -> boo
 /// The kept tokens are found by `gix-imara-diff`, with the Myers algorithm, like the lines of the
 /// hunks.
 pub(crate) fn tokens_distance(x: &Tokenized, y: &Tokenized) -> f64 {
-    let width = |tokens: &[&str]| tokens.concat().trim().width();
     let mut diff = Diff::default();
     // `num_tokens` is only used by the histogram algorithm.
     diff.compute_with(Algorithm::Myers, &x.ids, &y.ids, /* num_tokens */ 0);
@@ -327,11 +344,11 @@ pub(crate) fn tokens_distance(x: &Tokenized, y: &Tokenized) -> f64 {
                 let (before, after) = (indexes(&hunk.before), indexes(&hunk.after));
                 (
                     before.end,
-                    changed + width(&x.tokens[before.clone()]) + width(&y.tokens[after]),
-                    kept + width(&x.tokens[kept_start..before.start]),
+                    changed + x.trimmed_width(before.clone()) + y.trimmed_width(after),
+                    kept + x.trimmed_width(kept_start..before.start),
                 )
             });
-    let kept = kept + width(&x.tokens[kept_start..]);
+    let kept = kept + x.trimmed_width(kept_start..x.tokens.len());
     let total = changed + 2 * kept;
     if total > 0 {
         changed as f64 / total as f64

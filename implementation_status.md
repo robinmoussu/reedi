@@ -645,8 +645,6 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] moved line detection
  - [x] duplicated moved lines
  - [x] add test that a block moved from one commit to another is not detected as moved
- - [ ] profile and reduce the cost of the move detection: startup +50 % instructions against the
-   parent of its commit, on the generated repository
 
  - [ ] word-level diff
  - [ ] match expected colorscheme (to review after the implementation):
