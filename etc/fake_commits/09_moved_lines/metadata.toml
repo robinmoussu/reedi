@@ -1,0 +1,23 @@
+# A commit for the moved lines: lines swapped inside a file, with the line moving down or the line
+# moving up modified, a block moved unchanged to another file, a block moved to another file with
+# a single line unchanged, a line moved to another hunk of the same file, a duplicated and a
+# deduplicated block, and blocks moved from an inline script or a doc comment, with and without
+# edits.
+hash = "6b2e9f1d4a7c08e3b5f2a961d7c4e0b38a5f2d17"
+parents = ["4d8a1f6c2e9b07d35a1c8e4f6b2d9a07c3e5f184"]
+author = "Tomás Ferreira"
+email = "tomas.ferreira@example.org"
+date = "2026-09-19 17:02:11 +0200"
+subject = "Move lines within and between files"
+body = """
+- the lines `abcd` become `acbd`, with `b` modified inside (src/queue.rs)
+- the same, with `c` modified inside (src/cache.rs)
+- a block moved between two files where all lines are identical (src/net/backoff.rs)
+- a block moved between two files where a single line is identical (src/net/connection.rs)
+- a line moved to another hunk of the same file (src/request.rs)
+- a duplicated block (src/parser.rs to src/gateway.rs, src/proxy.rs and src/server.rs)
+- a deduplicated block (src/download.rs and src/upload.rs to src/progress.rs)
+- inline scripts moved to JavaScript files, unedited (static/theme.js) and edited
+  (static/upload.js)
+- a Rust doc comment moved to a test file (src/duration.rs to tests/duration.rs)
+- a Python doctest moved to a test file (tools/units.py to tests/test_units.py)"""

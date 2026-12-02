@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Upload</title>
+    <script>
+      const theme = localStorage.getItem("theme") ?? "light";
+      document.documentElement.dataset.theme = theme;
+    </script>
+  </head>
+  <body>
+    <form id="upload">
+      <input type="file" name="file">
+      <button>Send</button>
+    </form>
+    <script>
+      const form = document.getElementById("upload");
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const response = await fetch("/upload", { method: "POST", body: new FormData(form) });
+        if (!response.ok) {
+          alert("Upload failed: " + response.status);
+        }
+      });
+    </script>
+  </body>
+</html>

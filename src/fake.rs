@@ -24,6 +24,8 @@ const RTL_SUMMARY: &str = "rtl_summary";
 const RTL_THEN_LTR_SUMMARY: &str = "rtl_then_ltr_summary";
 #[cfg(any(test, feature = "test-support"))]
 const LTR_THEN_RTL_SUMMARY: &str = "ltr_then_rtl_summary";
+#[cfg(any(test, feature = "test-support"))]
+const MOVED_LINES: &str = "moved_lines";
 
 /// All the fake commits, in topological order (oldest first): the folders of
 /// `etc/fake_commits/`, from the highest index to `00`.
@@ -118,6 +120,13 @@ pub fn rtl_then_ltr_summary() -> Commit {
 #[cfg(any(test, feature = "test-support"))]
 pub fn ltr_then_rtl_summary() -> Commit {
     named(LTR_THEN_RTL_SUMMARY)
+}
+
+/// A commit moving lines within and between files, one case of the move detection per group of
+/// files (see its body).
+#[cfg(any(test, feature = "test-support"))]
+pub fn moved_lines() -> Commit {
+    named(MOVED_LINES)
 }
 
 #[cfg(test)]

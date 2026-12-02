@@ -203,12 +203,12 @@ fn compare<T>(
 
 /// `line` as it is tokenized: with each tab replaced by `tab_width` spaces, and followed by a
 /// newline.
-fn prepared(line: &str, tab_width: usize) -> String {
+pub(crate) fn prepared(line: &str, tab_width: usize) -> String {
     line.replace('\t', &" ".repeat(tab_width)) + "\n"
 }
 
 /// A prepared line (see [`prepared()`]), tokenized for its comparisons with other lines.
-struct Tokenized<'a> {
+pub(crate) struct Tokenized<'a> {
     tokens: Vec<&'a str>,
     /// The tokens, interned: equal tokens have the same id.
     ids: Vec<Token>,
@@ -218,8 +218,19 @@ struct Tokenized<'a> {
     sorted: Vec<(u32, usize, bool)>,
 }
 
+impl Tokenized<'_> {
+    /// The ids of the tokens containing an alphanumeric character.
+    pub(crate) fn alphanumeric_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.tokens
+            .iter()
+            .zip(&self.ids)
+            .filter(|(token, _)| token.chars().any(char::is_alphanumeric))
+            .map(|(_, id)| id.0)
+    }
+}
+
 /// `text` tokenized, its tokens interned in `ids`.
-fn tokenized<'a>(text: &'a str, ids: &mut HashMap<&'a str, u32>) -> Tokenized<'a> {
+pub(crate) fn tokenized<'a>(text: &'a str, ids: &mut HashMap<&'a str, u32>) -> Tokenized<'a> {
     let tokens = tokenize(text);
     let token_ids = tokens
         .iter()
@@ -272,7 +283,7 @@ fn common_widths(x: &[(u32, usize, bool)], y: &[(u32, usize, bool)]) -> (usize, 
 
 /// Whether the [`distance()`] between the lines tokenized as `x` and `y` is at most
 /// `max_distance`.
-fn is_similar(x: &Tokenized, y: &Tokenized, max_distance: f64) -> bool {
+pub(crate) fn is_similar(x: &Tokenized, y: &Tokenized, max_distance: f64) -> bool {
     // A lower bound of the distance, much cheaper to compute: the kept tokens are common to both
     // lines, so at least the tokens without whitespace that aren't common are changed, and at most
     // the common tokens are kept.
@@ -289,7 +300,7 @@ fn is_similar(x: &Tokenized, y: &Tokenized, max_distance: f64) -> bool {
 ///
 /// The kept tokens are found by `gix-imara-diff`, with the Myers algorithm, like the lines of the
 /// hunks.
-fn tokens_distance(x: &Tokenized, y: &Tokenized) -> f64 {
+pub(crate) fn tokens_distance(x: &Tokenized, y: &Tokenized) -> f64 {
     let width = |tokens: &[&str]| tokens.concat().trim().width();
     let mut diff = Diff::default();
     // `num_tokens` is only used by the histogram algorithm.

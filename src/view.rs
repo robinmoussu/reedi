@@ -26,13 +26,15 @@ use ratatui::widgets::BorderType;
 use ratatui::widgets::Clear;
 use ratatui::widgets::Padding;
 use ratatui::widgets::Widget;
-use reediif::model::DiffLine;
 use reediif::model::FileChange;
 use reediif::model::FileContentType;
 use reediif::model::FileDiff;
 use reediif::model::Hunk;
 use reediif::model::LineKind;
 use reediif::model::LineNumbers;
+use reediif::moves;
+use reediif::moves::LineId;
+use reediif::moves::Moves;
 use reediif::pairing;
 use reediif::pairing::Pair;
 use unicode_segmentation::UnicodeSegmentation;
@@ -50,9 +52,11 @@ use crate::model::Index;
 use crate::model::NextCommit;
 use crate::model::Revision;
 use crate::model::WorkingDirectory;
+use crate::settings::MAX_MOVE_DISTANCE;
 use crate::settings::MAX_PAIRING_DISTANCE;
 use crate::settings::TAB_WIDTH;
 use crate::theme::LineMarkers;
+use crate::theme::MoveStyle;
 use crate::theme::Shade;
 use crate::theme::Theme;
 use crate::viewport::Viewport;
@@ -526,7 +530,7 @@ fn header_parts(commit: &Commit, theme: &Theme, dates: &DateDisplay) -> Vec<Part
 /// The line number column of a diff row: `│ $line$closing_border`, with `$line` displayed with its
 /// style, or `│     $closing_border` without `number`.
 fn number_column(
-    number: Option<(usize, Style)>,
+    number: Option<(String, Style)>,
     closing_border: &'static str,
     width: usize,
     theme: &Theme,
@@ -542,13 +546,30 @@ fn number_column(
     ]
 }
 
-/// The end of the line number column of the rows of a line of `kind`: the border followed by the
-/// modification marker of the line, in a single span to keep the rows small.
-fn closing_border(kind: LineKind, theme: &Theme) -> &'static str {
+/// What a row of a half of a split row displays, for its marker (see [`LineMarkers`]).
+#[derive(Debug, Clone, Copy)]
+enum HalfRowKind {
+    /// A line that is not moved.
+    Line(LineKind),
+    Moved,
+    /// A copy of a line matched with the moved line of the other half.
+    Copy,
+    /// The path of the file of the copies below.
+    Path,
+}
+
+/// The end of the line number column of the rows of `kind`: the border followed by their marker,
+/// in a single span to keep the rows small.
+fn closing_border(kind: HalfRowKind, theme: &Theme) -> &'static str {
     match (theme.line_markers, kind) {
-        (LineMarkers::Signs, LineKind::Removed) => " │-",
-        (LineMarkers::Signs, LineKind::Added) => " │+",
-        (LineMarkers::Blank, _) | (LineMarkers::Signs, LineKind::Unchanged) => BLANK_CLOSING_BORDER,
+        (LineMarkers::Signs, HalfRowKind::Line(LineKind::Removed)) => " │-",
+        (LineMarkers::Signs, HalfRowKind::Line(LineKind::Added)) => " │+",
+        (LineMarkers::Signs, HalfRowKind::Moved) => " │>",
+        (LineMarkers::Signs, HalfRowKind::Copy) => " │<",
+        (LineMarkers::Signs, HalfRowKind::Path) => " │!",
+        (LineMarkers::Blank, _) | (LineMarkers::Signs, HalfRowKind::Line(LineKind::Unchanged)) => {
+            BLANK_CLOSING_BORDER
+        }
     }
 }
 
@@ -599,37 +620,35 @@ fn line_number_style(kind: LineKind, theme: &Theme) -> Style {
     }
 }
 
-/// The rows displaying `line` (whose line number in its version of the file is `line_number`) in a
-/// half of a split row, `width` columns wide, with the position of their first character. The line
-/// number column is `number_width` wide.
+/// The rows displaying `text` in a half of a split row, `width` columns wide, with the position of
+/// their first character. The line number column is `number_width` wide, and displays `number`
+/// (with its style) on the first row, then `closing_border` on each row.
 ///
-/// If the line is modified, its text area (up to the end of the half) has the background of its
-/// kind, and each row has its modification marker (see [`LineMarkers`]).
+/// The text area (up to the end of the half) has the style `background`.
 ///
 /// A carriage return ending the line is replaced if `final_cr` is [`FinalCr::Shown`], and hidden
 /// otherwise.
+#[allow(clippy::too_many_arguments)]
 fn half_rows(
-    line: &DiffLine,
-    line_number: usize,
+    text: &str,
+    number: Option<(String, Style)>,
+    closing_border: &'static str,
+    background: Style,
     number_width: usize,
     width: usize,
     final_cr: FinalCr,
     theme: &Theme,
 ) -> Result<Vec<(usize, Line<'static>)>, TooNarrow> {
     let text_width = text_width(width, number_width);
-    let background = line_style(line.kind, theme);
-    let code = Part::content(&line.text, background);
+    let code = Part::content(text, background);
     let rows = wrapped(&[code], Breaks::Words, final_cr, text_width, theme)?;
     let last = rows.len() - 1;
+    let mut number = number;
     Ok(rows
         .into_iter()
         .enumerate()
         .map(|(i, (start, columns_count, spans))| {
-            let number = if i == 0 {
-                Some((line_number, line_number_style(line.kind, theme)))
-            } else {
-                None
-            };
+            let number = number.take();
             let marker = if i < last {
                 vec![
                     Span::raw(" ".repeat(text_width.saturating_sub(columns_count))),
@@ -638,16 +657,11 @@ fn half_rows(
             } else {
                 Vec::new()
             };
-            let spans: Vec<_> = number_column(
-                number,
-                closing_border(line.kind, theme),
-                number_width,
-                theme,
-            )
-            .into_iter()
-            .chain(spans)
-            .chain(marker)
-            .collect();
+            let spans: Vec<_> = number_column(number, closing_border, number_width, theme)
+                .into_iter()
+                .chain(spans)
+                .chain(marker)
+                .collect();
             (start, Line::from(spans).style(background))
         })
         .collect())
@@ -1013,6 +1027,11 @@ struct Rows<'a> {
     cancellation: &'a AtomicBool,
     /// The pairs computed by the previous wraps, if they are kept.
     pairs_cache: Option<&'a PairsCache>,
+    /// The files of the revision being added.
+    files: &'a [FileDiff],
+    /// The pairs and the moved lines of the revision being added, if they are kept in
+    /// [`Self::pairs_cache`].
+    layout: Option<&'a RevisionLayout>,
 }
 
 impl<'a> Rows<'a> {
@@ -1034,6 +1053,8 @@ impl<'a> Rows<'a> {
             dates,
             cancellation,
             pairs_cache: None,
+            files: &[],
+            layout: None,
         }
     }
 
@@ -1087,17 +1108,23 @@ impl<'a> Rows<'a> {
         }
         // Each pair of lines displayed side by side is a line (see `Row::line_index`), and so is
         // `MISSING_NEWLINE`.
-        let pairs = match (self.pairs_cache, self.file_index) {
-            (Some(cache), Some(file_index)) => {
-                let file_index = usize::try_from(file_index.get()).expect("u32 fits in usize");
-                cache.0[self.revision_index][file_index][hunk_index]
-                    .get_or_init(|| pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH))
-                    .clone()
-            }
-            _ => pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH),
+        let file_index = self
+            .file_index
+            .map(|file_index| usize::try_from(file_index.get()).expect("u32 fits in usize"));
+        let (pairs, moves) = match (self.layout, file_index) {
+            (Some(layout), Some(file_index)) => (
+                layout.pairs[file_index][hunk_index].clone(),
+                Some(HunkMoves {
+                    moves: &layout.moves,
+                    files: self.files,
+                    file_index,
+                    hunk_index,
+                }),
+            ),
+            _ => (pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH), None),
         };
         let len = pairs.len() + usize::from(missing_newline_kind(hunk).is_some());
-        match self.paired_hunk_rows(hunk, pairs, final_cr) {
+        match self.paired_hunk_rows(hunk, pairs, moves, final_cr) {
             Ok(rows) => {
                 self.rows.extend(rows);
                 self.lines_count += len;
@@ -1119,12 +1146,17 @@ impl<'a> Rows<'a> {
     #[cfg(test)]
     fn hunk_rows(&self, hunk: &Hunk, final_cr: FinalCr) -> Result<Vec<Row>, TooNarrow> {
         let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
-        self.paired_hunk_rows(hunk, pairs, final_cr)
+        self.paired_hunk_rows(hunk, pairs, /* moves */ None, final_cr)
     }
 
     /// The rows displaying the lines of `hunk`, paired as `pairs` says. If one half of a pair has
     /// more rows than the other, or has no line, the other one is padded with rows displaying only
     /// the line number column.
+    ///
+    /// A line of `moves` is displayed with the colors of a line moved inside its hunk, or to (or
+    /// from) another hunk. In the latter case, its other half displays the copies of the lines it
+    /// is matched with in other hunks (see [`HunkMoves::copy_rows()`]), the line being padded
+    /// beside the path rows above its first copy, with its background.
     ///
     /// If a version of the file doesn't end with a newline, but the other one does, they are
     /// followed by `MISSING_NEWLINE`, in the half of this version.
@@ -1132,43 +1164,119 @@ impl<'a> Rows<'a> {
         &self,
         hunk: &Hunk,
         pairs: Vec<Pair>,
+        moves: Option<HunkMoves>,
         final_cr: FinalCr,
     ) -> Result<Vec<Row>, TooNarrow> {
-        let number_width = line_number_width(hunk);
+        let number_width = line_number_width(hunk).max(
+            moves
+                .as_ref()
+                .map_or(0, |moves| moves.copies_number_width(hunk.lines.len())),
+        );
         let numbers = hunk.line_numbers();
         let left_width = usize::from(self.left_width);
         let right_width = usize::from(self.width - self.left_width);
-        let half = |index: Option<usize>, number: fn(&LineNumbers) -> Option<usize>, width| {
+        let half = |index: Option<usize>, side: Side, width| {
             index.map_or(Ok(Vec::new()), |index| {
-                half_rows(
-                    &hunk.lines[index],
-                    number(&numbers[index]).expect("the line is in this version"),
+                let line = &hunk.lines[index];
+                let move_style = moves.as_ref().and_then(|moves| {
+                    moves.matches(index)?;
+                    Some(match moves.other_hunk_matches(index).next() {
+                        Some(_) => side.moved_across_hunks(self.theme),
+                        None => self.theme.moved_inside_hunk,
+                    })
+                });
+                let (row_kind, background, number_style) = match move_style {
+                    Some(style) => (HalfRowKind::Moved, style.line, style.number),
+                    None => (
+                        HalfRowKind::Line(line.kind),
+                        line_style(line.kind, self.theme),
+                        line_number_style(line.kind, self.theme),
+                    ),
+                };
+                let number = match side {
+                    Side::Left => |numbers: &LineNumbers| numbers.before,
+                    Side::Right => |numbers: &LineNumbers| numbers.after,
+                };
+                let number = number(&numbers[index]).expect("the line is in this version");
+                Ok(half_rows(
+                    &line.text,
+                    Some((number.to_string(), number_style)),
+                    closing_border(row_kind, self.theme),
+                    background,
                     number_width,
                     width,
                     final_cr,
                     self.theme,
-                )
+                )?
+                .into_iter()
+                .map(|(start, line)| (Some(start), line))
+                .collect())
             })
         };
+        // The other half, on `side`, of a line displayed alone, after the copy displayed last in
+        // this half.
+        let copies =
+            |index: usize, previous: Option<&DisplayedCopy>, side: Side, width| match &moves {
+                Some(moves) => moves.copy_rows(
+                    index,
+                    previous,
+                    side,
+                    number_width,
+                    width,
+                    final_cr,
+                    self.theme,
+                ),
+                None => Ok(CopyRows::default()),
+            };
+        // The rows of a line moved to (or from) another hunk on `side`, below `fillers_count` rows
+        // with its background.
+        let below = |rows: Vec<(Option<usize>, Line<'static>)>, fillers_count, side: Side| {
+            let background = side.moved_across_hunks(self.theme).line;
+            iter::repeat_with(|| (None, filler(number_width, self.theme).style(background)))
+                .take(fillers_count)
+                .chain(rows)
+                .collect::<Vec<_>>()
+        };
+        let mut previous_copies = (None, None);
         let mut lines = pairs
             .into_iter()
-            .map(|pair| {
-                let left = half(pair.before, |numbers| numbers.before, left_width)?;
-                let right = half(pair.after, |numbers| numbers.after, right_width)?;
-                Ok((left, right))
+            .map(|pair| match (pair.before, pair.after) {
+                (Some(before), None) => {
+                    let copies =
+                        copies(before, previous_copies.1.as_ref(), Side::Right, right_width)?;
+                    previous_copies = (None, copies.last);
+                    let left = half(pair.before, Side::Left, left_width)?;
+                    Ok((below(left, copies.path_rows_count, Side::Left), copies.rows))
+                }
+                (None, Some(after)) => {
+                    let copies = copies(after, previous_copies.0.as_ref(), Side::Left, left_width)?;
+                    previous_copies = (copies.last, None);
+                    let right = half(pair.after, Side::Right, right_width)?;
+                    Ok((
+                        copies.rows,
+                        below(right, copies.path_rows_count, Side::Right),
+                    ))
+                }
+                _ => {
+                    previous_copies = (None, None);
+                    Ok((
+                        half(pair.before, Side::Left, left_width)?,
+                        half(pair.after, Side::Right, right_width)?,
+                    ))
+                }
             })
             .collect::<Result<Vec<_>, TooNarrow>>()?;
         match missing_newline_kind(hunk) {
             Some(LineKind::Removed) => {
                 lines.push((
-                    missing_newline_rows(number_width, left_width, self.theme)?,
+                    with_starts(missing_newline_rows(number_width, left_width, self.theme)?),
                     Vec::new(),
                 ));
             }
             Some(LineKind::Added) => {
                 lines.push((
                     Vec::new(),
-                    missing_newline_rows(number_width, right_width, self.theme)?,
+                    with_starts(missing_newline_rows(number_width, right_width, self.theme)?),
                 ));
             }
             Some(LineKind::Unchanged) | None => {}
@@ -1178,9 +1286,8 @@ impl<'a> Rows<'a> {
             .enumerate()
             .flat_map(|(index, (left, right))| {
                 let len = left.len().max(right.len());
-                let padded = |rows: Vec<(usize, Line<'static>)>| {
+                let padded = |rows: Vec<(Option<usize>, Line<'static>)>| {
                     rows.into_iter()
-                        .map(|(start, line)| (Some(start), line))
                         .chain(iter::repeat_with(|| {
                             (None, filler(number_width, self.theme))
                         }))
@@ -1231,7 +1338,12 @@ impl<'a> Rows<'a> {
     }
 
     /// Add the diff of each of `files`, or `NO_CHANGES` if there are none.
-    fn diff(&mut self, files: &[FileDiff]) -> Result<(), RowsError> {
+    fn diff(&mut self, files: &'a [FileDiff]) -> Result<(), RowsError> {
+        self.files = files;
+        let revision_index = self.revision_index;
+        self.layout = self
+            .pairs_cache
+            .map(|cache| cache.0[revision_index].get_or_init(|| RevisionLayout::new(files)));
         if files.is_empty() {
             self.blank();
             self.text(
@@ -1245,7 +1357,7 @@ impl<'a> Rows<'a> {
             .try_for_each(|(file_index, file)| self.file(file_index, file))
     }
 
-    fn commit(&mut self, commit: &Commit) -> Result<(), RowsError> {
+    fn commit(&mut self, commit: &'a Commit) -> Result<(), RowsError> {
         self.text(&header_parts(commit, self.theme, self.dates), Breaks::Words)?;
         self.body(&commit.body)?;
         // Like `git log -p`, merge commits have no diff.
@@ -1256,7 +1368,7 @@ impl<'a> Rows<'a> {
     }
 
     /// `index for $branch $subject`, or `index for git rebase --continue $subject`
-    fn index(&mut self, index: &Index) -> Result<(), RowsError> {
+    fn index(&mut self, index: &'a Index) -> Result<(), RowsError> {
         let mut header = vec![Part::markup("index", self.theme.hash)];
         if let Some(target) = next_commit_target(&index.next_commit, self.theme) {
             header.push(Part::markup(" for ", self.theme.hash));
@@ -1271,7 +1383,10 @@ impl<'a> Rows<'a> {
         self.diff(&index.files)
     }
 
-    fn working_directory(&mut self, working_directory: &WorkingDirectory) -> Result<(), RowsError> {
+    fn working_directory(
+        &mut self,
+        working_directory: &'a WorkingDirectory,
+    ) -> Result<(), RowsError> {
         self.text(
             &[Part::markup("working directory", self.theme.hash)],
             Breaks::Words,
@@ -1280,7 +1395,7 @@ impl<'a> Rows<'a> {
     }
 
     /// Add `revision`, including the separator below it.
-    fn revision(&mut self, revision: &Revision) -> Result<(), RowsError> {
+    fn revision(&mut self, revision: &'a Revision) -> Result<(), RowsError> {
         match revision {
             Revision::Commit(commit) => self.commit(commit)?,
             Revision::Index(index) => self.index(index)?,
@@ -1295,10 +1410,10 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// The pairs of the lines of each hunk of the displayed revisions (by revision, displayed file and
-/// hunk), computed by the first wrap that needs them: they don't depend on the widths.
+/// The pairs of the lines of each hunk of the displayed revisions, and their moved lines, computed
+/// by the first wrap that needs them: they don't depend on the widths.
 #[derive(Default)]
-pub struct PairsCache(Vec<Vec<Vec<OnceLock<Vec<Pair>>>>>);
+pub struct PairsCache(Vec<OnceLock<RevisionLayout>>);
 
 impl PairsCache {
     /// No pairs computed yet for the hunks of `revisions`.
@@ -1311,14 +1426,432 @@ impl PairsCache {
     }
 
     /// Make room for the pairs of the hunks of `revision`, displayed after the previous ones.
-    pub fn push(&mut self, revision: &Revision) {
-        self.0.push(
-            displayed_files(revision)
-                .iter()
-                .map(|file| file.hunks.iter().map(|_| OnceLock::new()).collect())
-                .collect(),
-        );
+    pub fn push(&mut self, _revision: &Revision) {
+        self.0.push(OnceLock::new());
     }
+}
+
+/// How the lines of the hunks of a revision are displayed.
+struct RevisionLayout {
+    /// The pairs of each hunk, by file and by hunk.
+    pairs: Vec<Vec<Vec<Pair>>>,
+    moves: Moves,
+}
+
+impl RevisionLayout {
+    fn new(files: &[FileDiff]) -> Self {
+        let pairs: Vec<Vec<Vec<Pair>>> = files
+            .iter()
+            .map(|file| {
+                file.hunks
+                    .iter()
+                    .map(|hunk| pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH))
+                    .collect()
+            })
+            .collect();
+        let moves = moves::moves(files, &pairs, MAX_MOVE_DISTANCE, TAB_WIDTH);
+        Self { pairs, moves }
+    }
+}
+
+/// The moved lines of a hunk.
+struct HunkMoves<'a> {
+    moves: &'a Moves,
+    /// The files of the revision of the hunk.
+    files: &'a [FileDiff],
+    file_index: usize,
+    hunk_index: usize,
+}
+
+impl HunkMoves<'_> {
+    /// The lines the line `line_index` of the hunk is matched with, if it is moved.
+    fn matches(&self, line_index: usize) -> Option<&[LineId]> {
+        self.moves.matches(LineId {
+            file_index: self.file_index,
+            hunk_index: self.hunk_index,
+            line_index,
+        })
+    }
+
+    /// The lines the line `line_index` of the hunk is matched with in other hunks.
+    fn other_hunk_matches(&self, line_index: usize) -> impl Iterator<Item = LineId> + '_ {
+        self.matches(line_index)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|line| (line.file_index, line.hunk_index) != (self.file_index, self.hunk_index))
+    }
+
+    /// The copies displayed beside the line `line_index` of the hunk: its matches in other hunks,
+    /// the identical ones (same text, whitespace included) merged into one copy, placed where the
+    /// first of them is.
+    fn merged_copies(&self, line_index: usize) -> Vec<Vec<LineId>> {
+        let mut merged_copies: Vec<Vec<LineId>> = Vec::new();
+        self.other_hunk_matches(line_index).for_each(|line| {
+            match merged_copies
+                .iter_mut()
+                .find(|copy| self.text(copy[0]) == self.text(line))
+            {
+                Some(copy) => copy.push(line),
+                None => merged_copies.push(vec![line]),
+            }
+        });
+        merged_copies
+    }
+
+    /// The number of digits of the widest line number of the copies displayed beside the
+    /// `lines_count` lines of the hunk, 0 if there are none.
+    fn copies_number_width(&self, lines_count: usize) -> usize {
+        (0..lines_count)
+            .flat_map(|line_index| self.merged_copies(line_index).into_iter().flatten())
+            .map(|line| self.number(line).to_string().len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The index of the last line of the hunk in the run of merged copies continuing each other
+    /// that starts with the merged copy `copy` displayed beside the line `line_index`, and the
+    /// last merged copy of that run.
+    fn run_end(&self, line_index: usize, copy: &[LineId]) -> (usize, Vec<LineId>) {
+        let mut last = copy.to_vec();
+        let mut last_line_index = line_index;
+        while let Some(next) = self
+            .merged_copies(last_line_index + 1)
+            .into_iter()
+            .find(|next| continues(next, &last))
+        {
+            last = next;
+            last_line_index += 1;
+        }
+        (last_line_index, last)
+    }
+
+    /// The number displayed in the line number column of the merged copy `copy`, starting a run
+    /// beside the line `line_index` of the hunk, below the copy `previous` of the same half, if
+    /// any: that of the line of `copy` continuing `previous` (its number is one higher), otherwise
+    /// that of the line whose run is continued by the row below (its number is one lower),
+    /// otherwise that of the first line.
+    fn run_start_number(
+        &self,
+        line_index: usize,
+        copy: &[LineId],
+        previous: Option<&DisplayedCopy>,
+    ) -> usize {
+        let numbers: Vec<usize> = copy.iter().map(|&line| self.number(line)).collect();
+        let (last_line_index, last) = self.run_end(line_index, copy);
+        // The copy of the row below the run: the next one beside its last line, otherwise the
+        // first one beside the next line.
+        let last_line_copies = self.merged_copies(last_line_index);
+        let below = last_line_copies
+            .iter()
+            .skip_while(|other| **other != last)
+            .nth(1)
+            .cloned()
+            .or_else(|| self.merged_copies(last_line_index + 1).into_iter().next());
+        let continuing_above = previous.and_then(|previous| {
+            numbers
+                .iter()
+                .position(|&number| number == previous.number + 1)
+        });
+        let continued_below = below.and_then(|below| {
+            last.iter().position(|&line| {
+                below
+                    .iter()
+                    .any(|&other| self.number(other) == self.number(line) + 1)
+            })
+        });
+        numbers[continuing_above.or(continued_below).unwrap_or(0)]
+    }
+
+    /// The rows of the half on `side` next to the moved line `line_index` of the hunk, `width`
+    /// columns wide, whose line number column is `number_width` wide, `previous` being the merged
+    /// copy displayed last in this half by the previous pair, if any.
+    ///
+    /// They display the merged copies of the lines it is matched with in other hunks (see
+    /// [`HunkMoves::merged_copies()`]), each one below a row displaying the paths of their files
+    /// (see [`HunkMoves::path_row()`]), unless it continues the copy of the previous row of the
+    /// half, whose number it then continues; otherwise, it displays the number chosen by
+    /// [`HunkMoves::run_start_number()`].
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows(
+        &self,
+        line_index: usize,
+        previous: Option<&DisplayedCopy>,
+        side: Side,
+        number_width: usize,
+        width: usize,
+        final_cr: FinalCr,
+        theme: &Theme,
+    ) -> Result<CopyRows, TooNarrow> {
+        let style = side.copy(theme);
+        let copies = self.merged_copies(line_index);
+        let text_width = text_width(width, number_width);
+        let continues_previous = |copy: &[LineId], previous: Option<&DisplayedCopy>| {
+            previous.is_some_and(|previous| continues(copy, &previous.lines))
+        };
+        let mut displayed = previous.cloned();
+        let rows = copies
+            .iter()
+            .map(|copy| {
+                let (path, number) = if continues_previous(copy, displayed.as_ref()) {
+                    let previous = displayed.as_ref().expect("the copy continues it");
+                    (None, previous.number + 1)
+                } else {
+                    let (_, last) = self.run_end(line_index, copy);
+                    let path = self.path_row(copy, &last, style, number_width, text_width, theme);
+                    let number = self.run_start_number(line_index, copy, displayed.as_ref());
+                    (Some((None, path)), number)
+                };
+                displayed = Some(DisplayedCopy { lines: copy.clone(), number });
+                let copy_rows = half_rows(
+                    self.text(copy[0]),
+                    Some((number.to_string(), style.number)),
+                    closing_border(HalfRowKind::Copy, theme),
+                    style.line,
+                    number_width,
+                    width,
+                    final_cr,
+                    theme,
+                )?;
+                Ok(path
+                    .into_iter()
+                    .chain(copy_rows.into_iter().map(|(_, line)| (None, line)))
+                    .collect::<Vec<_>>())
+            })
+            .collect::<Result<Vec<_>, TooNarrow>>()?;
+        let path_rows_count = copies
+            .first()
+            .map_or(0, |copy| usize::from(!continues_previous(copy, previous)));
+        Ok(CopyRows {
+            rows: rows.into_iter().flatten().collect(),
+            path_rows_count,
+            last: if copies.is_empty() { None } else { displayed },
+        })
+    }
+
+    /// The row displaying the files of the merged copy `copy`, starting a run of merged copies
+    /// ending with `last`, separated by ` / `, shortened to fit in the text area `text_width`
+    /// columns wide, with the background of the copies `copy_style`, after a line number column
+    /// `number_width` wide.
+    ///
+    /// If `copy` has several lines, each file is displayed as `this file` if it is the file of the
+    /// hunk, otherwise as its path in its version, followed by `: ` and the numbers of its lines
+    /// separated by `, `, as ranges `<first>-<last>` for a run of several rows. If that doesn't
+    /// fit, or if `copy` has a single line, a file is displayed as `(this file)` or as its path,
+    /// followed by ` (<n> copies)` (`(this file, <n> copies)`) if several lines of `copy` are in
+    /// it, the paths being shortened until it fits.
+    fn path_row(
+        &self,
+        copy: &[LineId],
+        last: &[LineId],
+        copy_style: MoveStyle,
+        number_width: usize,
+        text_width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        // The lines of each file, in the order of the files.
+        let files = || copy.chunk_by(|line, next| line.file_index == next.file_index);
+        let path = |lines: &[LineId]| {
+            let file = &self.files[lines[0].file_index];
+            // Invalid UTF-8 is replaced by `�`.
+            match (&file.change, self.kind(lines[0])) {
+                (FileChange::Renamed { from }, LineKind::Removed) => from.to_str_lossy(),
+                _ => file.path.to_str_lossy(),
+            }
+            .to_string()
+        };
+        let numbered_parts = if copy.len() > 1 {
+            let mut lasts = last.iter();
+            let parts = files()
+                .enumerate()
+                .flat_map(|(i, lines)| {
+                    let separator = if i == 0 { "" } else { " / " };
+                    let label = if lines[0].file_index == self.file_index {
+                        "this file".to_string()
+                    } else {
+                        path(lines)
+                    };
+                    let ranges = lines
+                        .iter()
+                        .zip(lasts.by_ref())
+                        .map(|(&first, &last)| {
+                            let (first, last) = (self.number(first), self.number(last));
+                            if first == last {
+                                first.to_string()
+                            } else {
+                                format!("{first}-{last}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    [
+                        Part::markup(separator, Style::new()),
+                        Part::markup(&format!("{label}: {ranges}"), theme.file),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            Some(parts)
+        } else {
+            None
+        };
+        // The versions of each file, from the full one to the shortest one.
+        let files_candidates: Vec<Vec<Vec<Part>>> = files()
+            .map(|lines| {
+                let (file_index, copies_count) = (lines[0].file_index, lines.len());
+                if file_index == self.file_index {
+                    let label = if copies_count == 1 {
+                        "(this file)".to_string()
+                    } else {
+                        format!("(this file, {copies_count} copies)")
+                    };
+                    return vec![vec![Part::markup(&label, theme.file)]];
+                }
+                let path = path(lines);
+                let suffix = if copies_count > 1 {
+                    Some(Part::markup(
+                        &format!(" ({copies_count} copies)"),
+                        theme.file,
+                    ))
+                } else {
+                    None
+                };
+                iter::once(path.to_string())
+                    .chain(shortened_paths(&path))
+                    .map(|path| {
+                        path_component_parts(&path, theme.file)
+                            .into_iter()
+                            .chain(suffix.clone())
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let shortest_count = files_candidates.iter().map(Vec::len).max().unwrap_or(0);
+        let spans = numbered_parts
+            .into_iter()
+            .chain((0..shortest_count).map(|shortening_index| {
+                files_candidates
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, candidates)| {
+                        let separator = if i == 0 {
+                            None
+                        } else {
+                            Some(Part::markup(" / ", Style::new()))
+                        };
+                        separator.into_iter().chain(
+                            candidates[shortening_index.min(candidates.len() - 1)]
+                                .iter()
+                                .cloned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }))
+            .filter_map(|parts| {
+                wrapped(&parts, Breaks::Anywhere, FinalCr::Shown, text_width, theme).ok()
+            })
+            .find(|rows| rows.len() == 1)
+            .and_then(|rows| rows.into_iter().next())
+            .map_or_else(Vec::new, |(_, _, spans)| spans);
+        let background = copy_style
+            .line
+            .bg
+            .map_or(Style::new(), |color| Style::new().bg(color));
+        Line::from_iter(
+            number_column(
+                None,
+                closing_border(HalfRowKind::Path, theme),
+                number_width,
+                theme,
+            )
+            .into_iter()
+            .chain(spans),
+        )
+        .style(background)
+    }
+
+    /// The number of `line` in the version of the file it is in.
+    fn number(&self, line: LineId) -> usize {
+        let numbers =
+            &self.files[line.file_index].hunks[line.hunk_index].line_numbers()[line.line_index];
+        match self.kind(line) {
+            LineKind::Removed => numbers.before,
+            LineKind::Unchanged | LineKind::Added => numbers.after,
+        }
+        .expect("the line is in this version")
+    }
+
+    fn kind(&self, line: LineId) -> LineKind {
+        self.files[line.file_index].hunks[line.hunk_index].lines[line.line_index].kind
+    }
+
+    fn text(&self, line: LineId) -> &str {
+        &self.files[line.file_index].hunks[line.hunk_index].lines[line.line_index].text
+    }
+}
+
+/// A half of a split row.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    /// The style of a line on this side moved to (on the left) or from (on the right) another
+    /// hunk.
+    fn moved_across_hunks(self, theme: &Theme) -> MoveStyle {
+        match self {
+            Side::Left => theme.moved_out_of_hunk,
+            Side::Right => theme.moved_into_hunk,
+        }
+    }
+
+    /// The style of the copies displayed on this side.
+    fn copy(self, theme: &Theme) -> MoveStyle {
+        match self {
+            Side::Left => theme.left_copy,
+            Side::Right => theme.right_copy,
+        }
+    }
+}
+
+/// The rows of a half displaying the copies of the lines a moved line is matched with.
+#[derive(Default)]
+struct CopyRows {
+    rows: Vec<(Option<usize>, Line<'static>)>,
+    /// The number of path rows above the first copy, beside which the moved line is padded.
+    path_rows_count: usize,
+    /// The last merged copy, continued without path row by a merged copy of the next line.
+    last: Option<DisplayedCopy>,
+}
+
+/// A merged copy displayed in a half.
+#[derive(Clone)]
+struct DisplayedCopy {
+    lines: Vec<LineId>,
+    /// The number displayed in its line number column: that of one of its lines.
+    number: usize,
+}
+
+/// Whether the merged copy `copy` continues the merged copy `previous`: each of its lines follows
+/// the line of `previous` at the same position, in the same hunk.
+fn continues(copy: &[LineId], previous: &[LineId]) -> bool {
+    copy.len() == previous.len()
+        && copy.iter().zip(previous).all(|(line, previous)| {
+            (
+                previous.file_index,
+                previous.hunk_index,
+                previous.line_index + 1,
+            ) == (line.file_index, line.hunk_index, line.line_index)
+        })
+}
+
+/// `rows`, with the positions of their first characters as optional.
+fn with_starts(rows: Vec<(usize, Line<'static>)>) -> Vec<(Option<usize>, Line<'static>)> {
+    rows.into_iter()
+        .map(|(start, line)| (Some(start), line))
+        .collect()
 }
 
 /// All the rows displaying `revisions` on a screen `width` columns wide, whose split rows have a
@@ -1985,6 +2518,7 @@ mod tests {
     use ratatui::style::Color;
     use ratatui::style::Modifier;
     use reediif::diff::unmerged;
+    use reediif::model::DiffLine;
     use reediif::test_support::line;
     use reediif::test_support::modified;
     use reediif::test_support::unchanged;
@@ -5741,5 +6275,945 @@ mod tests {
             assert!((0..40).all(|x| buf[(x, 1)].bg == cursor));
             assert!((0..40).all(|x| buf[(x, 0)].bg != cursor));
         }
+    }
+
+    /// Long enough to be a block of moved lines alone.
+    const MOVED_LINE: &str = "let configuration = Configuration::read_from_the_disk();";
+
+    /// A commit of `files` (path and lines), each modified by a single hunk.
+    fn commit_of_files(files: &[(&str, &[(LineKind, &str)])]) -> Commit {
+        commit_of(
+            files
+                .iter()
+                .map(|(path, lines)| {
+                    modified(
+                        path,
+                        lines.iter().map(|(kind, text)| line(*kind, text)).collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The split rows of the hunks of `commits`, displayed with `theme` on a screen wide enough for
+    /// their lines not to be wrapped.
+    fn hunk_halves(commits: &[Commit], theme: &Theme) -> Vec<(Line<'static>, Line<'static>)> {
+        fifty_fifty_rows(&revisions_of(commits), /* width */ 200, theme)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row.content {
+                Content::Split { left, right } => Some((left, right)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The text of `line` after its line number column and its marker, without the spaces ending
+    /// it.
+    fn text_after_number(line: &Line) -> String {
+        let after_border = text(line).split_once(" │").unwrap().1.to_string();
+        after_border
+            .chars()
+            .skip(1)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// The content of the line number column of `line`, without its spaces.
+    fn number_of(line: &Line) -> String {
+        text(line)
+            .trim_start_matches("│ ")
+            .split(" │")
+            .next()
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// The index of the row whose left half displays `text`.
+    fn left_row_index(halves: &[(Line, Line)], text: &str) -> usize {
+        halves
+            .iter()
+            .position(|(left, _)| text_after_number(left) == text)
+            .unwrap()
+    }
+
+    /// The line number column and the text of each right half of `halves`.
+    fn right_numbers_and_texts(halves: &[(Line, Line)]) -> Vec<(String, String)> {
+        halves
+            .iter()
+            .map(|(_, right)| (number_of(right), text_after_number(right)))
+            .collect()
+    }
+
+    /// A line number column and a text, as compared to the ones of a half.
+    fn number_and_text(number: &str, text: &str) -> (String, String) {
+        (number.to_string(), text.to_string())
+    }
+
+    #[test]
+    fn moved_lines_have_the_moved_colors_and_a_copy_of_their_match_below_its_path() {
+        let commit = commit_of_files(&[
+            ("a.rs", &[(LineKind::Removed, MOVED_LINE)]),
+            ("b.rs", &[(LineKind::Added, MOVED_LINE)]),
+        ]);
+        for theme in &themes() {
+            let halves = hunk_halves(std::slice::from_ref(&commit), theme);
+            let [
+                (_, removed_path),
+                (removed, removed_copy),
+                (added_path, _),
+                (added_copy, added),
+            ] = &halves[..]
+            else {
+                panic!("{halves:?}");
+            };
+            assert_eq!(
+                style_in(removed, MOVED_LINE).bg,
+                theme.moved_out_of_hunk.line.bg
+            );
+            assert_eq!(
+                style_in(added, MOVED_LINE).bg,
+                theme.moved_into_hunk.line.bg
+            );
+            assert_eq!(style_in(removed, "1"), theme.moved_out_of_hunk.number);
+            assert_eq!(text_after_number(removed_path), "b.rs");
+            assert_eq!(text_after_number(added_path), "a.rs");
+            // Identical lines still display a copy.
+            for copy in [removed_copy, added_copy] {
+                assert_eq!(number_of(copy), "1");
+                assert_eq!(text_after_number(copy), MOVED_LINE);
+            }
+        }
+    }
+
+    #[test]
+    fn other_half_of_a_modified_moved_line_displays_a_copy_of_its_match() {
+        // Below an identical line, so that it is matched across files.
+        let edited = MOVED_LINE.replace("let configuration", "let settings");
+        let commit = commit_of_files(&[
+            (
+                "a.rs",
+                &[
+                    (LineKind::Removed, "fn main() {"),
+                    (LineKind::Removed, MOVED_LINE),
+                ],
+            ),
+            (
+                "b.rs",
+                &[(LineKind::Added, "fn main() {"), (LineKind::Added, &edited)],
+            ),
+        ]);
+        for theme in &themes() {
+            let halves = hunk_halves(std::slice::from_ref(&commit), theme);
+            let (_, copy) = &halves[left_row_index(&halves, MOVED_LINE)];
+            assert_eq!(number_of(copy), "2");
+            assert_eq!(text_after_number(copy), edited);
+            assert_eq!(style_in(copy, &edited), theme.right_copy.line);
+            let copy_index = halves
+                .iter()
+                .position(|(_, right)| text_after_number(right) == edited)
+                .unwrap();
+            assert_eq!(text_after_number(&halves[copy_index].0), MOVED_LINE);
+        }
+    }
+
+    #[test]
+    fn copies_of_a_duplicated_line_are_on_their_own_rows_below_their_paths() {
+        let (http, grpc) = (
+            MOVED_LINE.replace("disk()", "disk(http)"),
+            MOVED_LINE.replace("disk()", "disk(grpc)"),
+        );
+        let commit = commit_of_files(&[
+            (
+                "a.rs",
+                &[
+                    (LineKind::Removed, "fn main() {"),
+                    (LineKind::Removed, MOVED_LINE),
+                ],
+            ),
+            (
+                "b.rs",
+                &[(LineKind::Added, "fn main() {"), (LineKind::Added, &http)],
+            ),
+            (
+                "c.rs",
+                &[(LineKind::Added, "fn main() {"), (LineKind::Added, &grpc)],
+            ),
+        ]);
+        let halves = hunk_halves(std::slice::from_ref(&commit), &Theme::monochrome());
+        let moved = left_row_index(&halves, MOVED_LINE);
+        assert_eq!(
+            right_numbers_and_texts(&halves[moved - 1..=moved + 2]),
+            [
+                number_and_text("", "b.rs"),
+                number_and_text("2", &http),
+                number_and_text("", "c.rs"),
+                number_and_text("2", &grpc),
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_copies_are_merged_into_one_row() {
+        let edited = MOVED_LINE.replace("let configuration", "let settings");
+        let commit = commit_of_files(&[
+            (
+                "a.rs",
+                &[
+                    (LineKind::Removed, "fn main() {"),
+                    (LineKind::Removed, MOVED_LINE),
+                ],
+            ),
+            (
+                "b.rs",
+                &[(LineKind::Added, "fn main() {"), (LineKind::Added, &edited)],
+            ),
+            (
+                "c.rs",
+                &[(LineKind::Added, "fn main() {"), (LineKind::Added, &edited)],
+            ),
+        ]);
+        let halves = hunk_halves(std::slice::from_ref(&commit), &Theme::monochrome());
+        let moved = left_row_index(&halves, MOVED_LINE);
+        // The merged copy of `edited` continues the merged copy of `fn main() {` (no path row).
+        assert_eq!(
+            right_numbers_and_texts(&halves[moved - 2..=moved]),
+            [
+                number_and_text("", "b.rs: 1-2 / c.rs: 1-2"),
+                number_and_text("1", "fn main() {"),
+                number_and_text("2", &edited),
+            ]
+        );
+        assert_ne!(text_after_number(&halves[moved + 1].1), edited);
+    }
+
+    #[test]
+    fn copies_from_another_hunk_of_the_file_are_below_this_file() {
+        let mut file = modified("a.rs", vec![line(LineKind::Removed, MOVED_LINE)]);
+        file.hunks.push(Hunk {
+            before_first_line: 21,
+            after_first_line: 20,
+            lines: vec![line(LineKind::Added, MOVED_LINE)],
+        });
+        let halves = hunk_halves(&[commit_of(vec![file])], &Theme::monochrome());
+        let moved = left_row_index(&halves, MOVED_LINE);
+        assert_eq!(
+            right_numbers_and_texts(&halves[moved - 1..=moved]),
+            [
+                number_and_text("", "(this file)"),
+                number_and_text("20", MOVED_LINE),
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_copies_of_a_file_display_their_numbers() {
+        let commit = commit_of_files(&[
+            ("a.rs", &[(LineKind::Removed, MOVED_LINE)]),
+            (
+                "b.rs",
+                &[
+                    (LineKind::Added, MOVED_LINE),
+                    (LineKind::Unchanged, ""),
+                    (LineKind::Added, MOVED_LINE),
+                ],
+            ),
+        ]);
+        let halves = hunk_halves(std::slice::from_ref(&commit), &Theme::monochrome());
+        let moved = left_row_index(&halves, MOVED_LINE);
+        assert_eq!(
+            right_numbers_and_texts(&halves[moved - 1..=moved]),
+            [
+                number_and_text("", "b.rs: 1, 3"),
+                number_and_text("1", MOVED_LINE),
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_copies_of_a_file_are_counted_if_their_numbers_do_not_fit() {
+        // Short enough to fit in the narrow right half, long enough to be moved.
+        const SHORT_LINE: &str = "read_configuration_file();";
+        // 8 copies: `b.rs: 1, 3, 5, 7, 9, 11, 13, 15` doesn't fit, `b.rs (8 copies)` does.
+        let copies: Vec<_> = (0..8)
+            .flat_map(|_| [(LineKind::Added, SHORT_LINE), (LineKind::Unchanged, "")])
+            .collect();
+        let commit = commit_of_files(&[
+            ("a.rs", &[(LineKind::Removed, SHORT_LINE)]),
+            ("b.rs", &copies),
+        ]);
+        let theme = Theme::monochrome();
+        let halves: Vec<_> =
+            fifty_fifty_rows(&revisions_of(&[commit]), /* width */ 70, &theme)
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| match row.content {
+                    Content::Split { left, right } => Some((left, right)),
+                    _ => None,
+                })
+                .collect();
+        let moved = left_row_index(&halves, SHORT_LINE);
+        assert_eq!(
+            right_numbers_and_texts(&halves[moved - 1..=moved]),
+            [
+                number_and_text("", "b.rs (8 copies)"),
+                number_and_text("1", SHORT_LINE),
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_copy_displays_the_number_continuing_the_row_above() {
+        const FIRST_LINE: &str = "terminal.enter_the_alternate_screen();";
+        // `FIRST_LINE` is copied to `c.rs` only, at line 8, and `MOVED_LINE` to `b.rs` at line 1
+        // and to `c.rs` at line 9: its merged copy displays 9, continuing the copy above.
+        let c = iter::repeat_n((LineKind::Unchanged, ""), 7)
+            .chain([(LineKind::Added, FIRST_LINE), (LineKind::Added, MOVED_LINE)])
+            .collect::<Vec<_>>();
+        let commit = commit_of_files(&[
+            (
+                "a.rs",
+                &[
+                    (LineKind::Removed, FIRST_LINE),
+                    (LineKind::Removed, MOVED_LINE),
+                ],
+            ),
+            ("b.rs", &[(LineKind::Added, MOVED_LINE)]),
+            ("c.rs", &c),
+        ]);
+        let halves = hunk_halves(std::slice::from_ref(&commit), &Theme::monochrome());
+        let first = left_row_index(&halves, FIRST_LINE);
+        assert_eq!(
+            right_numbers_and_texts(&halves[first - 1..=first + 2]),
+            [
+                number_and_text("", "c.rs"),
+                number_and_text("8", FIRST_LINE),
+                number_and_text("", "b.rs: 1 / c.rs: 9"),
+                number_and_text("9", MOVED_LINE),
+            ]
+        );
+    }
+
+    /// The split rows of the files at `paths` in the moved-lines fake commit, displayed in
+    /// monochrome on a screen wide enough for their lines not to be wrapped, each as its two halves
+    /// without their trailing spaces, separated by ` ┃ `.
+    fn moved_lines_rows(paths: &[&str]) -> Vec<String> {
+        let commit = fake::moved_lines();
+        let file_indexes: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let file_index = commit
+                    .files
+                    .iter()
+                    .position(|file| file.path == *path)
+                    .unwrap_or_else(|| panic!("no file {path}"));
+                NonMaxU32::new(u32::try_from(file_index).unwrap())
+            })
+            .collect();
+        fifty_fifty_rows(
+            &revisions_of(std::slice::from_ref(&commit)),
+            /* width */ 240,
+            &Theme::monochrome(),
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|row| file_indexes.contains(&row.file_index))
+        .filter_map(|row| match row.content {
+            Content::Split { left, right } => Some(format!(
+                "{} ┃ {}",
+                text(&left).trim_end(),
+                text(&right).trim_end()
+            )),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Assert that `rows` are one of `renderings`.
+    fn assert_rows_are_one_of(rows: Vec<String>, renderings: &[&[&str]]) {
+        assert!(
+            renderings.iter().any(|rendering| rows == *rendering),
+            "{rows:#?}"
+        );
+    }
+
+    /// The lines `abcd` become `acbd`, `b` edited: `b` moves down, inside its hunk, so it has no copy.
+    #[test]
+    fn swapped_line_edited_and_moving_down_is_moved_inside_its_hunk() {
+        assert_eq!(
+            moved_lines_rows(&["src/queue.rs"]),
+            [
+                "│   │ ┃ │ 1 │+use std::cmp::Reverse;",
+                "│ 1 │ use std::collections::VecDeque; ┃ │ 2 │ use std::collections::VecDeque;",
+                "│ 2 │ use std::time::Instant; ┃ │ 3 │ use std::time::Instant;",
+                "│ 3 │ ┃ │ 4 │",
+                "│  8 │ /// Orders the pending requests, and drops those that can no longer be sent. ┃ │  9 │ /// Orders the pending requests, and drops those that can no longer be sent.",
+                "│  9 │ pub fn schedule(queue: &mut VecDeque<Request>) { ┃ │ 10 │ pub fn schedule(queue: &mut VecDeque<Request>) {",
+                "│ 10 │     let now = Instant::now(); ┃ │ 11 │     let now = Instant::now();",
+                "│ 11 │>    queue.make_contiguous().sort_by_key(|request| request.priority); ┃ │    │",
+                "│ 12 │     queue.retain(|request| request.is_valid() && !request.is_expired(now)); ┃ │ 12 │     queue.retain(|request| request.is_valid() && !request.is_expired(now));",
+                "│    │ ┃ │ 13 │>    queue.make_contiguous().sort_by_key(|request| Reverse(request.priority));",
+                "│ 13 │     queue.truncate(MAXIMUM_QUEUE_LENGTH); ┃ │ 14 │     queue.truncate(MAXIMUM_QUEUE_LENGTH);",
+                "│ 14 │ } ┃ │ 15 │ }",
+            ]
+        );
+    }
+
+    /// The lines `abcd` become `acbd`, `c` edited: `c` moves up, inside its hunk, so it has no copy.
+    #[test]
+    fn swapped_line_edited_and_moving_up_is_moved_inside_its_hunk() {
+        assert_eq!(
+            moved_lines_rows(&["src/cache.rs"]),
+            [
+                "│  5 │     /// Removes the expired entries, and those beyond the capacity. ┃ │  5 │     /// Removes the expired entries, and those beyond the capacity.",
+                "│  6 │     pub fn evict(&mut self, now: Instant) -> io::Result<()> { ┃ │  6 │     pub fn evict(&mut self, now: Instant) -> io::Result<()> {",
+                "│  7 │         self.remove_expired_entries(now); ┃ │  7 │         self.remove_expired_entries(now);",
+                "│    │ ┃ │  8 │>        self.flush_dirty_entries(&self.disk, Flush::Background)?;",
+                "│  8 │         self.entries.shrink_to(self.capacity); ┃ │  9 │         self.entries.shrink_to(self.capacity);",
+                "│  9 │>        self.flush_dirty_entries(&self.disk)?; ┃ │    │",
+                "│ 10 │         self.statistics.record_eviction(self.entries.len()); ┃ │ 10 │         self.statistics.record_eviction(self.entries.len());",
+                "│ 11 │         Ok(()) ┃ │ 11 │         Ok(())",
+                "│ 12 │     } ┃ │ 12 │     }",
+            ]
+        );
+    }
+
+    /// A block moved unchanged to another file, with a blank line at its edge, which is not moved.
+    #[test]
+    fn block_moved_unchanged_to_another_file_has_copies_below_its_path() {
+        // `use std::time::Duration;` is shorter than a block of moved lines needs: it may be moved
+        // or not.
+        assert_rows_are_one_of(
+            moved_lines_rows(&["src/net/retry.rs", "src/net/backoff.rs"]),
+            &[
+                &[
+                    "│    │ ┃ │  1 │+use std::time::Duration;",
+                    "│    │ ┃ │  2 │+",
+                    "│    │!src/net/retry.rs ┃ │    │",
+                    "│  5 │<const INITIAL_DELAY: Duration = Duration::from_millis(100); ┃ │  3 │>const INITIAL_DELAY: Duration = Duration::from_millis(100);",
+                    "│    │ ┃ │  4 │+",
+                    "│    │!src/net/retry.rs ┃ │    │",
+                    "│ 21 │</// Returns the delay before the attempt `attempt_index`, doubled after each attempt. ┃ │  5 │>/// Returns the delay before the attempt `attempt_index`, doubled after each attempt.",
+                    "│ 22 │<pub fn backoff_delay(attempt_index: u32) -> Duration { ┃ │  6 │>pub fn backoff_delay(attempt_index: u32) -> Duration {",
+                    "│ 23 │<    INITIAL_DELAY * 2u32.pow(attempt_index) ┃ │  7 │>    INITIAL_DELAY * 2u32.pow(attempt_index)",
+                    "│ 24 │<} ┃ │  8 │>}",
+                    "│ 1 │ use std::thread; ┃ │ 1 │ use std::thread;",
+                    "│ 2 │-use std::time::Duration; ┃ │   │",
+                    "│   │ ┃ │ 2 │+",
+                    "│   │ ┃ │ 3 │+use super::backoff::backoff_delay;",
+                    "│ 3 │ ┃ │ 4 │",
+                    "│ 4 │ const MAXIMUM_ATTEMPTS: u32 = 5; ┃ │ 5 │ const MAXIMUM_ATTEMPTS: u32 = 5;",
+                    "│   │ ┃ │   │!src/net/backoff.rs",
+                    "│ 5 │>const INITIAL_DELAY: Duration = Duration::from_millis(100); ┃ │ 3 │<const INITIAL_DELAY: Duration = Duration::from_millis(100);",
+                    "│ 6 │ ┃ │ 6 │",
+                    "│ 7 │ /// Calls `operation` until it succeeds, waiting longer after each failure. ┃ │ 7 │ /// Calls `operation` until it succeeds, waiting longer after each failure.",
+                    "│ 8 │ pub fn retry<T, E>(mut operation: impl FnMut() -> Result<T, E>) -> Result<T, E> { ┃ │ 8 │ pub fn retry<T, E>(mut operation: impl FnMut() -> Result<T, E>) -> Result<T, E> {",
+                    "│ 17 │         } ┃ │ 17 │         }",
+                    "│ 18 │     } ┃ │ 18 │     }",
+                    "│ 19 │ } ┃ │ 19 │ }",
+                    "│ 20 │- ┃ │    │",
+                    "│    │ ┃ │    │!src/net/backoff.rs",
+                    "│ 21 │>/// Returns the delay before the attempt `attempt_index`, doubled after each attempt. ┃ │  5 │</// Returns the delay before the attempt `attempt_index`, doubled after each attempt.",
+                    "│ 22 │>pub fn backoff_delay(attempt_index: u32) -> Duration { ┃ │  6 │<pub fn backoff_delay(attempt_index: u32) -> Duration {",
+                    "│ 23 │>    INITIAL_DELAY * 2u32.pow(attempt_index) ┃ │  7 │<    INITIAL_DELAY * 2u32.pow(attempt_index)",
+                    "│ 24 │>} ┃ │  8 │<}",
+                ],
+                &[
+                    "│       │!src/client.rs / src/net/retry.rs ┃ │       │",
+                    "│ 3 / 2 │<use std::time::Duration; ┃ │     1 │>use std::time::Duration;",
+                    "│       │!src/duration.rs ┃ │       │",
+                    "│     7 │</// use std::time::Duration; ┃ │       │",
+                    "│       │ ┃ │     2 │+",
+                    "│       │!src/net/retry.rs ┃ │       │",
+                    "│     5 │<const INITIAL_DELAY: Duration = Duration::from_millis(100); ┃ │     3 │>const INITIAL_DELAY: Duration = Duration::from_millis(100);",
+                    "│       │ ┃ │     4 │+",
+                    "│       │!src/net/retry.rs ┃ │       │",
+                    "│    21 │</// Returns the delay before the attempt `attempt_index`, doubled after each attempt. ┃ │     5 │>/// Returns the delay before the attempt `attempt_index`, doubled after each attempt.",
+                    "│    22 │<pub fn backoff_delay(attempt_index: u32) -> Duration { ┃ │     6 │>pub fn backoff_delay(attempt_index: u32) -> Duration {",
+                    "│    23 │<    INITIAL_DELAY * 2u32.pow(attempt_index) ┃ │     7 │>    INITIAL_DELAY * 2u32.pow(attempt_index)",
+                    "│    24 │<} ┃ │     8 │>}",
+                    "│         1 │ use std::thread; ┃ │         1 │ use std::thread;",
+                    "│           │ ┃ │           │!src/net/backoff.rs / src/net/connection.rs / tests/duration.rs",
+                    "│         2 │>use std::time::Duration; ┃ │ 1 / 3 / 2 │<use std::time::Duration;",
+                    "│           │ ┃ │         2 │+",
+                    "│           │ ┃ │         3 │+use super::backoff::backoff_delay;",
+                    "│         3 │ ┃ │         4 │",
+                    "│         4 │ const MAXIMUM_ATTEMPTS: u32 = 5; ┃ │         5 │ const MAXIMUM_ATTEMPTS: u32 = 5;",
+                    "│           │ ┃ │           │!src/net/backoff.rs",
+                    "│         5 │>const INITIAL_DELAY: Duration = Duration::from_millis(100); ┃ │         3 │<const INITIAL_DELAY: Duration = Duration::from_millis(100);",
+                    "│         6 │ ┃ │         6 │",
+                    "│         7 │ /// Calls `operation` until it succeeds, waiting longer after each failure. ┃ │         7 │ /// Calls `operation` until it succeeds, waiting longer after each failure.",
+                    "│         8 │ pub fn retry<T, E>(mut operation: impl FnMut() -> Result<T, E>) -> Result<T, E> { ┃ │         8 │ pub fn retry<T, E>(mut operation: impl FnMut() -> Result<T, E>) -> Result<T, E> {",
+                    "│ 17 │         } ┃ │ 17 │         }",
+                    "│ 18 │     } ┃ │ 18 │     }",
+                    "│ 19 │ } ┃ │ 19 │ }",
+                    "│ 20 │- ┃ │    │",
+                    "│    │ ┃ │    │!src/net/backoff.rs",
+                    "│ 21 │>/// Returns the delay before the attempt `attempt_index`, doubled after each attempt. ┃ │  5 │</// Returns the delay before the attempt `attempt_index`, doubled after each attempt.",
+                    "│ 22 │>pub fn backoff_delay(attempt_index: u32) -> Duration { ┃ │  6 │<pub fn backoff_delay(attempt_index: u32) -> Duration {",
+                    "│ 23 │>    INITIAL_DELAY * 2u32.pow(attempt_index) ┃ │  7 │<    INITIAL_DELAY * 2u32.pow(attempt_index)",
+                    "│ 24 │>} ┃ │  8 │<}",
+                ],
+            ],
+        );
+    }
+
+    /// Constants moved to another file, only one of them unchanged, with the code reading that one,
+    /// unchanged.
+    #[test]
+    fn block_moved_to_another_file_with_a_single_identical_line_has_copies_below_its_path() {
+        // `use std::time::Duration;` is shorter than a block of moved lines needs: it may be moved
+        // or not.
+        assert_rows_are_one_of(
+            moved_lines_rows(&["src/client.rs", "src/net/connection.rs"]),
+            &[
+                &[
+                    "│  1 │-use std::io::{self, Read, Write}; ┃ │  1 │+use std::io::{self, Write};",
+                    "│  2 │ use std::net::{SocketAddr, TcpStream}; ┃ │  2 │ use std::net::{SocketAddr, TcpStream};",
+                    "│    │ ┃ │    │!src/net/connection.rs",
+                    "│  3 │>use std::time::Duration; ┃ │  3 │<use std::time::Duration;",
+                    "│  4 │ ┃ │  3 │",
+                    "│    │ ┃ │    │!src/net/connection.rs",
+                    "│  5 │>const CONNECT_TIMEOUT: Duration = Duration::from_secs(30); ┃ │  5 │<pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);",
+                    "│  6 │>const READ_TIMEOUT: Duration = Duration::from_secs(30); ┃ │  6 │<pub const READ_TIMEOUT: Duration = Duration::from_secs(60);",
+                    "│  7 │>const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024; ┃ │  7 │<const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024;",
+                    "│    │ ┃ │  4 │+use crate::net::connection::{read_response, CONNECT_TIMEOUT, READ_TIMEOUT};",
+                    "│  8 │ ┃ │  5 │",
+                    "│  9 │ /// Sends `request` to `address` and returns the response. ┃ │  6 │ /// Sends `request` to `address` and returns the response.",
+                    "│ 10 │ pub fn send(address: &SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> { ┃ │  7 │ pub fn send(address: &SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {",
+                    "│ 11 │     let mut stream = TcpStream::connect_timeout(address, CONNECT_TIMEOUT)?; ┃ │  8 │     let mut stream = TcpStream::connect_timeout(address, CONNECT_TIMEOUT)?;",
+                    "│ 12 │     stream.set_read_timeout(Some(READ_TIMEOUT))?; ┃ │  9 │     stream.set_read_timeout(Some(READ_TIMEOUT))?;",
+                    "│ 13 │     stream.write_all(request)?; ┃ │ 10 │     stream.write_all(request)?;",
+                    "│    │ ┃ │    │!src/net/connection.rs",
+                    "│ 14 │>    let mut response = Vec::new(); ┃ │ 11 │<    let mut response = Vec::new();",
+                    "│ 15 │>    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?; ┃ │ 12 │<    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?;",
+                    "│ 16 │>    Ok(response) ┃ │ 13 │<    Ok(response)",
+                    "│    │ ┃ │ 11 │+    read_response(&mut stream)",
+                    "│ 17 │ } ┃ │ 12 │ }",
+                    "│    │ ┃ │  1 │+use std::io::{self, Read};",
+                    "│    │ ┃ │  2 │+use std::net::TcpStream;",
+                    "│    │!src/client.rs ┃ │    │",
+                    "│  3 │<use std::time::Duration; ┃ │  3 │>use std::time::Duration;",
+                    "│    │ ┃ │  4 │+",
+                    "│    │!src/client.rs ┃ │    │",
+                    "│  5 │<const CONNECT_TIMEOUT: Duration = Duration::from_secs(30); ┃ │  5 │>pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);",
+                    "│  6 │<const READ_TIMEOUT: Duration = Duration::from_secs(30); ┃ │  6 │>pub const READ_TIMEOUT: Duration = Duration::from_secs(60);",
+                    "│  7 │<const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024; ┃ │  7 │>const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024;",
+                    "│    │ ┃ │  8 │+",
+                    "│    │ ┃ │  9 │+/// Reads the response from `stream`, up to `MAXIMUM_RESPONSE_LENGTH` bytes.",
+                    "│    │ ┃ │ 10 │+pub fn read_response(stream: &mut TcpStream) -> io::Result<Vec<u8>> {",
+                    "│    │!src/client.rs ┃ │    │",
+                    "│ 14 │<    let mut response = Vec::new(); ┃ │ 11 │>    let mut response = Vec::new();",
+                    "│ 15 │<    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?; ┃ │ 12 │>    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?;",
+                    "│ 16 │<    Ok(response) ┃ │ 13 │>    Ok(response)",
+                    "│    │ ┃ │ 14 │+}",
+                ],
+                &[
+                    "│         1 │-use std::io::{self, Read, Write}; ┃ │         1 │+use std::io::{self, Write};",
+                    "│         2 │ use std::net::{SocketAddr, TcpStream}; ┃ │         2 │ use std::net::{SocketAddr, TcpStream};",
+                    "│           │ ┃ │           │!src/net/backoff.rs / src/net/connection.rs / tests/duration.rs",
+                    "│         3 │>use std::time::Duration; ┃ │ 1 / 3 / 2 │<use std::time::Duration;",
+                    "│         4 │ ┃ │         3 │",
+                    "│           │ ┃ │           │!src/net/connection.rs",
+                    "│         5 │>const CONNECT_TIMEOUT: Duration = Duration::from_secs(30); ┃ │         5 │<pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);",
+                    "│         6 │>const READ_TIMEOUT: Duration = Duration::from_secs(30); ┃ │         6 │<pub const READ_TIMEOUT: Duration = Duration::from_secs(60);",
+                    "│         7 │>const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024; ┃ │         7 │<const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024;",
+                    "│           │ ┃ │         4 │+use crate::net::connection::{read_response, CONNECT_TIMEOUT, READ_TIMEOUT};",
+                    "│         8 │ ┃ │         5 │",
+                    "│         9 │ /// Sends `request` to `address` and returns the response. ┃ │         6 │ /// Sends `request` to `address` and returns the response.",
+                    "│        10 │ pub fn send(address: &SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> { ┃ │         7 │ pub fn send(address: &SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {",
+                    "│        11 │     let mut stream = TcpStream::connect_timeout(address, CONNECT_TIMEOUT)?; ┃ │         8 │     let mut stream = TcpStream::connect_timeout(address, CONNECT_TIMEOUT)?;",
+                    "│        12 │     stream.set_read_timeout(Some(READ_TIMEOUT))?; ┃ │         9 │     stream.set_read_timeout(Some(READ_TIMEOUT))?;",
+                    "│        13 │     stream.write_all(request)?; ┃ │        10 │     stream.write_all(request)?;",
+                    "│           │ ┃ │           │!src/net/connection.rs",
+                    "│        14 │>    let mut response = Vec::new(); ┃ │        11 │<    let mut response = Vec::new();",
+                    "│        15 │>    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?; ┃ │        12 │<    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?;",
+                    "│        16 │>    Ok(response) ┃ │        13 │<    Ok(response)",
+                    "│           │ ┃ │        11 │+    read_response(&mut stream)",
+                    "│        17 │ } ┃ │        12 │ }",
+                    "│       │ ┃ │     1 │+use std::io::{self, Read};",
+                    "│       │ ┃ │     2 │+use std::net::TcpStream;",
+                    "│       │!src/client.rs / src/net/retry.rs ┃ │       │",
+                    "│ 3 / 2 │<use std::time::Duration; ┃ │     3 │>use std::time::Duration;",
+                    "│       │!src/duration.rs ┃ │       │",
+                    "│     7 │</// use std::time::Duration; ┃ │       │",
+                    "│       │ ┃ │     4 │+",
+                    "│       │!src/client.rs ┃ │       │",
+                    "│     5 │<const CONNECT_TIMEOUT: Duration = Duration::from_secs(30); ┃ │     5 │>pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);",
+                    "│     6 │<const READ_TIMEOUT: Duration = Duration::from_secs(30); ┃ │     6 │>pub const READ_TIMEOUT: Duration = Duration::from_secs(60);",
+                    "│     7 │<const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024; ┃ │     7 │>const MAXIMUM_RESPONSE_LENGTH: usize = 10 * 1024 * 1024;",
+                    "│       │ ┃ │     8 │+",
+                    "│       │ ┃ │     9 │+/// Reads the response from `stream`, up to `MAXIMUM_RESPONSE_LENGTH` bytes.",
+                    "│       │ ┃ │    10 │+pub fn read_response(stream: &mut TcpStream) -> io::Result<Vec<u8>> {",
+                    "│       │!src/client.rs ┃ │       │",
+                    "│    14 │<    let mut response = Vec::new(); ┃ │    11 │>    let mut response = Vec::new();",
+                    "│    15 │<    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?; ┃ │    12 │>    stream.by_ref().take(MAXIMUM_RESPONSE_LENGTH as u64).read_to_end(&mut response)?;",
+                    "│    16 │<    Ok(response) ┃ │    13 │>    Ok(response)",
+                    "│       │ ┃ │    14 │+}",
+                ],
+            ],
+        );
+    }
+
+    /// A line moved to another hunk of its file.
+    #[test]
+    fn line_moved_to_another_hunk_of_its_file_has_copies_below_this_file() {
+        assert_eq!(
+            moved_lines_rows(&["src/request.rs"]),
+            [
+                "│  1 │ use std::time::Instant; ┃ │  1 │ use std::time::Instant;",
+                "│  2 │ ┃ │  2 │",
+                "│    │!(this file) ┃ │    │",
+                "│ 19 │<const MAXIMUM_BODY_LENGTH: usize = 1 << 20; ┃ │  3 │>const MAXIMUM_BODY_LENGTH: usize = 1 << 20;",
+                "│    │ ┃ │  4 │+",
+                "│  3 │ pub struct Request { ┃ │  5 │ pub struct Request {",
+                "│  4 │     pub priority: u8, ┃ │  6 │     pub priority: u8,",
+                "│  5 │     pub deadline: Instant, ┃ │  7 │     pub deadline: Instant,",
+                "│ 15 │         now > self.deadline ┃ │ 17 │         now > self.deadline",
+                "│ 16 │     } ┃ │ 18 │     }",
+                "│ 17 │ } ┃ │ 19 │ }",
+                "│ 18 │- ┃ │    │",
+                "│    │ ┃ │    │!(this file)",
+                "│ 19 │>const MAXIMUM_BODY_LENGTH: usize = 1 << 20; ┃ │  3 │<const MAXIMUM_BODY_LENGTH: usize = 1 << 20;",
+            ]
+        );
+    }
+
+    /// A block duplicated to three files: a line unchanged in all three, a line edited the same way
+    /// in all three, a line edited in only one of them, and lines one row lower in one of them.
+    #[test]
+    fn identical_copies_of_a_duplicated_block_are_merged() {
+        assert_eq!(
+            moved_lines_rows(&[
+                "src/parser.rs",
+                "src/gateway.rs",
+                "src/proxy.rs",
+                "src/server.rs"
+            ]),
+            [
+                "│  1 │ use crate::parser::Limits; ┃ │  1 │ use crate::parser::Limits;",
+                "│  2 │ ┃ │  2 │",
+                "│    │!src/parser.rs ┃ │    │",
+                "│  8 │<const MAXIMUM_HEADER_COUNT: usize = 100; ┃ │  3 │>const MAXIMUM_HEADER_COUNT: usize = 100;",
+                "│  9 │<const MAXIMUM_HEADER_LENGTH: usize = 8 * 1024; ┃ │  4 │>const MAXIMUM_HEADER_LENGTH: usize = 8192;",
+                "│ 10 │<const MAXIMUM_LINE_LENGTH: usize = 8192; ┃ │  5 │>const MAXIMUM_LINE_LENGTH: usize = 8192;",
+                "│    │ ┃ │  6 │+",
+                "│  3 │ /// Limits of the requests forwarded by the gateway. ┃ │  7 │ /// Limits of the requests forwarded by the gateway.",
+                "│  4 │ /// The upstream servers check them again. ┃ │  8 │ /// The upstream servers check them again.",
+                "│  5 │ pub fn forwarded_limits() -> Limits { ┃ │  9 │ pub fn forwarded_limits() -> Limits {",
+                "│  6 │-    Limits::default() ┃ │ 10 │+    Limits {",
+                "│    │!src/parser.rs ┃ │    │",
+                "│ 15 │<            header_count: MAXIMUM_HEADER_COUNT, ┃ │ 11 │>        header_count: MAXIMUM_HEADER_COUNT,",
+                "│ 16 │<            header_length: MAXIMUM_HEADER_LENGTH, ┃ │ 12 │>        header_length: MAXIMUM_HEADER_LENGTH,",
+                "│ 17 │<            line_length: MAXIMUM_LINE_LENGTH, ┃ │ 13 │>        line_length: MAXIMUM_LINE_LENGTH,",
+                "│ 18 │<        } ┃ │ 14 │>    }",
+                "│  7 │ } ┃ │ 15 │ }",
+                "│  4 │     pub header_length: usize, ┃ │  4 │     pub header_length: usize,",
+                "│  5 │     pub line_length: usize, ┃ │  5 │     pub line_length: usize,",
+                "│  6 │ } ┃ │  6 │ }",
+                "│  7 │- ┃ │    │",
+                "│    │ ┃ │    │!src/gateway.rs: 3-4 / src/proxy.rs: 3-4 / src/server.rs: 3-4",
+                "│  8 │>const MAXIMUM_HEADER_COUNT: usize = 100; ┃ │  3 │<const MAXIMUM_HEADER_COUNT: usize = 100;",
+                "│  9 │>const MAXIMUM_HEADER_LENGTH: usize = 8 * 1024; ┃ │  4 │<const MAXIMUM_HEADER_LENGTH: usize = 8192;",
+                "│    │ ┃ │    │!src/gateway.rs: 5 / src/server.rs: 5",
+                "│ 10 │>const MAXIMUM_LINE_LENGTH: usize = 8192; ┃ │  5 │<const MAXIMUM_LINE_LENGTH: usize = 8192;",
+                "│    │ ┃ │    │!src/proxy.rs",
+                "│    │ ┃ │  5 │<const MAXIMUM_LINE_LENGTH: usize = 16384;",
+                "│ 11 │- ┃ │    │",
+                "│ 12 │-impl Default for Limits { ┃ │    │",
+                "│ 13 │-    fn default() -> Self { ┃ │    │",
+                "│ 14 │-        Self { ┃ │    │",
+                "│    │ ┃ │    │!src/gateway.rs: 11-14 / src/proxy.rs: 10-13 / src/server.rs: 10-13",
+                "│ 15 │>            header_count: MAXIMUM_HEADER_COUNT, ┃ │ 11 │<        header_count: MAXIMUM_HEADER_COUNT,",
+                "│ 16 │>            header_length: MAXIMUM_HEADER_LENGTH, ┃ │ 12 │<        header_length: MAXIMUM_HEADER_LENGTH,",
+                "│ 17 │>            line_length: MAXIMUM_LINE_LENGTH, ┃ │ 13 │<        line_length: MAXIMUM_LINE_LENGTH,",
+                "│ 18 │>        } ┃ │ 14 │<    }",
+                "│ 19 │-    } ┃ │    │",
+                "│ 20 │-} ┃ │    │",
+                "│  1 │ use crate::parser::Limits; ┃ │  1 │ use crate::parser::Limits;",
+                "│  2 │ ┃ │  2 │",
+                "│    │!src/parser.rs ┃ │    │",
+                "│  8 │<const MAXIMUM_HEADER_COUNT: usize = 100; ┃ │  3 │>const MAXIMUM_HEADER_COUNT: usize = 100;",
+                "│  9 │<const MAXIMUM_HEADER_LENGTH: usize = 8 * 1024; ┃ │  4 │>const MAXIMUM_HEADER_LENGTH: usize = 8192;",
+                "│ 10 │<const MAXIMUM_LINE_LENGTH: usize = 8192; ┃ │  5 │>const MAXIMUM_LINE_LENGTH: usize = 16384;",
+                "│    │ ┃ │  6 │+",
+                "│  3 │ /// Limits of the responses received by the proxy. ┃ │  7 │ /// Limits of the responses received by the proxy.",
+                "│  4 │ pub fn response_limits() -> Limits { ┃ │  8 │ pub fn response_limits() -> Limits {",
+                "│  5 │-    Limits::default() ┃ │  9 │+    Limits {",
+                "│    │!src/parser.rs ┃ │    │",
+                "│ 15 │<            header_count: MAXIMUM_HEADER_COUNT, ┃ │ 10 │>        header_count: MAXIMUM_HEADER_COUNT,",
+                "│ 16 │<            header_length: MAXIMUM_HEADER_LENGTH, ┃ │ 11 │>        header_length: MAXIMUM_HEADER_LENGTH,",
+                "│ 17 │<            line_length: MAXIMUM_LINE_LENGTH, ┃ │ 12 │>        line_length: MAXIMUM_LINE_LENGTH,",
+                "│ 18 │<        } ┃ │ 13 │>    }",
+                "│  6 │ } ┃ │ 14 │ }",
+                "│  1 │ use crate::parser::Limits; ┃ │  1 │ use crate::parser::Limits;",
+                "│  2 │ ┃ │  2 │",
+                "│    │!src/parser.rs ┃ │    │",
+                "│  8 │<const MAXIMUM_HEADER_COUNT: usize = 100; ┃ │  3 │>const MAXIMUM_HEADER_COUNT: usize = 100;",
+                "│  9 │<const MAXIMUM_HEADER_LENGTH: usize = 8 * 1024; ┃ │  4 │>const MAXIMUM_HEADER_LENGTH: usize = 8192;",
+                "│ 10 │<const MAXIMUM_LINE_LENGTH: usize = 8192; ┃ │  5 │>const MAXIMUM_LINE_LENGTH: usize = 8192;",
+                "│    │ ┃ │  6 │+",
+                "│  3 │ /// Limits of the requests received by the server. ┃ │  7 │ /// Limits of the requests received by the server.",
+                "│  4 │ pub fn request_limits() -> Limits { ┃ │  8 │ pub fn request_limits() -> Limits {",
+                "│  5 │-    Limits::default() ┃ │  9 │+    Limits {",
+                "│    │!src/parser.rs ┃ │    │",
+                "│ 15 │<            header_count: MAXIMUM_HEADER_COUNT, ┃ │ 10 │>        header_count: MAXIMUM_HEADER_COUNT,",
+                "│ 16 │<            header_length: MAXIMUM_HEADER_LENGTH, ┃ │ 11 │>        header_length: MAXIMUM_HEADER_LENGTH,",
+                "│ 17 │<            line_length: MAXIMUM_LINE_LENGTH, ┃ │ 12 │>        line_length: MAXIMUM_LINE_LENGTH,",
+                "│ 18 │<        } ┃ │ 13 │>    }",
+                "│  6 │ } ┃ │ 14 │ }",
+            ]
+        );
+    }
+
+    /// A block of two files deduplicated into a third one, one of its lines differing in one of the two files.
+    #[test]
+    fn identical_copies_of_a_deduplicated_block_are_merged() {
+        assert_eq!(
+            moved_lines_rows(&["src/download.rs", "src/progress.rs", "src/upload.rs"]),
+            [
+                "│   │ ┃ │ 1 │+use crate::progress::progress_percent;",
+                "│ 1 │ use crate::transfer::Transfer; ┃ │ 2 │ use crate::transfer::Transfer;",
+                "│ 2 │ ┃ │ 3 │",
+                "│ 3 │ /// Reports the progress of `transfer` to the user. ┃ │ 4 │ /// Reports the progress of `transfer` to the user.",
+                "│  5 │ pub fn report_download(transfer: &Transfer) { ┃ │  6 │ pub fn report_download(transfer: &Transfer) {",
+                "│  6 │     println!(\"downloaded {}%\", progress_percent(transfer.done, transfer.total)); ┃ │  7 │     println!(\"downloaded {}%\", progress_percent(transfer.done, transfer.total));",
+                "│  7 │ } ┃ │  8 │ }",
+                "│  8 │- ┃ │    │",
+                "│    │ ┃ │    │!src/progress.rs",
+                "│  9 │>fn progress_percent(done: u64, total: u64) -> u8 { ┃ │  2 │<pub fn progress_percent(done: u64, total: u64) -> u8 {",
+                "│ 10 │>    if total == 0 { ┃ │  3 │<    if total == 0 {",
+                "│ 11 │>        return 100; ┃ │  4 │<        return 100;",
+                "│ 12 │>    } ┃ │  5 │<    }",
+                "│ 13 │>    ((done * 100) / total) as u8 ┃ │  6 │<    (done * 100 / total) as u8",
+                "│ 14 │>} ┃ │  7 │<}",
+                "│    │ ┃ │  1 │+/// Returns the percentage of `total` that `done` represents, 100 if `total` is 0.",
+                "│    │!src/download.rs: 9-12 / src/upload.rs: 8-11 ┃ │    │",
+                "│  9 │<fn progress_percent(done: u64, total: u64) -> u8 { ┃ │  2 │>pub fn progress_percent(done: u64, total: u64) -> u8 {",
+                "│ 10 │<    if total == 0 { ┃ │  3 │>    if total == 0 {",
+                "│ 11 │<        return 100; ┃ │  4 │>        return 100;",
+                "│ 12 │<    } ┃ │  5 │>    }",
+                "│    │!src/download.rs ┃ │    │",
+                "│ 13 │<    ((done * 100) / total) as u8 ┃ │  6 │>    (done * 100 / total) as u8",
+                "│    │!src/upload.rs ┃ │    │",
+                "│ 12 │<    (done * 100 / total) as u8 ┃ │    │",
+                "│    │!src/download.rs: 14 / src/upload.rs: 13 ┃ │    │",
+                "│ 13 │<} ┃ │  7 │>}",
+                "│    │ ┃ │  1 │+use crate::progress::progress_percent;",
+                "│  1 │ use crate::transfer::Transfer; ┃ │  2 │ use crate::transfer::Transfer;",
+                "│  2 │ ┃ │  3 │",
+                "│  3 │ /// Reports the progress of `transfer` to the user. ┃ │  4 │ /// Reports the progress of `transfer` to the user.",
+                "│  4 │ pub fn report_upload(transfer: &Transfer) { ┃ │  5 │ pub fn report_upload(transfer: &Transfer) {",
+                "│  5 │     println!(\"uploaded {}%\", progress_percent(transfer.done, transfer.total)); ┃ │  6 │     println!(\"uploaded {}%\", progress_percent(transfer.done, transfer.total));",
+                "│  6 │ } ┃ │  7 │ }",
+                "│  7 │- ┃ │    │",
+                "│    │ ┃ │    │!src/progress.rs",
+                "│  8 │>fn progress_percent(done: u64, total: u64) -> u8 { ┃ │  2 │<pub fn progress_percent(done: u64, total: u64) -> u8 {",
+                "│  9 │>    if total == 0 { ┃ │  3 │<    if total == 0 {",
+                "│ 10 │>        return 100; ┃ │  4 │<        return 100;",
+                "│ 11 │>    } ┃ │  5 │<    }",
+                "│ 12 │>    (done * 100 / total) as u8 ┃ │  6 │<    (done * 100 / total) as u8",
+                "│ 13 │>} ┃ │  7 │<}",
+            ]
+        );
+    }
+
+    /// Inline scripts moved to JavaScript files, reindented, one unedited and one edited.
+    #[test]
+    fn inline_scripts_moved_to_javascript_files_are_moved_reindented() {
+        assert_eq!(
+            moved_lines_rows(&["static/index.html", "static/theme.js", "static/upload.js"]),
+            [
+                "│  2 │ <html> ┃ │  2 │ <html>",
+                "│  3 │   <head> ┃ │  3 │   <head>",
+                "│  4 │     <title>Upload</title> ┃ │  4 │     <title>Upload</title>",
+                "│  5 │-    <script> ┃ │  5 │+    <script src=\"theme.js\"></script>",
+                "│    │ ┃ │    │!static/theme.js",
+                "│  6 │>      const theme = localStorage.getItem(\"theme\") ?? \"light\"; ┃ │  1 │<const theme = localStorage.getItem(\"theme\") ?? \"light\";",
+                "│  7 │>      document.documentElement.dataset.theme = theme; ┃ │  2 │<document.documentElement.dataset.theme = theme;",
+                "│  8 │-    </script> ┃ │    │",
+                "│  9 │   </head> ┃ │  6 │   </head>",
+                "│ 10 │   <body> ┃ │  7 │   <body>",
+                "│ 11 │     <form id=\"upload\"> ┃ │  8 │     <form id=\"upload\">",
+                "│ 12 │       <input type=\"file\" name=\"file\"> ┃ │  9 │       <input type=\"file\" name=\"file\">",
+                "│ 13 │       <button>Send</button> ┃ │ 10 │       <button>Send</button>",
+                "│ 14 │     </form> ┃ │ 11 │     </form>",
+                "│ 15 │-    <script> ┃ │ 12 │+    <script src=\"upload.js\"></script>",
+                "│    │ ┃ │    │!static/upload.js",
+                "│ 16 │>      const form = document.getElementById(\"upload\"); ┃ │  1 │<const form = document.querySelector(\"#upload\");",
+                "│ 17 │>      form.addEventListener(\"submit\", async (event) => { ┃ │  2 │<form.addEventListener(\"submit\", async (event) => {",
+                "│ 18 │>        event.preventDefault(); ┃ │  3 │<  event.preventDefault();",
+                "│ 19 │>        const response = await fetch(\"/upload\", { method: \"POST\", body: new FormData(form) }); ┃ │  4 │<  const response = await fetch(\"/upload\", { method: \"POST\", body: new FormData(form) });",
+                "│ 20 │>        if (!response.ok) { ┃ │  5 │<  if (!response.ok) {",
+                "│ 21 │>          alert(\"Upload failed: \" + response.status); ┃ │  6 │<    alert(`Upload failed: ${response.status}`);",
+                "│ 22 │>        } ┃ │  7 │<  }",
+                "│ 23 │>      }); ┃ │  8 │<});",
+                "│ 24 │-    </script> ┃ │    │",
+                "│ 25 │   </body> ┃ │ 13 │   </body>",
+                "│ 26 │ </html> ┃ │ 14 │ </html>",
+                "│   │!static/index.html ┃ │   │",
+                "│ 6 │<      const theme = localStorage.getItem(\"theme\") ?? \"light\"; ┃ │ 1 │>const theme = localStorage.getItem(\"theme\") ?? \"light\";",
+                "│ 7 │<      document.documentElement.dataset.theme = theme; ┃ │ 2 │>document.documentElement.dataset.theme = theme;",
+                "│    │!static/index.html ┃ │    │",
+                "│ 16 │<      const form = document.getElementById(\"upload\"); ┃ │  1 │>const form = document.querySelector(\"#upload\");",
+                "│ 17 │<      form.addEventListener(\"submit\", async (event) => { ┃ │  2 │>form.addEventListener(\"submit\", async (event) => {",
+                "│ 18 │<        event.preventDefault(); ┃ │  3 │>  event.preventDefault();",
+                "│ 19 │<        const response = await fetch(\"/upload\", { method: \"POST\", body: new FormData(form) }); ┃ │  4 │>  const response = await fetch(\"/upload\", { method: \"POST\", body: new FormData(form) });",
+                "│ 20 │<        if (!response.ok) { ┃ │  5 │>  if (!response.ok) {",
+                "│ 21 │<          alert(\"Upload failed: \" + response.status); ┃ │  6 │>    alert(`Upload failed: ${response.status}`);",
+                "│ 22 │<        } ┃ │  7 │>  }",
+                "│ 23 │<      }); ┃ │  8 │>});",
+            ]
+        );
+    }
+
+    /// A Rust doc comment moved to a test file, without its `///` prefix and reindented, its last two lines edited.
+    #[test]
+    fn rust_doc_comment_moved_to_a_test_file_is_moved_without_its_prefix() {
+        // `use std::time::Duration;` is shorter than a block of moved lines needs: it may be moved
+        // or not.
+        assert_rows_are_one_of(
+            moved_lines_rows(&["src/duration.rs", "tests/duration.rs"]),
+            &[
+                &[
+                    "│  1 │ use std::time::Duration; ┃ │  1 │ use std::time::Duration;",
+                    "│  2 │ ┃ │  2 │",
+                    "│  3 │ /// Parses a duration written as a number followed by a unit (`ms`, `s` or `m`). ┃ │  3 │ /// Parses a duration written as a number followed by a unit (`ms`, `s` or `m`).",
+                    "│  4 │-/// ┃ │    │",
+                    "│  5 │-/// ``` ┃ │    │",
+                    "│    │ ┃ │    │!tests/duration.rs",
+                    "│  6 │>/// use relay::duration::parse_duration; ┃ │  1 │<use relay::duration::parse_duration;",
+                    "│  7 │>/// use std::time::Duration; ┃ │  2 │<use std::time::Duration;",
+                    "│  8 │-/// ┃ │    │",
+                    "│    │ ┃ │    │!tests/duration.rs",
+                    "│  9 │>/// assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250))); ┃ │  6 │<    assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250)));",
+                    "│ 10 │>/// assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3))); ┃ │  7 │<    assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3)));",
+                    "│ 11 │>/// assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120))); ┃ │  8 │<    assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120)));",
+                    "│    │ ┃ │    │!tests/duration.rs",
+                    "│ 12 │>/// assert_eq!(parse_duration(\"3h\"), None); ┃ │ 13 │<    assert_eq!(parse_duration(\"3h\"), None, \"unknown unit\");",
+                    "│ 13 │>/// assert_eq!(parse_duration(\"s\"), None); ┃ │ 14 │<    assert_eq!(parse_duration(\"s\"), None, \"missing value\");",
+                    "│ 14 │-/// ``` ┃ │    │",
+                    "│ 15 │ pub fn parse_duration(text: &str) -> Option<Duration> { ┃ │  4 │ pub fn parse_duration(text: &str) -> Option<Duration> {",
+                    "│ 16 │     let unit_start = text.find(|c: char| !c.is_ascii_digit())?; ┃ │  5 │     let unit_start = text.find(|c: char| !c.is_ascii_digit())?;",
+                    "│ 17 │     let value: u64 = text[..unit_start].parse().ok()?; ┃ │  6 │     let value: u64 = text[..unit_start].parse().ok()?;",
+                    "│    │!src/duration.rs ┃ │    │",
+                    "│  6 │</// use relay::duration::parse_duration; ┃ │  1 │>use relay::duration::parse_duration;",
+                    "│  7 │</// use std::time::Duration; ┃ │  2 │>use std::time::Duration;",
+                    "│    │ ┃ │  3 │+",
+                    "│    │ ┃ │  4 │+#[test]",
+                    "│    │ ┃ │  5 │+fn parses_each_unit() {",
+                    "│    │!src/duration.rs ┃ │    │",
+                    "│  9 │</// assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250))); ┃ │  6 │>    assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250)));",
+                    "│ 10 │</// assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3))); ┃ │  7 │>    assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3)));",
+                    "│ 11 │</// assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120))); ┃ │  8 │>    assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120)));",
+                    "│    │ ┃ │  9 │+}",
+                    "│    │ ┃ │ 10 │+",
+                    "│    │ ┃ │ 11 │+#[test]",
+                    "│    │ ┃ │ 12 │+fn rejects_unknown_or_missing_parts() {",
+                    "│    │!src/duration.rs ┃ │    │",
+                    "│ 12 │</// assert_eq!(parse_duration(\"3h\"), None); ┃ │ 13 │>    assert_eq!(parse_duration(\"3h\"), None, \"unknown unit\");",
+                    "│ 13 │</// assert_eq!(parse_duration(\"s\"), None); ┃ │ 14 │>    assert_eq!(parse_duration(\"s\"), None, \"missing value\");",
+                    "│    │ ┃ │ 15 │+}",
+                ],
+                &[
+                    "│         1 │ use std::time::Duration; ┃ │         1 │ use std::time::Duration;",
+                    "│         2 │ ┃ │         2 │",
+                    "│         3 │ /// Parses a duration written as a number followed by a unit (`ms`, `s` or `m`). ┃ │         3 │ /// Parses a duration written as a number followed by a unit (`ms`, `s` or `m`).",
+                    "│         4 │-/// ┃ │           │",
+                    "│         5 │-/// ``` ┃ │           │",
+                    "│           │ ┃ │           │!tests/duration.rs",
+                    "│         6 │>/// use relay::duration::parse_duration; ┃ │         1 │<use relay::duration::parse_duration;",
+                    "│           │ ┃ │           │!src/net/backoff.rs / src/net/connection.rs / tests/duration.rs",
+                    "│         7 │>/// use std::time::Duration; ┃ │ 1 / 3 / 2 │<use std::time::Duration;",
+                    "│         8 │-/// ┃ │           │",
+                    "│           │ ┃ │           │!tests/duration.rs",
+                    "│         9 │>/// assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250))); ┃ │         6 │<    assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250)));",
+                    "│        10 │>/// assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3))); ┃ │         7 │<    assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3)));",
+                    "│        11 │>/// assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120))); ┃ │         8 │<    assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120)));",
+                    "│           │ ┃ │           │!tests/duration.rs",
+                    "│        12 │>/// assert_eq!(parse_duration(\"3h\"), None); ┃ │        13 │<    assert_eq!(parse_duration(\"3h\"), None, \"unknown unit\");",
+                    "│        13 │>/// assert_eq!(parse_duration(\"s\"), None); ┃ │        14 │<    assert_eq!(parse_duration(\"s\"), None, \"missing value\");",
+                    "│        14 │-/// ``` ┃ │           │",
+                    "│        15 │ pub fn parse_duration(text: &str) -> Option<Duration> { ┃ │         4 │ pub fn parse_duration(text: &str) -> Option<Duration> {",
+                    "│        16 │     let unit_start = text.find(|c: char| !c.is_ascii_digit())?; ┃ │         5 │     let unit_start = text.find(|c: char| !c.is_ascii_digit())?;",
+                    "│        17 │     let value: u64 = text[..unit_start].parse().ok()?; ┃ │         6 │     let value: u64 = text[..unit_start].parse().ok()?;",
+                    "│       │!src/duration.rs ┃ │       │",
+                    "│     6 │</// use relay::duration::parse_duration; ┃ │     1 │>use relay::duration::parse_duration;",
+                    "│       │!src/client.rs / src/net/retry.rs ┃ │       │",
+                    "│ 3 / 2 │<use std::time::Duration; ┃ │     2 │>use std::time::Duration;",
+                    "│       │!src/duration.rs ┃ │       │",
+                    "│     7 │</// use std::time::Duration; ┃ │       │",
+                    "│       │ ┃ │     3 │+",
+                    "│       │ ┃ │     4 │+#[test]",
+                    "│       │ ┃ │     5 │+fn parses_each_unit() {",
+                    "│       │!src/duration.rs ┃ │       │",
+                    "│     9 │</// assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250))); ┃ │     6 │>    assert_eq!(parse_duration(\"250ms\"), Some(Duration::from_millis(250)));",
+                    "│    10 │</// assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3))); ┃ │     7 │>    assert_eq!(parse_duration(\"3s\"), Some(Duration::from_secs(3)));",
+                    "│    11 │</// assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120))); ┃ │     8 │>    assert_eq!(parse_duration(\"2m\"), Some(Duration::from_secs(120)));",
+                    "│       │ ┃ │     9 │+}",
+                    "│       │ ┃ │    10 │+",
+                    "│       │ ┃ │    11 │+#[test]",
+                    "│       │ ┃ │    12 │+fn rejects_unknown_or_missing_parts() {",
+                    "│       │!src/duration.rs ┃ │       │",
+                    "│    12 │</// assert_eq!(parse_duration(\"3h\"), None); ┃ │    13 │>    assert_eq!(parse_duration(\"3h\"), None, \"unknown unit\");",
+                    "│    13 │</// assert_eq!(parse_duration(\"s\"), None); ┃ │    14 │>    assert_eq!(parse_duration(\"s\"), None, \"missing value\");",
+                    "│       │ ┃ │    15 │+}",
+                ],
+            ],
+        );
+    }
+
+    /// A Python doctest moved to a test file, without its `>>>` and `...` prefixes, two of its lines edited.
+    #[test]
+    fn python_doctest_moved_to_a_test_file_is_moved_without_its_prefixes() {
+        assert_eq!(
+            moved_lines_rows(&["tools/units.py", "tests/test_units.py"]),
+            [
+                "│    │ ┃ │  1 │+from tools.units import parse_size",
+                "│    │ ┃ │  2 │+",
+                "│    │ ┃ │  3 │+",
+                "│    │ ┃ │  4 │+def test_each_unit_is_parsed():",
+                "│    │!tools/units.py ┃ │    │",
+                "│  4 │<    >>> assert parse_size(\"512B\") == 512 ┃ │  5 │>    assert parse_size(\"512B\") == 512",
+                "│  5 │<    >>> assert parse_size(\"4KiB\") == 4096 ┃ │  6 │>    assert parse_size(\"4KiB\") == 4096",
+                "│  6 │<    >>> assert parse_size(\"2MiB\") == 2 * 1024 * 1024 ┃ │  7 │>    assert parse_size(\"2MiB\") == 2 * 1024 * 1024",
+                "│    │ ┃ │  8 │+",
+                "│    │ ┃ │  9 │+",
+                "│    │ ┃ │ 10 │+def test_sizes_of_several_texts():",
+                "│    │!tools/units.py ┃ │    │",
+                "│  7 │<    >>> sizes = [parse_size(text) ┃ │ 11 │>    sizes = [parse_size(text)",
+                "│  8 │<    ...          for text in [\"1B\", \"1KiB\", \"1MiB\"]] ┃ │ 12 │>             for text in (\"1B\", \"1KiB\", \"1MiB\")]",
+                "│  9 │<    >>> assert sizes == [1, 1024, 1024 * 1024] ┃ │ 13 │>    assert sizes == [1, 1024, 1048576]",
+                "│  1 │ def parse_size(text): ┃ │  1 │ def parse_size(text):",
+                "│  2 │-    \"\"\"Return the number of bytes of `text`, a number followed by `B`, `KiB` or `MiB`. ┃ │  2 │+    \"\"\"Return the number of bytes of `text`, a number followed by `B`, `KiB` or `MiB`.\"\"\"",
+                "│  3 │- ┃ │    │",
+                "│    │ ┃ │    │!tests/test_units.py",
+                "│  4 │>    >>> assert parse_size(\"512B\") == 512 ┃ │  5 │<    assert parse_size(\"512B\") == 512",
+                "│  5 │>    >>> assert parse_size(\"4KiB\") == 4096 ┃ │  6 │<    assert parse_size(\"4KiB\") == 4096",
+                "│  6 │>    >>> assert parse_size(\"2MiB\") == 2 * 1024 * 1024 ┃ │  7 │<    assert parse_size(\"2MiB\") == 2 * 1024 * 1024",
+                "│    │ ┃ │    │!tests/test_units.py",
+                "│  7 │>    >>> sizes = [parse_size(text) ┃ │ 11 │<    sizes = [parse_size(text)",
+                "│  8 │>    ...          for text in [\"1B\", \"1KiB\", \"1MiB\"]] ┃ │ 12 │<             for text in (\"1B\", \"1KiB\", \"1MiB\")]",
+                "│  9 │>    >>> assert sizes == [1, 1024, 1024 * 1024] ┃ │ 13 │<    assert sizes == [1, 1024, 1048576]",
+                "│ 10 │-    \"\"\" ┃ │    │",
+                "│ 11 │     units = {\"B\": 1, \"KiB\": 1024, \"MiB\": 1024 * 1024} ┃ │  3 │     units = {\"B\": 1, \"KiB\": 1024, \"MiB\": 1024 * 1024}",
+                "│ 12 │     value = text.rstrip(\"BKMi\") ┃ │  4 │     value = text.rstrip(\"BKMi\")",
+                "│ 13 │     return int(value) * units[text[len(value):]] ┃ │  5 │     return int(value) * units[text[len(value):]]",
+            ]
+        );
+    }
+
+    #[test]
+    fn block_moved_from_a_commit_to_another_is_not_moved() {
+        let commits = [
+            commit_of_files(&[("a.rs", &[(LineKind::Removed, MOVED_LINE)])]),
+            commit_of_files(&[("b.rs", &[(LineKind::Added, MOVED_LINE)])]),
+        ];
+        let theme = Theme::dark();
+        let halves = hunk_halves(&commits, &theme);
+        assert_eq!(style_in(&halves[0].0, MOVED_LINE).bg, theme.removed_line.bg);
+        assert_eq!(style_in(&halves[1].1, MOVED_LINE).bg, theme.added_line.bg);
     }
 }

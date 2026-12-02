@@ -481,8 +481,8 @@ Settings
   - light: `GitHub`
   - monochrome: black and white only
 - maximum distance of a matching pair (from 0, identical, to 1, nothing in common):
-  - within a file: 0.6
-  - within a revision: 0.5
+  - displayed side by side: 0.6
+  - moved (when not identical): 0.4
 - embedded bidi support for RTL language on terminal that do not support it: auto (default), enable
   or disabled (using `unicode-bidi` + terminal detection for auto (and config suggestion for proper
   RTL support if auto is used and RTL languages are used))
@@ -508,8 +508,8 @@ Word-level diff:
 - Whitespace changes (indentation, spaces between words) are word-level diffs too
 
 Moved lines:
-- leading and trailing whitespace is ignored when computing move (but are still displayed as
-  word-level diff)
+- leading and trailing whitespace, and the prefix of a doc comment or doctest line (`///`, `//!`,
+  `#`, `>>>`, `...`), are ignored when computing move (but are still displayed as word-level diff)
 - Is a best effort, it is always possible that if a line is moved (with or without modifications
   inside the line itself), that the old line will be shown as removed and the new as added
 - Moved lines are tracked across files within a single revision
@@ -517,73 +517,74 @@ Moved lines:
   - either b or c will be the moved line and the other unmodified
   - if the inside of b is modified, and not c, then c will always be seen as unmodified and
     vice-versa
-- Two lines are considered for move-detection only if:
-  - they are in a block of at least 20 alphanumeric characters (like git), a block being the
-    consecutive moved lines sharing a letter (see below), counted on the left side
-  - either:
-    - they are identical (ignoring leading and trailing whitespace)
-    - both lines are in the same file
-    - their respective lines immediately above or below are either:
-      - an exact match
-      - also a moved line pair
+- Two lines are considered for move-detection only if either:
+  - they are identical (ignoring leading and trailing whitespace)
+  - both lines are in the same file
+  - their respective closest non-blank lines above or below are either:
+    - an exact match
+    - also a moved line pair
+  - they are in different files, share a word found in at most 8 added lines of the revision, and
+    form a run of at least 2 such pairs whose lines follow each other on both sides
+- An identical line found in more than 8 removed or 8 added lines of the revision (like `<tr>`)
+  doesn't make its neighbors considered, but can still be matched through its own neighbors
   - said otherwise, if left side have lines "abcdefg", and right side "xBCdEFy", where B,C,E and F
     are lines with minor difference compared to b,c,e and f respectively, then d will be found by
     exact match, then C and E by being close enough and with an exact match neighbor, and finally B
     and F by being close enough with a moved-pair neighbor (cC and eE respectively).
-- Moved lines are numbered using a 26-based alphabetic number (in order of appearance on the
-  left side). Consecutive moved lines share the same letter if they are also consecutive
-  moved lines on the other side. That letter is displayed on the line-number column of the other
-  side.
-- For a line L (on the left) matched with R (on the right):
-  - the right side of L and the left side of R are empty, and contain the letter of the block
-  - if L and R are identical (ignoring whitespace), their respective other sides are empty
-  - if they differ, the other side contains a copy of R and L respectively, with word diff, using
-    the move-copy colorscheme
+- A block is a run of consecutive moved lines whose matches are also consecutive lines on the
+  other side
+- Such lines are always considered for move detection if they are in a block of at least 20
+  alphanumeric characters (like git), counted on the left side; shorter blocks may or may not be
+- A blank line between two lines of a moved block is moved with them if it is removed on the left
+  and added on the right (with word-level diff if their whitespace differs); otherwise it is only
+  removed or only added
+- For a line L (on the left) matched with R (on the right) from another hunk:
+  - the right side of L contains a copy of R, and the left side of R a copy of L, even if they are
+    identical, with word diff, using the move-copy colorscheme
+  - a copy displays the line number of its line in its own version of the file
+  - above a copy, a row displays the path of its file (shortened like file names to fit), or
+    `(this file)` for the current file, unless the copy continues the copy of the row above (same
+    hunk, next line)
+- A line matched with a line of its own hunk only has the moved colors: its other half is empty
+  (no copy)
 
 Duplicated moved lines:
 - If moved lines have multiple valid matches (identical or close enough), this means that there is
   a duplication (or deduplication, or both)
-- For each line, on the copy side, each matching moved line is displayed (in the order of the
-  original), and only the first one gets its letter
-- The copy side is deduplicated
+- The copies of all the matches of a line are displayed right after it, in the order of the files
+  of the revision
+- Identical copies (same text, whitespace included) are merged into one row, placed where the
+  first of them would be:
+  - its path row displays the paths of the copies with their line numbers, or with their count if
+    they don't fit
+  - its number column displays the number of the copy that continues the rows around it
+  - a merged row continues the row above (no path row) if it has the same files and every number
+    is one higher
 - On the original line, each word that differs from at least one of the lines of the set of the
   other side is a diff
-- For each line of the copy side, only words that do not match the original are a diff
-- Examples, with the line 5 on the left matched with the lines 10 and 20 on the right (`x5`, `x10`
-  and `x20` being their content, `(copy)` a line displayed with the move-copy colorscheme, and `a`
-  the letter of the block).
-  - if all three differ:
-    ```
-    │  5 │ x5                    │  a │ x10 (copy)
-    │    │                       │    │ x20 (copy)
-    …
-    │  a │ x5 (copy)             │ 10 │ x10
-    …
-    │  a │ x5 (copy)             │ 20 │ x20
-    ```
-  - if `x5` and `x10` are identical (the copy of `x10` is still displayed on line 5, because the
-    set also contains `x20`, which differs):
-    ```
-    │  5 │ x5                    │  a │ x10 (copy)
-    │    │                       │    │ x20 (copy)
-    …
-    │  a │                       │ 10 │ x10
-    …
-    │  a │ x5 (copy)             │ 20 │ x20
-    ```
-  - if `x10` and `x20` are identical (the copy side of line 5 is deduplicated):
-    ```
-    │  5 │ x5                    │  a │ x10 (copy)
-    …
-    │  a │ x5 (copy)             │ 10 │ x10
-    …
-    │  a │ x5 (copy)             │ 20 │ x20
-    ```
-  - word-level diff, with `[…]` marking a diff:
-    ```
-    │  5 │ [aaa] [bbb] ccc       │  a │ [AAA] bbb ccc (copy)
-    │    │                       │    │ aaa [BBB] ccc (copy)
-    ```
+- For each copy, only words that do not match the original are a diff
+- Example: lines moved from `src/parser.rs` to three files, where the copies of line 10 differ in
+  one of them, and the copies of lines 15 and 16 are at different line numbers:
+  ```
+  │    │                             │    │!src/gateway.rs: 3-4 / src/proxy.rs: 3-4 / src/server.rs: 3-4
+  │  8 │>const COUNT: usize = 100;   │  3 │<const COUNT: usize = 100;
+  │  9 │>const LENGTH: usize = 8192; │  4 │<const LENGTH: usize = 8192;
+  │    │                             │    │!src/gateway.rs: 5 / src/server.rs: 5
+  │ 10 │>const LINE: usize = 8192;   │  5 │<const LINE: usize = 8192;
+  │    │                             │    │!src/proxy.rs
+  │    │                             │  5 │<const LINE: usize = 16384;
+  …
+  │    │                             │    │!src/gateway.rs: 11-12 / src/proxy.rs: 10-11 / src/server.rs: 10-11
+  │ 15 │>count: COUNT,               │ 11 │<count: COUNT,
+  │ 16 │>length: LENGTH,             │ 12 │<length: LENGTH,
+  ```
+- Word-level diff, with `[…]` marking a diff:
+  ```
+  │    │                       │    │!src/b.rs
+  │  5 │>[aaa] [bbb] ccc       │ 10 │<[AAA] bbb ccc
+  │    │                       │    │!src/c.rs
+  │    │                       │ 20 │<aaa [BBB] ccc
+  ```
 - Choice between matches:
   - every valid match is kept (as a duplication), so the result does not depend on the order in
     which lines are processed, except when only one pair can be displayed side by side:
@@ -591,6 +592,9 @@ Duplicated moved lines:
     - crossing pairs (removed `p`, `q` and added `Q'`, `P'`)
   - in those cases, the most similar pair is displayed side by side (ties are broken from top to
     bottom on the left side), and the other one is displayed as moved
+  - a match between lines that are not identical is dropped if both of its lines have a better
+    (more similar) match, and a match only found through a run of similar lines of different files
+    is dropped if one of its lines has one
 
 Colorscheme
 -----------

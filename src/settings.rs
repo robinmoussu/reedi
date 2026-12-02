@@ -13,6 +13,12 @@ pub const CONTEXT: usize = 3;
 /// added line for them to be displayed side by side.
 pub const MAX_PAIRING_DISTANCE: f64 = 0.6;
 
+/// Maximum distance between a removed and an added line that are not identical for them to be
+/// matched as moved (see [`reediif::moves::moves()`]): smaller than [`MAX_PAIRING_DISTANCE`], since
+/// lines far apart, sharing only a few words and their punctuation (like a link to a heading of a
+/// table of contents and the heading), are rarely the same line.
+pub const MAX_MOVE_DISTANCE: f64 = 0.4;
+
 /// Minimal number of rows kept between the cursor and the top/bottom of the screen.
 pub const SCROLLOFF: usize = 5;
 

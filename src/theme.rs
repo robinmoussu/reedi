@@ -2,6 +2,7 @@
 
 use clap::ColorChoice;
 use ratatui::style::Color;
+use ratatui::style::Modifier;
 use ratatui::style::Style;
 use terminal_colorsaurus::QueryOptions;
 use terminal_colorsaurus::ThemeMode;
@@ -63,9 +64,40 @@ impl Shade {
 pub enum LineMarkers {
     /// Always a space.
     Blank,
-    /// `-` on the rows of a removed line, `+` on those of an added line, a space otherwise.
+    /// `-` on the rows of a removed line, `+` on those of an added line, `>` on those of a moved
+    /// line, `<` on those of a copy of a moved line, `!` on the path row above copies, a space
+    /// otherwise.
     Signs,
 }
+
+/// The styles of a moved line, or of a copy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoveStyle {
+    /// The text area.
+    pub line: Style,
+    pub number: Style,
+}
+
+impl MoveStyle {
+    /// The style whose text area has the background `line`, and whose number has the color
+    /// `number`.
+    const fn new(line: Color, number: Color) -> Self {
+        Self {
+            line: Style::new().bg(line),
+            number: Style::new().fg(number).bg(Color::Reset),
+        }
+    }
+
+    /// This style, with the text in italics.
+    const fn italic(self) -> Self {
+        Self {
+            line: self.line.add_modifier(Modifier::ITALIC),
+            ..self
+        }
+    }
+}
+
+const MONOCHROME_MOVE: MoveStyle = MoveStyle { line: Style::new(), number: Style::new() };
 
 /// All the styles used by the rendering, and the markers of the modified lines.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +122,16 @@ pub struct Theme {
     pub removed_line: Style,
     /// The text area of the added lines.
     pub added_line: Style,
+    /// The lines moved inside their hunk, on both sides.
+    pub moved_inside_hunk: MoveStyle,
+    /// The removed lines moved to another hunk.
+    pub moved_out_of_hunk: MoveStyle,
+    /// The added lines moved from another hunk.
+    pub moved_into_hunk: MoveStyle,
+    /// The copies, on the left, of the removed lines an added line is matched with.
+    pub left_copy: MoveStyle,
+    /// The copies, on the right, of the added lines a removed line is matched with.
+    pub right_copy: MoveStyle,
     pub revision_separator: Style,
     pub error: Style,
     /// Replacements of the tabs, and of the spaces and U+2800 next to a break, that are not part
@@ -141,6 +183,24 @@ impl Theme {
             marker: Style::new().fg(Color::Blue),
             removed_line: Style::new().bg(Color::Rgb(0x3f, 0x00, 0x01)),
             added_line: Style::new().bg(Color::Rgb(0x00, 0x28, 0x00)),
+            // The left side is darker than the right one, and a copy is darker than the line it
+            // is beside on the left, lighter on the right.
+            moved_inside_hunk: MoveStyle::new(
+                Color::Rgb(0x00, 0x00, 0x60),
+                Color::Rgb(0x4d, 0x4d, 0xff),
+            ),
+            moved_out_of_hunk: MoveStyle::new(
+                Color::Rgb(0x1e, 0x08, 0x38),
+                Color::Rgb(0x85, 0x36, 0xe2),
+            ),
+            moved_into_hunk: MoveStyle::new(
+                Color::Rgb(0x00, 0x40, 0x50),
+                Color::Rgb(0x1a, 0xd1, 0xff),
+            ),
+            left_copy: MoveStyle::new(Color::Rgb(0x11, 0x22, 0x27), Color::Rgb(0x00, 0xb9, 0xf0))
+                .italic(),
+            right_copy: MoveStyle::new(Color::Rgb(0x32, 0x20, 0x4e), Color::Rgb(0x9e, 0x80, 0xcb))
+                .italic(),
             revision_separator: Style::new().fg(Color::Red),
             error: Style::new().fg(Color::LightRed).bold(),
             dimmed_whitespace: Style::new().fg(Color::DarkGray),
@@ -167,6 +227,22 @@ impl Theme {
                 .bg(Color::Reset),
             removed_line: Style::new().bg(Color::Rgb(0xff, 0xe0, 0xe0)),
             added_line: Style::new().bg(Color::Rgb(0xd0, 0xff, 0xd0)),
+            moved_inside_hunk: MoveStyle::new(
+                Color::Rgb(0xe0, 0xe0, 0xff),
+                Color::Rgb(0x00, 0x00, 0xc0),
+            ),
+            moved_out_of_hunk: MoveStyle::new(
+                Color::Rgb(0xec, 0xe0, 0xff),
+                Color::Rgb(0x60, 0x20, 0xc0),
+            ),
+            moved_into_hunk: MoveStyle::new(
+                Color::Rgb(0xd8, 0xf0, 0xff),
+                Color::Rgb(0x00, 0x70, 0xa0),
+            ),
+            left_copy: MoveStyle::new(Color::Rgb(0xe8, 0xf4, 0xf8), Color::Rgb(0x00, 0x90, 0xc0))
+                .italic(),
+            right_copy: MoveStyle::new(Color::Rgb(0xf2, 0xec, 0xfa), Color::Rgb(0x80, 0x60, 0xb0))
+                .italic(),
             dimmed_whitespace: Style::new().fg(Color::Indexed(250)),
             placeholder: Style::new().fg(Color::Indexed(250)),
             cursor: Style::new().bg(Color::Indexed(254)),
@@ -198,6 +274,11 @@ impl Theme {
             marker: Style::new(),
             removed_line: Style::new(),
             added_line: Style::new(),
+            moved_inside_hunk: MONOCHROME_MOVE,
+            moved_out_of_hunk: MONOCHROME_MOVE,
+            moved_into_hunk: MONOCHROME_MOVE,
+            left_copy: MONOCHROME_MOVE,
+            right_copy: MONOCHROME_MOVE,
             revision_separator: Style::new(),
             error: Style::new().bold(),
             dimmed_whitespace: Style::new(),

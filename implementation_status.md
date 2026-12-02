@@ -614,7 +614,7 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] if the terminal can't be set up, print an error (`reedi: no terminal available` without a
    terminal) and exit with a non-zero code, instead of panicking
 
- - [ ] fake data update (new commits, displayed first):
+ - [-] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain
        text) and a `Makefile` (known file name without extension)
@@ -622,18 +622,17 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
        before and after, containing a change, with a hunk starting inside the comment
      - [ ] in the C++ file, a `/*` line added above an unchanged line, so that this line is code
        on the left and comment on the right
-   - [ ] a commit for moved lines:
-     - [ ] the lines `abcd` become `acbd`, with `b` modified inside
-     - [ ] the same, with `c` modified inside
-     - [ ] a block moved between two files where all lines are identical
-     - [ ] a block moved between two files where a single line is identical
-     - [ ] a moved block shorter than 20 alphanumeric characters (shown as removed/added)
-     - [ ] a duplicated block (one line on the left, two on the right), containing:
-       - [ ] a line where all three are identical
-       - [ ] a line where the two on the right are identical, but differ from the left one
-       - [ ] a line where the left one is identical to one of the right ones, but not the other
-     - [ ] a deduplicated block (two lines on the left, one on the right)
-     - [ ] non-trivial moved blocks, whose lines change like in a real move (prefix removed,
+   - [x] a commit for moved lines:
+     - [x] the lines `abcd` become `acbd`, with `b` modified inside
+     - [x] the same, with `c` modified inside
+     - [x] a block moved between two files where all lines are identical
+     - [x] a block moved between two files where a single line is identical
+     - [x] a duplicated block (one line on the left, two on the right), containing:
+       - [x] a line where all three are identical
+       - [x] a line where the two on the right are identical, but differ from the left one
+       - [x] a line where the left one is identical to one of the right ones, but not the other
+     - [x] a deduplicated block (two lines on the left, one on the right)
+     - [x] non-trivial moved blocks, whose lines change like in a real move (prefix removed,
        indentation changed), each with and without light edits: from an inline script of an HTML
        file to a dedicated JavaScript file, and from a doc comment to a test file, in Rust and in
        Python
@@ -643,12 +642,11 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
      - [ ] a line where only inner spaces change
      - [ ] a line where only an invisible character changes, whose text says so
 
- - [ ] moved line detection
- - [ ] duplicated moved lines
- - [ ] add test that a block moved from one commit to another is not detected as moved
- - [ ] match expected colorscheme (to review after the implementation):
-   - moved line: `#1f1d4d` (dark), `#e0e0ff` (light)
-   - move-copy (italic): `#14132f` (dark), `#f0f0ff` (light)
+ - [x] moved line detection
+ - [x] duplicated moved lines
+ - [x] add test that a block moved from one commit to another is not detected as moved
+ - [ ] profile and reduce the cost of the move detection: startup +50 % instructions against the
+   parent of its commit, on the generated repository
 
  - [ ] word-level diff
  - [ ] match expected colorscheme (to review after the implementation):
@@ -662,6 +660,10 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [ ] use only foreground color, not style, not background
  - [ ] only the lines of the hunks have syntax highlighting (all lines included unmodified)
  - [ ] the `monochrome` theme has no syntax colors
+
+ - [ ] use tree-sitter to find the doc comment and doctest prefixes ignored by the move detection,
+   instead of the hardcoded list (`///`, `//!`, `#`, `>>>`, `...`), which stays for the files
+   without a grammar
 
 version 0.0.x: merge and merge-conflict
 ---------------------------------------
