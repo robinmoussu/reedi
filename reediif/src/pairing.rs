@@ -212,6 +212,8 @@ pub(crate) struct Tokenized<'a> {
     tokens: Vec<&'a str>,
     /// The tokens, interned: equal tokens have the same id.
     ids: Vec<Token>,
+    /// Width of all the tokens.
+    width: usize,
     /// Width of the tokens without whitespace, which the distance never trims.
     nonblank_width: usize,
     /// The id and the width of each token, and whether it has whitespace, sorted by id.
@@ -246,6 +248,7 @@ pub(crate) fn tokenized<'a>(text: &'a str, ids: &mut HashMap<&'a str, u32>) -> T
         .collect();
     let token_ids = token_ids.into_iter().map(Token).collect();
     sorted.sort_unstable();
+    let width = sorted.iter().map(|(_, width, _)| width).sum();
     let nonblank_width = sorted
         .iter()
         .filter(|(_, _, has_whitespace)| !has_whitespace)
@@ -254,6 +257,7 @@ pub(crate) fn tokenized<'a>(text: &'a str, ids: &mut HashMap<&'a str, u32>) -> T
     Tokenized {
         tokens,
         ids: token_ids,
+        width,
         nonblank_width,
         sorted,
     }
@@ -284,13 +288,25 @@ fn common_widths(x: &[(u32, usize, bool)], y: &[(u32, usize, bool)]) -> (usize, 
 /// Whether the [`distance()`] between the lines tokenized as `x` and `y` is at most
 /// `max_distance`.
 pub(crate) fn is_similar(x: &Tokenized, y: &Tokenized, max_distance: f64) -> bool {
-    // A lower bound of the distance, much cheaper to compute: the kept tokens are common to both
-    // lines, so at least the tokens without whitespace that aren't common are changed, and at most
-    // the common tokens are kept.
+    let exceeds_max_distance = |changed: usize, kept: usize| {
+        changed > 0 && changed as f64 / (changed + 2 * kept) as f64 > max_distance
+    };
+    // A lower bound of the distance from the widths alone, the cheapest: at most the narrowest
+    // line is common, and at least the difference of their widths without whitespace is changed.
+    if exceeds_max_distance(
+        x.nonblank_width.abs_diff(y.nonblank_width),
+        x.width.min(y.width),
+    ) {
+        return false;
+    }
+    // A tighter lower bound, still much cheaper than the distance: the kept tokens are common to
+    // both lines, so at least the tokens without whitespace that aren't common are changed, and at
+    // most the common tokens are kept.
     let (common, common_nonblank) = common_widths(&x.sorted, &y.sorted);
-    let changed = x.nonblank_width + y.nonblank_width - 2 * common_nonblank;
-    let kept = common;
-    if changed > 0 && changed as f64 / (changed + 2 * kept) as f64 > max_distance {
+    if exceeds_max_distance(
+        x.nonblank_width + y.nonblank_width - 2 * common_nonblank,
+        common,
+    ) {
         return false;
     }
     tokens_distance(x, y) <= max_distance
@@ -373,7 +389,9 @@ mod tests {
     #[test]
     fn lines_are_similar_if_their_distance_is_at_most_the_maximum() {
         // Lines of close widths, with few tokens in common, and of widths different enough for the
-        // distance to be above the maximum whatever their content.
+        // distance to be above the maximum whatever their content. `ab cdef` is exactly at
+        // `MAX_DISTANCE` from `ab`, and `ab cdefg` just above, though their widths differ the most
+        // a similar line allows. `a    b` has more whitespace than text.
         let lines = [
             "let a = b;",
             "let c = d;",
@@ -381,14 +399,24 @@ mod tests {
             "x",
             "let a = b; // a comment much longer than the code before it",
             "\tlet a = b;",
+            "ab",
+            "ab cdef",
+            "ab cdefg",
+            "a    b",
         ];
-        for before in lines {
-            for after in lines {
-                let similar = compare(before, after, TAB_WIDTH, |x, y| {
-                    is_similar(x, y, MAX_DISTANCE)
-                });
-                let distance = distance(before, after, TAB_WIDTH);
-                assert_eq!(similar, distance <= MAX_DISTANCE, "{before:?}, {after:?}");
+        for max_distance in [0.0, 0.25, MAX_DISTANCE, 0.75, 1.0] {
+            for before in lines {
+                for after in lines {
+                    let similar = compare(before, after, TAB_WIDTH, |x, y| {
+                        is_similar(x, y, max_distance)
+                    });
+                    let distance = distance(before, after, TAB_WIDTH);
+                    assert_eq!(
+                        similar,
+                        distance <= max_distance,
+                        "{before:?}, {after:?}, {max_distance}"
+                    );
+                }
             }
         }
     }
