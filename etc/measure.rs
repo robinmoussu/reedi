@@ -16,6 +16,7 @@ tempfile = "3.27.0"
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -287,10 +288,21 @@ fn sources(performance: &Path, tree: &str, revision: Option<&str>) -> PathBuf {
     directory
 }
 
+/// Delete the `reedi` binary that cargo copies to `directory` when it builds it, so that the next
+/// build copies it again: cargo doesn't copy it for a revision already built, whose binary would
+/// otherwise be the one of the last revision built.
+fn remove_copied_binary(directory: &Path) {
+    match fs::remove_file(directory.join("reedi")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => panic!("{error}"),
+        _ => {}
+    }
+}
+
 /// The `reedi` binary of `tree`, built from `sources` unless it is kept already.
 fn binary(performance: &Path, tree: &str, sources: &Path) -> PathBuf {
     let binary = performance.join("bin").join(tree);
     if !binary.exists() {
+        remove_copied_binary(&Path::new(PROFILING_TARGET_DIRECTORY).join("profiling"));
         output(
             Command::new("cargo")
                 .args(["build", "--profile", "profiling", "--manifest-path"])
@@ -430,6 +442,7 @@ fn benches(sources: &Path, repository: &Path) -> Map<String, Value> {
 /// tests are built first, so that the build isn't timed, then their binaries run under a single
 /// `perf stat`, without cargo, whose own work would be counted.
 fn tests(sources: &Path) -> Map<String, Value> {
+    remove_copied_binary(&Path::new(TESTS_TARGET_DIRECTORY).join("debug"));
     let build = output(
         Command::new("cargo")
             .args([
