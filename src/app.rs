@@ -15,6 +15,7 @@ use std::time::Duration;
 use std::time::Instant;
 use std::vec;
 
+use nix::errno::Errno;
 use nix::sys::signal;
 use nix::sys::signal::Signal;
 use ratatui::DefaultTerminal;
@@ -288,8 +289,8 @@ pub enum Drawing {
 /// Like `less`, the alternate screen is used, and the screen is redrawn when its size changes.
 /// The rows are rewrapped in the background, the previous ones being displayed meanwhile. The
 /// mouse events are captured while running. Fails if a text area outside of the hunks is too
-/// narrow to display a grapheme cluster of its line. Return how fast the screen was displayed
-/// since `start`, and refreshed.
+/// narrow to display a grapheme cluster of its line, or if the terminal can't be set up. Return
+/// how fast the screen was displayed since `start`, and refreshed.
 pub fn run(
     stream: RevisionStream,
     settings: &Settings,
@@ -316,8 +317,7 @@ pub fn run(
         let _ = release_mouse();
         panic_hook(info);
     }));
-    execute!(io::stdout(), EnableMouseCapture)?;
-    let result = ratatui::run(|terminal| {
+    let result = with_terminal(|terminal| {
         let (revisions, pairs_cache, first_full_screen) = receive_revisions(
             terminal,
             stream,
@@ -417,8 +417,31 @@ pub fn run(
             }
         })
     });
-    release_mouse()?;
     result.map(|()| timing)
+}
+
+/// Run `f` on the terminal, set up like [`ratatui::run()`] does and capturing the mouse events,
+/// then restore the terminal. Fail without running `f` if the terminal can't be set up, with a
+/// "no terminal available" error if there is no terminal.
+fn with_terminal<R>(f: impl FnOnce(&mut DefaultTerminal) -> io::Result<R>) -> io::Result<R> {
+    let mut terminal = ratatui::try_init().map_err(|error| {
+        // The terminal may be partially set up.
+        let _ = ratatui::try_restore();
+        // Without a controlling terminal, `/dev/tty` can't be opened (`ENXIO`), and a file that
+        // isn't a terminal can't be set up as one (`ENOTTY`).
+        let no_terminal = [Errno::ENXIO, Errno::ENOTTY]
+            .into_iter()
+            .any(|errno| error.raw_os_error() == Some(errno as i32));
+        if no_terminal {
+            io::Error::other("no terminal available")
+        } else {
+            error
+        }
+    })?;
+    let result = execute!(io::stdout(), EnableMouseCapture).and_then(|()| f(&mut terminal));
+    let released = release_mouse();
+    ratatui::restore();
+    result.and_then(|value| released.map(|()| value))
 }
 
 /// Whether [`next_event()`] would return an event without waiting.

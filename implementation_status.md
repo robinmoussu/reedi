@@ -611,6 +611,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] add a hidden `--fake-small` option: a single small fake commit, to test the behavior when
    the screen is bigger than the number of rows
 
+ - [x] if the terminal can't be set up, print an error (`reedi: no terminal available` without a
+   terminal) and exit with a non-zero code, instead of panicking
+
  - [ ] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain
@@ -776,4 +779,6 @@ version 0.0.x: prepare for upstreaming
    grammar file)
  - make the diff algo configurable?
  - add indicator to non-linear history
+ - with stdout redirected (e.g. to a file), currently reedi draws its screen into it, escape
+   sequences included. It should output the non-interactive, no UI, monochrome version
 
