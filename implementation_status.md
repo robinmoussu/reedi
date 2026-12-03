@@ -636,22 +636,22 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
        indentation changed), each with and without light edits: from an inline script of an HTML
        file to a dedicated JavaScript file, and from a doc comment to a test file, in Rust and in
        Python
-   - [ ] a commit for word-level diff:
-     - [ ] a paired line with several changed words in each code file (Rust, C++ and Python)
-     - [ ] a reindented-only line
-     - [ ] a line where only inner spaces change
-     - [ ] a line where only an invisible character changes, whose text says so
+   - [x] a commit for word-level diff:
+     - [x] a paired line with several changed words in each code file (Rust, C++ and Python)
+     - [x] a reindented-only line
+     - [x] a line where only inner spaces change
+     - [x] a line where only an invisible character changes, whose text says so
 
  - [x] moved line detection
  - [x] duplicated moved lines
  - [x] add test that a block moved from one commit to another is not detected as moved
 
- - [ ] word-level diff
- - [ ] match expected colorscheme (to review after the implementation):
+ - [x] word-level diff
+ - [x] match expected colorscheme (to review after the implementation):
    - removed word: `#901011` (dark), `#ffc0c0` (light)
    - added word: `#006000` (dark), `#a0efa0` (light)
    - moved word: `#4545ab` (dark), `#c0c0ff` (light)
- - [ ] the replacements of invisible characters keep their own style (their foreground color and
+ - [x] the replacements of invisible characters keep their own style (their foreground color and
    modifiers, on the background of the emphasis)
 
  - [ ] per language syntax highlighting (both versions of each file are highlighted whole)

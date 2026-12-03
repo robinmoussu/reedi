@@ -132,6 +132,13 @@ pub struct Theme {
     pub left_copy: MoveStyle,
     /// The copies, on the right, of the added lines a removed line is matched with.
     pub right_copy: MoveStyle,
+    /// The changed words of the removed lines (see [`reediif::pairing::changed_ranges()`]),
+    /// patching their style.
+    pub removed_word: Style,
+    /// The changed words of the added lines, patching their style.
+    pub added_word: Style,
+    /// The changed words of the moved lines and of their copies, patching their style.
+    pub moved_word: Style,
     pub revision_separator: Style,
     pub error: Style,
     /// Replacements of the tabs, and of the spaces and U+2800 next to a break, that are not part
@@ -201,6 +208,9 @@ impl Theme {
                 .italic(),
             right_copy: MoveStyle::new(Color::Rgb(0x32, 0x20, 0x4e), Color::Rgb(0x9e, 0x80, 0xcb))
                 .italic(),
+            removed_word: Style::new().bg(Color::Rgb(0x90, 0x10, 0x11)).bold(),
+            added_word: Style::new().bg(Color::Rgb(0x00, 0x60, 0x00)).bold(),
+            moved_word: Style::new().bg(Color::Rgb(0x45, 0x45, 0xab)).bold(),
             revision_separator: Style::new().fg(Color::Red),
             error: Style::new().fg(Color::LightRed).bold(),
             dimmed_whitespace: Style::new().fg(Color::DarkGray),
@@ -243,6 +253,9 @@ impl Theme {
                 .italic(),
             right_copy: MoveStyle::new(Color::Rgb(0xf2, 0xec, 0xfa), Color::Rgb(0x80, 0x60, 0xb0))
                 .italic(),
+            removed_word: Style::new().bg(Color::Rgb(0xff, 0xc0, 0xc0)).bold(),
+            added_word: Style::new().bg(Color::Rgb(0xa0, 0xef, 0xa0)).bold(),
+            moved_word: Style::new().bg(Color::Rgb(0xc0, 0xc0, 0xff)).bold(),
             dimmed_whitespace: Style::new().fg(Color::Indexed(250)),
             placeholder: Style::new().fg(Color::Indexed(250)),
             cursor: Style::new().bg(Color::Indexed(254)),
@@ -279,6 +292,9 @@ impl Theme {
             moved_into_hunk: MONOCHROME_MOVE,
             left_copy: MONOCHROME_MOVE,
             right_copy: MONOCHROME_MOVE,
+            removed_word: Style::new().underlined(),
+            added_word: Style::new().underlined(),
+            moved_word: Style::new().underlined(),
             revision_separator: Style::new(),
             error: Style::new().bold(),
             dimmed_whitespace: Style::new(),

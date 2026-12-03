@@ -244,18 +244,10 @@ impl Tokenized<'_> {
 /// `text` tokenized, its tokens interned in `ids`.
 pub(crate) fn tokenized<'a>(text: &'a str, ids: &mut HashMap<&'a str, u32>) -> Tokenized<'a> {
     let tokens = tokenize(text);
-    let offsets = iter::once(0)
-        .chain(tokens.iter().scan(0, |offset, token| {
-            *offset += token.len();
-            Some(*offset)
-        }))
-        .collect();
+    let offsets = offsets(&tokens);
     let token_ids = tokens
         .iter()
-        .map(|token| {
-            let next_id = u32::try_from(ids.len()).expect("fewer tokens than u32::MAX");
-            *ids.entry(*token).or_insert(next_id)
-        })
+        .map(|token| intern(token, ids))
         .collect::<Vec<_>>();
     let mut sorted: Vec<_> = tokens
         .iter()
@@ -357,6 +349,67 @@ pub(crate) fn tokens_distance(x: &Tokenized, y: &Tokenized) -> f64 {
     }
 }
 
+/// The parts of `before` and `after` that differ: the byte ranges of their tokens (words, and each
+/// grapheme cluster between them, whitespace included) that are not kept, the consecutive ones
+/// merged. The kept tokens are found like for the distance (see [`tokens_distance()`]), but on the
+/// text as is: a tab differs from spaces.
+pub fn changed_ranges(before: &str, after: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let mut ids = HashMap::default();
+    let (before_ids, before_offsets) = interned_tokens(before, &mut ids);
+    let (after_ids, after_offsets) = interned_tokens(after, &mut ids);
+    let mut diff = Diff::default();
+    // `num_tokens` is only used by the histogram algorithm.
+    diff.compute_with(
+        Algorithm::Myers,
+        &before_ids,
+        &after_ids,
+        /* num_tokens */ 0,
+    );
+    let byte_range =
+        |offsets: &[usize], tokens: Range<usize>| offsets[tokens.start]..offsets[tokens.end];
+    diff.hunks().fold(
+        (Vec::new(), Vec::new()),
+        |(mut before_ranges, mut after_ranges), hunk| {
+            let (removed, added) = (indexes(&hunk.before), indexes(&hunk.after));
+            if !removed.is_empty() {
+                before_ranges.push(byte_range(&before_offsets, removed));
+            }
+            if !added.is_empty() {
+                after_ranges.push(byte_range(&after_offsets, added));
+            }
+            (before_ranges, after_ranges)
+        },
+    )
+}
+
+/// The tokens of `line` (see [`tokenize()`]), interned in `ids`, and the offset of each one in
+/// `line`, then the length of `line`.
+fn interned_tokens<'a>(line: &'a str, ids: &mut HashMap<&'a str, u32>) -> (Vec<Token>, Vec<usize>) {
+    let tokens = tokenize(line);
+    let token_ids = tokens
+        .iter()
+        .map(|token| Token(intern(token, ids)))
+        .collect();
+    (token_ids, offsets(&tokens))
+}
+
+/// The id of `token` in `ids`, added if it isn't there yet: equal tokens have the same id.
+fn intern<'a>(token: &'a str, ids: &mut HashMap<&'a str, u32>) -> u32 {
+    let next_id = u32::try_from(ids.len()).expect("fewer tokens than u32::MAX");
+    *ids.entry(token).or_insert(next_id)
+}
+
+/// The offset of each of the consecutive `tokens` from the start of the first one, then the
+/// length of all of them.
+fn offsets(tokens: &[&str]) -> Vec<usize> {
+    iter::once(0)
+        .chain(tokens.iter().scan(0, |offset, token| {
+            *offset += token.len();
+            Some(*offset)
+        }))
+        .collect()
+}
+
 /// The indexes of the tokens of a range of `gix-imara-diff`.
 fn indexes(range: &Range<u32>) -> Range<usize> {
     range.start as usize..range.end as usize
@@ -394,6 +447,52 @@ mod tests {
             .into_iter()
             .map(|pair| (pair.before, pair.after))
             .collect()
+    }
+
+    /// The texts of the `ranges` of `line`.
+    fn texts<'a>(line: &'a str, ranges: &[Range<usize>]) -> Vec<&'a str> {
+        ranges.iter().map(|range| &line[range.clone()]).collect()
+    }
+
+    #[test]
+    fn changed_ranges_are_the_tokens_not_kept() {
+        let (before, after) = ("let a = b + c;", "let a = d + c * 2;");
+        let (removed, added) = changed_ranges(before, after);
+        assert_eq!(texts(before, &removed), ["b"]);
+        assert_eq!(texts(after, &added), ["d", " * 2"]);
+    }
+
+    #[test]
+    fn changed_ranges_are_only_the_whitespace_added_or_removed() {
+        // Each space is a token: only the removed ones differ (which ones is up to the diff
+        // algorithm), not the whole runs of spaces.
+        let before = "        a  b";
+        let (removed, added) = changed_ranges(before, "    a b");
+        assert_eq!(texts(before, &removed), ["    ", " "]);
+        assert_eq!(added, Vec::<Range<usize>>::new());
+    }
+
+    #[test]
+    fn changed_ranges_tell_a_tab_from_spaces() {
+        let (before, after) = ("\ta", "    a");
+        let (removed, added) = changed_ranges(before, after);
+        assert_eq!(texts(before, &removed), ["\t"]);
+        assert_eq!(texts(after, &added), ["    "]);
+    }
+
+    #[test]
+    fn changed_ranges_of_identical_lines_are_empty() {
+        assert_eq!(changed_ranges("a b", "a b"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn changed_ranges_are_byte_ranges_of_whole_grapheme_clusters() {
+        // `é` (written as `e` followed by a combining acute accent) is a single grapheme cluster
+        // of 3 bytes, `\u{200b}` a single one between the words `ca` and `ches`.
+        let (before, after) = ("caches \u{e9}t\u{e9}", "ca\u{200b}ches e\u{301}t\u{e9}");
+        let (removed, added) = changed_ranges(before, after);
+        assert_eq!(texts(before, &removed), ["caches", "\u{e9}t\u{e9}"]);
+        assert_eq!(texts(after, &added), ["ca\u{200b}ches", "e\u{301}t\u{e9}"]);
     }
 
     #[test]

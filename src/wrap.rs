@@ -24,6 +24,10 @@ use crate::invisible::Wrap;
 pub enum SegmentKind {
     /// Part of the data, whose trailing whitespace is highlighted.
     Data,
+    /// Part of the data continued by the next segment (which is part of the data too): only the
+    /// trailing whitespace of the last segment of the data, and the whitespace before it, is
+    /// highlighted.
+    DataContinued,
     /// Text structuring the display of the data (like the spaces between the fields of the
     /// header), not part of the data. It contains no invisible character other than spaces, which
     /// are never replaced, even next to a break or at the end of the line.
@@ -343,24 +347,53 @@ pub fn wrap(
     .into_iter()
     .flatten()
     .peekable();
+    // The clusters of each run of segments continuing each other are computed together, so that
+    // the whitespace at the end of a segment continued by another one isn't trailing.
     let items: Vec<Item> = segments
-        .iter()
-        .enumerate()
-        .scan(0, |offset, (segment_index, segment)| {
-            let text = displayed_text(segment, final_cr);
+        .split_inclusive(|segment| segment.kind != SegmentKind::DataContinued)
+        .scan((0, 0), |(offset, first_segment_index), run| {
+            let run_text: Cow<str> = match run {
+                [segment] => Cow::Borrowed(displayed_text(segment, final_cr)),
+                _ => run
+                    .iter()
+                    .map(|segment| displayed_text(segment, final_cr))
+                    .collect(),
+            };
             let start = *offset;
-            *offset += text.len();
+            let first_index = *first_segment_index;
+            *offset += run_text.len();
+            *first_segment_index += run.len();
             // The hidden carriage returns are already removed.
-            let highlighted = match segment.kind {
-                SegmentKind::Data | SegmentKind::Markup => HighlightedWhitespace::Trailing,
+            let highlighted = match run[run.len() - 1].kind {
+                SegmentKind::Data | SegmentKind::DataContinued | SegmentKind::Markup => {
+                    HighlightedWhitespace::Trailing
+                }
                 SegmentKind::PathComponent => HighlightedWhitespace::LeadingAndTrailing,
             };
-            let clusters = invisible::clusters(text, FinalCr::Shown, highlighted);
-            Some(
-                clusters
-                    .into_iter()
-                    .map(move |cluster| (segment_index, start, cluster)),
-            )
+            // The end of each segment of the run, in `run_text`, if it has several segments.
+            let ends: Vec<_> = match run {
+                [_] => Vec::new(),
+                _ => run
+                    .iter()
+                    .scan(0, |end, segment| {
+                        *end += displayed_text(segment, final_cr).len();
+                        Some(*end)
+                    })
+                    .collect(),
+            };
+            let clusters = invisible::clusters(&run_text, FinalCr::Shown, highlighted);
+            // The index in the run of the segment of the current cluster: the clusters are in
+            // order.
+            let mut run_segment_index = 0;
+            Some(clusters.into_iter().map(move |cluster| {
+                while ends
+                    .get(run_segment_index)
+                    .is_some_and(|&end| cluster.range.start >= end)
+                {
+                    run_segment_index += 1;
+                }
+                (first_index + run_segment_index, start, cluster)
+            }))
         })
         .flatten()
         .map(|(segment_index, start, cluster)| {
@@ -408,9 +441,10 @@ pub fn wrap(
 
 /// The text of `segment` without its hidden carriage return.
 fn displayed_text<'a>(segment: &Segment<'a>, final_cr: FinalCr) -> &'a str {
-    match final_cr {
-        FinalCr::Shown => segment.text,
-        FinalCr::Hidden => segment.text.strip_suffix('\r').unwrap_or(segment.text),
+    match (final_cr, segment.kind) {
+        // A segment continued by another one doesn't end its line.
+        (FinalCr::Shown, _) | (FinalCr::Hidden, SegmentKind::DataContinued) => segment.text,
+        (FinalCr::Hidden, _) => segment.text.strip_suffix('\r').unwrap_or(segment.text),
     }
 }
 
@@ -552,6 +586,32 @@ mod tests {
         assert_eq!(rows("abc   def", /* width */ 5), ["abc∙∙", " def"]);
         // The spaces moved to the next row count as being around the break.
         assert_eq!(rows("abc  def", /* width */ 4), ["abc∙", " def"]);
+    }
+
+    #[test]
+    fn whitespace_continued_by_another_segment_is_not_trailing() {
+        let segments = [
+            Segment {
+                text: "a ",
+                kind: SegmentKind::DataContinued,
+            },
+            Segment::new("b "),
+        ];
+        let rows = wrap(
+            &segments,
+            Breaks::Words,
+            FinalCr::Hidden,
+            /* width */ 10,
+        )
+        .unwrap();
+        assert_eq!(
+            rows[0].pieces,
+            [
+                (0, piece("a ", Kind::Text)),
+                (1, piece("b", Kind::Text)),
+                (1, piece("∙", Kind::HighlightedWhitespace)),
+            ]
+        );
     }
 
     #[test]

@@ -504,8 +504,10 @@ background of that line.
 
 Word-level diff:
 - All words of a non-matching pair (so pure deletion, and pure addition) have word-level diff
-  coloration
-- Whitespace changes (indentation, spaces between words) are word-level diffs too
+  coloration, including their trailing whitespace but not their indentation
+- Whitespace changes (indentation, spaces between words, a tab replaced by spaces) are word-level
+  diffs too: only the added or removed whitespace is emphasized (an indentation going from 12 to
+  8 spaces emphasizes 4 spaces)
 
 Moved lines:
 - leading and trailing whitespace, and the prefix of a doc comment or doctest line (`///`, `//!`,

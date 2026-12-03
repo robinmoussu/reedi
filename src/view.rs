@@ -1,6 +1,9 @@
 //! Rendering of the revisions and of the status bar.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::iter;
+use std::ops::Range;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -361,6 +364,9 @@ pub fn find(rows: &[Row], anchor: Anchor) -> usize {
 struct Part {
     text: String,
     style: Style,
+    /// The style the replacements of its invisible characters are displayed with, patched with the
+    /// style of their kind.
+    replacements: Style,
     kind: SegmentKind,
 }
 
@@ -370,6 +376,7 @@ impl Part {
         Self {
             text: text.to_string(),
             style,
+            replacements: style,
             kind: SegmentKind::Data,
         }
     }
@@ -379,6 +386,7 @@ impl Part {
         Self {
             text: text.to_string(),
             style,
+            replacements: style,
             kind: SegmentKind::Markup,
         }
     }
@@ -388,6 +396,7 @@ impl Part {
         Self {
             text: text.to_string(),
             style,
+            replacements: style,
             kind: SegmentKind::PathComponent,
         }
     }
@@ -405,8 +414,8 @@ fn kind_style(kind: Kind, theme: &Theme) -> Style {
 
 /// The spans displaying the line made of `parts` on rows of `width` columns, with the position of
 /// their first character and the number of columns they use. Its invisible characters are
-/// replaced, the style of each replacement being the style of its part, patched with the style of
-/// its kind.
+/// replaced, the style of each replacement being the one of the replacements of its part, patched
+/// with the style of its kind.
 ///
 /// The line is broken at `breaks`. A carriage return ending a part is replaced if `final_cr` is
 /// [`FinalCr::Shown`], and hidden otherwise.
@@ -429,7 +438,11 @@ fn wrapped(
                 .pieces
                 .into_iter()
                 .map(|(segment, piece)| {
-                    let style = parts[segment].style.patch(kind_style(piece.kind, theme));
+                    let part = &parts[segment];
+                    let style = match piece.kind {
+                        Kind::Text => part.style,
+                        _ => part.replacements.patch(kind_style(piece.kind, theme)),
+                    };
                     Span::styled(piece.text, style)
                 })
                 .collect();
@@ -592,6 +605,15 @@ fn line_style(kind: LineKind, theme: &Theme) -> Style {
     }
 }
 
+/// The style patching the changed words of a line of `kind`.
+fn word_style(kind: LineKind, theme: &Theme) -> Style {
+    match kind {
+        LineKind::Unchanged => Style::new(),
+        LineKind::Removed => theme.removed_word,
+        LineKind::Added => theme.added_word,
+    }
+}
+
 /// The kind of the line of `hunk` that is the last one of a version of the file not ending with a
 /// newline, while the other version does (see [`Hunk::has_newline_mismatch()`]), if any.
 fn missing_newline_kind(hunk: &Hunk) -> Option<LineKind> {
@@ -620,8 +642,8 @@ fn line_number_style(kind: LineKind, theme: &Theme) -> Style {
     }
 }
 
-/// The rows displaying `text` in a half of a split row, `width` columns wide, with the position of
-/// their first character. The line number column is `number_width` wide, and displays `number`
+/// The rows displaying the line made of `parts` in a half of a split row, `width` columns wide,
+/// with the position of their first character. The line number column is `number_width` wide, and displays `number`
 /// (with its style) on the first row, then `closing_border` on each row.
 ///
 /// The text area (up to the end of the half) has the style `background`.
@@ -630,7 +652,7 @@ fn line_number_style(kind: LineKind, theme: &Theme) -> Style {
 /// otherwise.
 #[allow(clippy::too_many_arguments)]
 fn half_rows(
-    text: &str,
+    parts: &[Part],
     number: Option<(String, Style)>,
     closing_border: &'static str,
     background: Style,
@@ -640,8 +662,7 @@ fn half_rows(
     theme: &Theme,
 ) -> Result<Vec<(usize, Line<'static>)>, TooNarrow> {
     let text_width = text_width(width, number_width);
-    let code = Part::content(text, background);
-    let rows = wrapped(&[code], Breaks::Words, final_cr, text_width, theme)?;
+    let rows = wrapped(parts, Breaks::Words, final_cr, text_width, theme)?;
     let last = rows.len() - 1;
     let mut number = number;
     Ok(rows
@@ -665,6 +686,101 @@ fn half_rows(
             (start, Line::from(spans).style(background))
         })
         .collect())
+}
+
+/// The parts of the line `text` of a diff, with the style `background`, its `emphasized` byte
+/// ranges (sorted, not overlapping) patched with `emphasis`. The replacements of the invisible
+/// characters of an emphasized range only take the background of `emphasis`.
+fn emphasized_parts(
+    text: &str,
+    emphasized: &[Range<usize>],
+    background: Style,
+    emphasis: Style,
+) -> Vec<Part> {
+    let emphasized_style = background.patch(emphasis);
+    let emphasized_replacements = match emphasis.bg {
+        Some(bg) => background.bg(bg),
+        None => background,
+    };
+    let boundaries: Vec<_> = iter::once(0)
+        .chain(emphasized.iter().flat_map(|range| [range.start, range.end]))
+        .chain(iter::once(text.len()))
+        .collect();
+    let mut parts: Vec<_> = boundaries
+        .windows(2)
+        .enumerate()
+        .filter(|(_, bounds)| bounds[0] < bounds[1])
+        .map(|(i, bounds)| {
+            // The emphasized ranges are between the boundaries of odd indexes.
+            let (style, replacements) = if i % 2 == 1 {
+                (emphasized_style, emphasized_replacements)
+            } else {
+                (background, background)
+            };
+            Part {
+                text: text[bounds[0]..bounds[1]].to_string(),
+                style,
+                replacements,
+                kind: SegmentKind::DataContinued,
+            }
+        })
+        .collect();
+    match parts.last_mut() {
+        Some(last) => last.kind = SegmentKind::Data,
+        None => parts.push(Part::content(text, background)),
+    }
+    parts
+}
+
+/// The byte range a removed or added line `text` displayed alone emphasizes: all of it but its
+/// indentation, the whole line if it is only whitespace (which is all trailing).
+fn alone_line_range(text: &str) -> Range<usize> {
+    let indentation_len = text.len() - text.trim_start().len();
+    if indentation_len == text.len() {
+        0..text.len()
+    } else {
+        indentation_len..text.len()
+    }
+}
+
+/// `ranges` sorted, the overlapping and the consecutive ones merged.
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges
+        .into_iter()
+        .fold(Vec::new(), |mut merged: Vec<Range<usize>>, range| {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+            merged
+        })
+}
+
+/// The emphasized byte ranges of each line of `hunk`, displayed as `pairs` says: the changed words
+/// of the lines displayed side by side (see [`pairing::changed_ranges()`]), and those of the other
+/// modified lines (see [`alone_line_range()`]). A moved line is emphasized from its matches
+/// instead (see [`HunkMoves::emphasis()`]).
+fn hunk_emphasis(hunk: &Hunk, pairs: &[Pair]) -> Vec<Vec<Range<usize>>> {
+    let mut emphasis = vec![Vec::new(); hunk.lines.len()];
+    for pair in pairs {
+        match (pair.before, pair.after) {
+            (Some(before), Some(after)) if before != after => {
+                let (removed, added) =
+                    pairing::changed_ranges(&hunk.lines[before].text, &hunk.lines[after].text);
+                emphasis[before] = removed;
+                emphasis[after] = added;
+            }
+            (Some(index), None) | (None, Some(index)) => {
+                let range = alone_line_range(&hunk.lines[index].text);
+                if !range.is_empty() {
+                    emphasis[index] = vec![range];
+                }
+            }
+            _ => {}
+        }
+    }
+    emphasis
 }
 
 /// The rows displaying `MISSING_NEWLINE` in a half of a split row, `width` columns wide, with the
@@ -1111,20 +1227,26 @@ impl<'a> Rows<'a> {
         let file_index = self
             .file_index
             .map(|file_index| usize::try_from(file_index.get()).expect("u32 fits in usize"));
-        let (pairs, moves) = match (self.layout, file_index) {
+        let (pairs, emphasis, moves) = match (self.layout, file_index) {
             (Some(layout), Some(file_index)) => (
                 layout.pairs[file_index][hunk_index].clone(),
+                Cow::Borrowed(layout.emphasis[file_index][hunk_index].as_slice()),
                 Some(HunkMoves {
                     moves: &layout.moves,
+                    emphasis: &layout.moves_emphasis,
                     files: self.files,
                     file_index,
                     hunk_index,
                 }),
             ),
-            _ => (pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH), None),
+            _ => {
+                let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
+                let emphasis = hunk_emphasis(hunk, &pairs);
+                (pairs, Cow::Owned(emphasis), None)
+            }
         };
         let len = pairs.len() + usize::from(missing_newline_kind(hunk).is_some());
-        match self.paired_hunk_rows(hunk, pairs, moves, final_cr) {
+        match self.paired_hunk_rows(hunk, pairs, &emphasis, moves, final_cr) {
             Ok(rows) => {
                 self.rows.extend(rows);
                 self.lines_count += len;
@@ -1146,17 +1268,20 @@ impl<'a> Rows<'a> {
     #[cfg(test)]
     fn hunk_rows(&self, hunk: &Hunk, final_cr: FinalCr) -> Result<Vec<Row>, TooNarrow> {
         let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
-        self.paired_hunk_rows(hunk, pairs, /* moves */ None, final_cr)
+        let emphasis = hunk_emphasis(hunk, &pairs);
+        self.paired_hunk_rows(hunk, pairs, &emphasis, /* moves */ None, final_cr)
     }
 
-    /// The rows displaying the lines of `hunk`, paired as `pairs` says. If one half of a pair has
-    /// more rows than the other, or has no line, the other one is padded with rows displaying only
-    /// the line number column.
+    /// The rows displaying the lines of `hunk`, paired as `pairs` says, with the byte ranges
+    /// `emphasis` of each line emphasized (see [`hunk_emphasis()`]). If one half of a pair has more
+    /// rows than the other, or has no line, the other one is padded with rows displaying only the
+    /// line number column.
     ///
     /// A line of `moves` is displayed with the colors of a line moved inside its hunk, or to (or
     /// from) another hunk. In the latter case, its other half displays the copies of the lines it
     /// is matched with in other hunks (see [`HunkMoves::copy_rows()`]), the line being padded
-    /// beside the path rows above its first copy, with its background.
+    /// beside the path rows above its first copy, with its background. Its emphasized byte ranges
+    /// are those of [`HunkMoves::emphasis()`] instead of `emphasis`.
     ///
     /// If a version of the file doesn't end with a newline, but the other one does, they are
     /// followed by `MISSING_NEWLINE`, in the half of this version.
@@ -1164,6 +1289,7 @@ impl<'a> Rows<'a> {
         &self,
         hunk: &Hunk,
         pairs: Vec<Pair>,
+        emphasis: &[Vec<Range<usize>>],
         moves: Option<HunkMoves>,
         final_cr: FinalCr,
     ) -> Result<Vec<Row>, TooNarrow> {
@@ -1178,20 +1304,35 @@ impl<'a> Rows<'a> {
         let half = |index: Option<usize>, side: Side, width| {
             index.map_or(Ok(Vec::new()), |index| {
                 let line = &hunk.lines[index];
-                let move_style = moves.as_ref().and_then(|moves| {
+                let moved = moves.as_ref().and_then(|moves| {
                     moves.matches(index)?;
-                    Some(match moves.other_hunk_matches(index).next() {
+                    let style = match moves.other_hunk_matches(index).next() {
                         Some(_) => side.moved_across_hunks(self.theme),
                         None => self.theme.moved_inside_hunk,
-                    })
+                    };
+                    Some((style, moves.emphasis(index)))
                 });
-                let (row_kind, background, number_style) = match move_style {
-                    Some(style) => (HalfRowKind::Moved, style.line, style.number),
-                    None => (
-                        HalfRowKind::Line(line.kind),
-                        line_style(line.kind, self.theme),
-                        line_number_style(line.kind, self.theme),
+                let (row_kind, background, number_style, parts) = match moved {
+                    Some((style, emphasized)) => (
+                        HalfRowKind::Moved,
+                        style.line,
+                        style.number,
+                        emphasized_parts(&line.text, emphasized, style.line, self.theme.moved_word),
                     ),
+                    None => {
+                        let background = line_style(line.kind, self.theme);
+                        (
+                            HalfRowKind::Line(line.kind),
+                            background,
+                            line_number_style(line.kind, self.theme),
+                            emphasized_parts(
+                                &line.text,
+                                &emphasis[index],
+                                background,
+                                word_style(line.kind, self.theme),
+                            ),
+                        )
+                    }
                 };
                 let number = match side {
                     Side::Left => |numbers: &LineNumbers| numbers.before,
@@ -1199,7 +1340,7 @@ impl<'a> Rows<'a> {
                 };
                 let number = number(&numbers[index]).expect("the line is in this version");
                 Ok(half_rows(
-                    &line.text,
+                    &parts,
                     Some((number.to_string(), number_style)),
                     closing_border(row_kind, self.theme),
                     background,
@@ -1435,7 +1576,11 @@ impl PairsCache {
 struct RevisionLayout {
     /// The pairs of each hunk, by file and by hunk.
     pairs: Vec<Vec<Vec<Pair>>>,
+    /// The emphasized byte ranges of each line, by file, hunk and line (see
+    /// [`hunk_emphasis()`]).
+    emphasis: Vec<Vec<Vec<Vec<Range<usize>>>>>,
     moves: Moves,
+    moves_emphasis: MovesEmphasis,
 }
 
 impl RevisionLayout {
@@ -1449,14 +1594,75 @@ impl RevisionLayout {
                     .collect()
             })
             .collect();
+        let emphasis = files
+            .iter()
+            .zip(&pairs)
+            .map(|(file, file_pairs)| {
+                file.hunks
+                    .iter()
+                    .zip(file_pairs)
+                    .map(|(hunk, hunk_pairs)| hunk_emphasis(hunk, hunk_pairs))
+                    .collect()
+            })
+            .collect();
         let moves = moves::moves(files, &pairs, MAX_MOVE_DISTANCE, TAB_WIDTH);
-        Self { pairs, moves }
+        let moves_emphasis = MovesEmphasis::new(files, &moves);
+        Self { pairs, emphasis, moves, moves_emphasis }
+    }
+}
+
+/// The emphasized byte ranges of the moved lines of a revision, and of their copies.
+#[derive(Default)]
+struct MovesEmphasis {
+    /// Of each moved line: its words that differ from at least one of the lines it is matched
+    /// with.
+    lines: HashMap<LineId, Vec<Range<usize>>>,
+    /// Of the copy of each line a moved line is matched with, by moved line and copied line: its
+    /// words that differ from the moved line.
+    copies: HashMap<(LineId, LineId), Vec<Range<usize>>>,
+}
+
+impl MovesEmphasis {
+    /// The emphasized byte ranges of the lines of `moves`, moved in `files`, and of their copies.
+    ///
+    /// Each match is compared once (see [`pairing::changed_ranges()`]), from its removed line to
+    /// its added line: the changed words of each line are those of the line and of its copy.
+    fn new(files: &[FileDiff], moves: &Moves) -> Self {
+        let line =
+            |line: LineId| &files[line.file_index].hunks[line.hunk_index].lines[line.line_index];
+        let mut lines: HashMap<LineId, Vec<Range<usize>>> = HashMap::new();
+        let mut copies = HashMap::new();
+        let removed_lines = moves
+            .iter()
+            .filter(|(removed, _)| line(*removed).kind == LineKind::Removed);
+        for (removed, found) in removed_lines {
+            for &added in found {
+                let (removed_ranges, added_ranges) =
+                    pairing::changed_ranges(&line(removed).text, &line(added).text);
+                lines
+                    .entry(removed)
+                    .or_default()
+                    .extend(removed_ranges.iter().cloned());
+                lines
+                    .entry(added)
+                    .or_default()
+                    .extend(added_ranges.iter().cloned());
+                copies.insert((removed, added), added_ranges);
+                copies.insert((added, removed), removed_ranges);
+            }
+        }
+        let lines = lines
+            .into_iter()
+            .map(|(line, ranges)| (line, merged(ranges)))
+            .collect();
+        Self { lines, copies }
     }
 }
 
 /// The moved lines of a hunk.
 struct HunkMoves<'a> {
     moves: &'a Moves,
+    emphasis: &'a MovesEmphasis,
     /// The files of the revision of the hunk.
     files: &'a [FileDiff],
     file_index: usize,
@@ -1466,11 +1672,25 @@ struct HunkMoves<'a> {
 impl HunkMoves<'_> {
     /// The lines the line `line_index` of the hunk is matched with, if it is moved.
     fn matches(&self, line_index: usize) -> Option<&[LineId]> {
-        self.moves.matches(LineId {
-            file_index: self.file_index,
-            hunk_index: self.hunk_index,
-            line_index,
-        })
+        self.moves.matches(self.line(line_index))
+    }
+
+    /// The emphasized byte ranges of the moved line `line_index` of the hunk (see
+    /// [`MovesEmphasis::lines`]).
+    fn emphasis(&self, line_index: usize) -> &[Range<usize>] {
+        self.emphasis
+            .lines
+            .get(&self.line(line_index))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The emphasized byte ranges of the copy of `copy`, displayed beside the moved line
+    /// `line_index` of the hunk (see [`MovesEmphasis::copies`]).
+    fn copy_emphasis(&self, line_index: usize, copy: LineId) -> &[Range<usize>] {
+        self.emphasis
+            .copies
+            .get(&(self.line(line_index), copy))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The lines the line `line_index` of the hunk is matched with in other hunks.
@@ -1603,8 +1823,10 @@ impl HunkMoves<'_> {
                     (Some((None, path)), number)
                 };
                 displayed = Some(DisplayedCopy { lines: copy.clone(), number });
+                let copy_text = self.text(copy[0]);
+                let emphasized = self.copy_emphasis(line_index, copy[0]);
                 let copy_rows = half_rows(
-                    self.text(copy[0]),
+                    &emphasized_parts(copy_text, emphasized, style.line, theme.moved_word),
                     Some((number.to_string(), style.number)),
                     closing_border(HalfRowKind::Copy, theme),
                     style.line,
@@ -1783,6 +2005,15 @@ impl HunkMoves<'_> {
 
     fn kind(&self, line: LineId) -> LineKind {
         self.files[line.file_index].hunks[line.hunk_index].lines[line.line_index].kind
+    }
+
+    /// The line `line_index` of the hunk.
+    fn line(&self, line_index: usize) -> LineId {
+        LineId {
+            file_index: self.file_index,
+            hunk_index: self.hunk_index,
+            line_index,
+        }
     }
 
     fn text(&self, line: LineId) -> &str {
@@ -3578,8 +3809,12 @@ mod tests {
     #[test]
     fn modified_lines_have_a_red_or_green_background_up_to_the_end_of_their_half() {
         for theme in &themes() {
-            let removed = theme.removed_line.bg.unwrap();
-            let added = theme.added_line.bg.unwrap();
+            // The changed words have another shade of the background of their line.
+            let removed = [
+                theme.removed_line.bg.unwrap(),
+                theme.removed_word.bg.unwrap(),
+            ];
+            let added = [theme.added_line.bg.unwrap(), theme.added_word.bg.unwrap()];
             // Each half is 20 columns wide: 6 for the line number column, 13 for the text, and 1
             // for the marker.
             let rows = new_rows(/* width */ 40, theme, &DateDisplay::for_snapshots())
@@ -3587,13 +3822,13 @@ mod tests {
                 .unwrap();
             let first = backgrounds(&rows[0], /* width */ 40);
             assert!(first[..6].iter().all(|bg| *bg == Color::Reset));
-            assert!(first[6..20].iter().all(|bg| *bg == removed));
+            assert!(first[6..20].iter().all(|bg| removed.contains(bg)));
             assert!(first[20..26].iter().all(|bg| *bg == Color::Reset));
-            assert!(first[26..].iter().all(|bg| *bg == added));
+            assert!(first[26..].iter().all(|bg| added.contains(bg)));
             // The continuation row of the removed line, and the padding of the added line.
             let second = backgrounds(&rows[1], /* width */ 40);
             assert!(second[..6].iter().all(|bg| *bg == Color::Reset));
-            assert!(second[6..20].iter().all(|bg| *bg == removed));
+            assert!(second[6..20].iter().all(|bg| removed.contains(bg)));
             assert!(second[20..].iter().all(|bg| *bg == Color::Reset));
         }
     }
@@ -3601,14 +3836,68 @@ mod tests {
     #[test]
     fn replacements_of_modified_lines_keep_their_background() {
         for theme in &themes() {
+            // The no-break space is not a changed word.
             let rows = new_rows(/* width */ 40, theme, &DateDisplay::for_snapshots())
+                .hunk_rows(&hunk("a\u{a0}b c", "a\u{a0}b d"), FinalCr::Hidden)
+                .unwrap();
+            let Content::Split { right, .. } = &rows[0].content else {
+                panic!("hunk rows are split");
+            };
+            assert_eq!(
+                style_in(right, "⍽"),
+                theme.added_line.patch(theme.invisible)
+            );
+        }
+    }
+
+    #[test]
+    fn changed_words_of_the_modified_lines_are_emphasized() {
+        for theme in [Theme::dark(), Theme::light(), Theme::monochrome()] {
+            let rows = new_rows(/* width */ 40, &theme, &DateDisplay::for_snapshots())
+                .hunk_rows(&hunk("let a = b;", "let a = c;"), FinalCr::Hidden)
+                .unwrap();
+            let Content::Split { left, right } = &rows[0].content else {
+                panic!("hunk rows are split");
+            };
+            assert_eq!(style_in(left, "let a = "), theme.removed_line);
+            assert_eq!(
+                style_in(left, "b"),
+                theme.removed_line.patch(theme.removed_word)
+            );
+            assert_eq!(style_in(right, "let a = "), theme.added_line);
+            assert_eq!(
+                style_in(right, "c"),
+                theme.added_line.patch(theme.added_word)
+            );
+        }
+    }
+
+    #[test]
+    fn changed_whitespace_followed_by_text_is_not_trailing() {
+        let theme = Theme::dark();
+        let rows = new_rows(/* width */ 40, &theme, &DateDisplay::for_snapshots())
+            .hunk_rows(&hunk("a b", "a  b"), FinalCr::Hidden)
+            .unwrap();
+        let Content::Split { right, .. } = &rows[0].content else {
+            panic!("hunk rows are split");
+        };
+        assert_eq!(text_after_number(right), "a  b");
+    }
+
+    #[test]
+    fn replacements_of_changed_words_keep_their_style_on_the_background_of_the_emphasis() {
+        for theme in [Theme::dark(), Theme::light(), Theme::monochrome()] {
+            let rows = new_rows(/* width */ 40, &theme, &DateDisplay::for_snapshots())
                 .hunk_rows(&hunk("a b", "a\u{a0}b"), FinalCr::Hidden)
                 .unwrap();
             let Content::Split { right, .. } = &rows[0].content else {
                 panic!("hunk rows are split");
             };
-            assert_eq!(style_in(right, "⍽").bg, theme.added_line.bg);
-            assert_eq!(style_in(right, "⍽").fg, theme.invisible.fg);
+            let background = match theme.added_word.bg {
+                Some(bg) => theme.added_line.bg(bg),
+                None => theme.added_line,
+            };
+            assert_eq!(style_in(right, "⍽"), background.patch(theme.invisible));
         }
     }
 
@@ -4705,9 +4994,20 @@ mod tests {
                 .map(|cell| cell.modifier.contains(Modifier::BOLD))
                 .collect()
         };
+        // Without colors, the changed words are underlined instead of bold.
+        let dark = Theme::dark();
+        let dark_without_bold_words = Theme {
+            removed_word: dark.removed_word.not_bold(),
+            added_word: dark.added_word.not_bold(),
+            moved_word: dark.moved_word.not_bold(),
+            ..dark
+        };
         assert_eq!(
             bold(render_on_a_single_screen(&commits, &Theme::monochrome())),
-            bold(render_on_a_single_screen(&commits, &Theme::dark()))
+            bold(render_on_a_single_screen(
+                &commits,
+                &dark_without_bold_words
+            ))
         );
     }
 
@@ -4753,11 +5053,15 @@ mod tests {
             let Content::Split { right, .. } = &makefile[4].content else {
                 panic!("hunk rows are split");
             };
-            // A trailing tab is trailing whitespace.
+            // A trailing tab is trailing whitespace, and here a changed word too.
             assert_eq!(text(right), "│ 2 │ all: build⇥ ");
+            let emphasis = Style::new().bg(theme.added_word.bg.unwrap());
             assert_eq!(
                 style_in(right, "⇥ "),
-                theme.highlighted_whitespace.patch(theme.added_line)
+                theme
+                    .added_line
+                    .patch(emphasis)
+                    .patch(theme.highlighted_whitespace)
             );
         }
     }
@@ -6339,6 +6643,171 @@ mod tests {
             .unwrap()
     }
 
+    /// The texts of the `ranges` of `line`.
+    fn range_texts<'a>(line: &'a str, ranges: &[Range<usize>]) -> Vec<&'a str> {
+        ranges.iter().map(|range| &line[range.clone()]).collect()
+    }
+
+    /// The texts of the emphasized byte ranges of each line of a hunk made of `lines`.
+    fn emphasized_texts<'a>(lines: &[(LineKind, &'a str)]) -> Vec<Vec<&'a str>> {
+        let hunk = Hunk {
+            before_first_line: 1,
+            after_first_line: 1,
+            lines: lines.iter().map(|(kind, text)| line(*kind, text)).collect(),
+        };
+        let pairs = pairing::pairs(&hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
+        hunk_emphasis(&hunk, &pairs)
+            .iter()
+            .zip(lines)
+            .map(|(ranges, (_, text))| range_texts(text, ranges))
+            .collect()
+    }
+
+    #[test]
+    fn removed_and_added_lines_displayed_side_by_side_emphasize_their_changed_words() {
+        let texts = emphasized_texts(&[
+            (LineKind::Removed, "let total = a + b;"),
+            (LineKind::Added, "let total = a + c;"),
+        ]);
+        assert_eq!(texts, [vec!["b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn removed_and_added_lines_displayed_alone_emphasize_all_but_their_indentation() {
+        // Lines with nothing in common, so that they are not paired, the added one with trailing
+        // spaces.
+        let texts = emphasized_texts(&[
+            (LineKind::Removed, "    fn a() {}"),
+            (LineKind::Added, "\tlet x = 1;  "),
+        ]);
+        assert_eq!(texts, [vec!["fn a() {}"], vec!["let x = 1;  "]]);
+    }
+
+    #[test]
+    fn whitespace_only_line_displayed_alone_is_emphasized_whole() {
+        let texts = emphasized_texts(&[(LineKind::Added, "    ")]);
+        assert_eq!(texts, [vec!["    "]]);
+    }
+
+    #[test]
+    fn unchanged_lines_are_not_emphasized() {
+        let texts = emphasized_texts(&[(LineKind::Unchanged, "a b")]);
+        assert_eq!(texts, [Vec::<&str>::new()]);
+    }
+
+    /// The moved lines of the first hunk of the file `file_index` of `commit`, laid out in
+    /// `layout`.
+    fn hunk_moves<'a>(
+        commit: &'a Commit,
+        layout: &'a RevisionLayout,
+        file_index: usize,
+    ) -> HunkMoves<'a> {
+        HunkMoves {
+            moves: &layout.moves,
+            emphasis: &layout.moves_emphasis,
+            files: &commit.files,
+            file_index,
+            hunk_index: 0,
+        }
+    }
+
+    #[test]
+    fn moved_line_emphasizes_its_words_that_differ_from_at_least_one_of_its_matches() {
+        // Below an identical line, so that the lines are matched across files.
+        let first_copy = MOVED_LINE.replace("let configuration", "let settings");
+        let second_copy = MOVED_LINE.replace("read_from_the_disk", "read_from_the_network");
+        let commit = commit_of_files(&[
+            (
+                "a.rs",
+                &[
+                    (LineKind::Removed, "fn main() {"),
+                    (LineKind::Removed, MOVED_LINE),
+                ],
+            ),
+            (
+                "b.rs",
+                &[
+                    (LineKind::Added, "fn main() {"),
+                    (LineKind::Added, &first_copy),
+                ],
+            ),
+            (
+                "c.rs",
+                &[
+                    (LineKind::Added, "fn main() {"),
+                    (LineKind::Added, &second_copy),
+                ],
+            ),
+        ]);
+        let layout = RevisionLayout::new(&commit.files);
+        let moves = hunk_moves(&commit, &layout, /* file_index */ 0);
+        assert_eq!(moves.matches(/* line_index */ 1).unwrap().len(), 2);
+        let emphasized = moves.emphasis(/* line_index */ 1);
+        assert_eq!(
+            range_texts(MOVED_LINE, emphasized),
+            ["configuration", "read_from_the_disk"]
+        );
+    }
+
+    #[test]
+    fn changed_words_of_the_moved_lines_and_of_their_copies_are_emphasized() {
+        // Below an identical line, so that the lines are matched across files.
+        let edited = MOVED_LINE.replace("let configuration", "let settings");
+        let commit = commit_of_files(&[
+            (
+                "a.rs",
+                &[
+                    (LineKind::Removed, "fn main() {"),
+                    (LineKind::Removed, MOVED_LINE),
+                ],
+            ),
+            (
+                "b.rs",
+                &[(LineKind::Added, "fn main() {"), (LineKind::Added, &edited)],
+            ),
+        ]);
+        for theme in [Theme::dark(), Theme::light(), Theme::monochrome()] {
+            let halves = hunk_halves(std::slice::from_ref(&commit), &theme);
+            let (moved, copy) = &halves[left_row_index(&halves, MOVED_LINE)];
+            let moved_style = theme.moved_out_of_hunk.line;
+            assert_eq!(style_in(moved, "let "), moved_style);
+            assert_eq!(
+                style_in(moved, "configuration"),
+                moved_style.patch(theme.moved_word)
+            );
+            assert_eq!(style_in(copy, "let "), theme.right_copy.line);
+            assert_eq!(
+                style_in(copy, "settings"),
+                theme.right_copy.line.patch(theme.moved_word)
+            );
+        }
+    }
+
+    #[test]
+    fn copy_emphasizes_its_words_that_differ_from_the_moved_line() {
+        // Below an identical line, so that the lines are matched across files.
+        let edited = MOVED_LINE.replace("let configuration", "let settings");
+        let copy = format!("    {edited}");
+        let commit = commit_of_files(&[
+            (
+                "a.rs",
+                &[
+                    (LineKind::Removed, "fn main() {"),
+                    (LineKind::Removed, MOVED_LINE),
+                ],
+            ),
+            (
+                "b.rs",
+                &[(LineKind::Added, "fn main() {"), (LineKind::Added, &copy)],
+            ),
+        ]);
+        let layout = RevisionLayout::new(&commit.files);
+        let moves = hunk_moves(&commit, &layout, /* file_index */ 0);
+        let found = moves.matches(/* line_index */ 1).unwrap();
+        let emphasized = moves.copy_emphasis(/* line_index */ 1, found[0]);
+        assert_eq!(range_texts(&copy, emphasized), ["    ", "settings"]);
+    }
+
     /// The line number column and the text of each right half of `halves`.
     fn right_numbers_and_texts(halves: &[(Line, Line)]) -> Vec<(String, String)> {
         halves
@@ -6410,7 +6879,7 @@ mod tests {
             let (_, copy) = &halves[left_row_index(&halves, MOVED_LINE)];
             assert_eq!(number_of(copy), "2");
             assert_eq!(text_after_number(copy), edited);
-            assert_eq!(style_in(copy, &edited), theme.right_copy.line);
+            assert_eq!(style_in(copy, "let "), theme.right_copy.line);
             let copy_index = halves
                 .iter()
                 .position(|(_, right)| text_after_number(right) == edited)
@@ -7213,7 +7682,7 @@ mod tests {
         ];
         let theme = Theme::dark();
         let halves = hunk_halves(&commits, &theme);
-        assert_eq!(style_in(&halves[0].0, MOVED_LINE).bg, theme.removed_line.bg);
-        assert_eq!(style_in(&halves[1].1, MOVED_LINE).bg, theme.added_line.bg);
+        assert_eq!(halves[0].0.style.bg, theme.removed_line.bg);
+        assert_eq!(halves[1].1.style.bg, theme.added_line.bg);
     }
 }

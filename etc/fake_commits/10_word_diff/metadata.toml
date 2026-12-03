@@ -1,0 +1,27 @@
+# A commit for the word-level diff, each case listed in its body and explained by a comment above
+# it.
+hash = "4d8a1f6c2e9b07d35a1c8e4f6b2d9a07c3e5f184"
+parents = ["6c0e3b9a7d214f58e1b06a9c3d7f2e48b5a1c903"]
+author = "Inès Garnier"
+email = "ines.garnier@example.org"
+date = "2026-09-15 08:52:19 +0200"
+subject = "Change words of lines displayed side by side, alone and moved"
+body = """
+- several changed words in a paired line of each code file: the printf() of bench/cache.cpp,
+  report() and its print() in scripts/report.py, new() in src/cache.rs
+- a removed line displayed alone, emphasized but for its indentation (src/cache.rs)
+- lines only reindented, by removing the block around them: only the indentation they lose is
+  emphasized (src/cache.rs)
+- a line only gaining the inner spaces that realign `=`: only these spaces are emphasized
+  (bench/cache.cpp)
+- a line where only a no-break space (U+00A0) becomes a space, as its text says
+  (scripts/report.py)
+- a line only gaining trailing spaces (scripts/report.py)
+- a zero-width space (U+200B) added inside a changed word, as its text says: its replacement keeps
+  its own color on the emphasis (bench/cache.cpp)
+- a block moved to two files, from src/cache.rs to src/cache/disk.rs and src/cache/memory.rs: one
+  of its lines changes a different word in each copy, so the moved line emphasizes both words and
+  each copy only its own; the copies emphasize their added indentation; a blank line of the block
+  becomes spaces only in src/cache/memory.rs
+- a line moved inside its hunk, only the text it gains being emphasized (statistics() in
+  src/cache.rs)"""

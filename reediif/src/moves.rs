@@ -50,6 +50,11 @@ impl Moves {
     pub fn matches(&self, line: LineId) -> Option<&[LineId]> {
         self.0.get(&line).map(Vec::as_slice)
     }
+
+    /// Each moved line, with the lines it is matched with, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (LineId, &[LineId])> {
+        self.0.iter().map(|(line, found)| (*line, found.as_slice()))
+    }
 }
 
 /// The moved lines of the revision of `files`, whose lines are displayed as `pairs` says (by file,
