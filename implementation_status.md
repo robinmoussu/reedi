@@ -614,6 +614,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] if the terminal can't be set up, print an error (`reedi: no terminal available` without a
    terminal) and exit with a non-zero code, instead of panicking
 
+ - [x] at startup, the first screen stays displayed while the rows of all the revisions are
+   built, instead of being replaced by an empty screen
+
  - [-] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain

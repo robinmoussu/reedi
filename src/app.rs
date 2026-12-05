@@ -283,8 +283,9 @@ pub enum Drawing {
 /// once the rows are displayed, before the keys of the terminal. The frames are drawn as `drawing`
 /// says.
 ///
-/// The first screen is drawn as soon as the revisions received fill it, the keys being read once
-/// all the revisions are received. Fails if a revision can't be loaded.
+/// The first screen is drawn as soon as the revisions received fill it, and stays displayed until
+/// the rows of all the revisions are built, the keys being read once all the revisions are
+/// received. Fails if a revision can't be loaded.
 ///
 /// Like `less`, the alternate screen is used, and the screen is redrawn when its size changes.
 /// The rows are rewrapped in the background, the previous ones being displayed meanwhile. The
@@ -304,7 +305,6 @@ pub fn run(
     let mut key_read = None;
     let mut error_modal = unknown_settings
         .map(|(path, unknown_settings)| ErrorModal::UnknownSettings { path, unknown_settings });
-    let mut rows = Vec::new();
     let mut size = None;
     let mut mouse = Mouse::default();
     let mut displayed_pointer_shape = PointerShape::Default;
@@ -318,7 +318,7 @@ pub fn run(
         panic_hook(info);
     }));
     let result = with_terminal(|terminal| {
-        let (revisions, pairs_cache, first_full_screen) = receive_revisions(
+        let (revisions, pairs_cache, received_rows) = receive_revisions(
             terminal,
             stream,
             mouse.displayed_ratio(),
@@ -326,13 +326,22 @@ pub fn run(
             settings,
         )?;
         let revisions = &revisions;
-        timing.first_full_screen = first_full_screen.map(|drawn| drawn - start);
         let min_half_width = view::min_half_width(revisions);
+        let (mut rows, wrapped_widths) = match received_rows {
+            Some(received) => {
+                timing.first_full_screen = received.drawn.map(|drawn| drawn - start);
+                let wrapped_widths =
+                    (received.revisions_count == revisions.len()).then_some(received.widths);
+                (received.rows, wrapped_widths)
+            }
+            None => (Vec::new(), None),
+        };
         thread::scope(|scope| {
             let mut rewrapper = Rewrapper::new(
                 scope,
                 revisions,
                 &pairs_cache,
+                wrapped_widths,
                 &settings.theme,
                 &settings.dates,
             );
@@ -492,24 +501,38 @@ struct Widths {
     left_width: u16,
 }
 
+/// The rows built while receiving the revisions.
+struct ReceivedRows {
+    rows: Vec<Row>,
+    widths: Widths,
+    /// Number of revisions displayed by `rows`, the first ones.
+    revisions_count: usize,
+    /// When the first screen displaying `rows` was drawn, if it was.
+    drawn: Option<Instant>,
+}
+
 /// The revisions of `stream`, received while drawing the first screen, with the `ratio` of the
 /// split rows and `error_modal` over them, as soon as the rows of the revisions received fill it,
-/// with the pairs computed to draw it, and when it was drawn, if it was.
+/// with the pairs computed to draw it, and the last rows built (those of the first screen if it was
+/// drawn).
 fn receive_revisions(
     terminal: &mut DefaultTerminal,
     stream: RevisionStream,
     ratio: SplitRatio,
     error_modal: Option<&ErrorModal>,
     settings: &Settings,
-) -> io::Result<(Vec<Revision>, PairsCache, Option<Instant>)> {
+) -> io::Result<(Vec<Revision>, PairsCache, Option<ReceivedRows>)> {
     let mut revisions = Vec::with_capacity(stream.len());
     let mut pairs_cache = PairsCache::default();
-    let mut first_full_screen = None;
+    let mut received_rows: Option<ReceivedRows> = None;
     for revision in stream {
         let revision = revision.map_err(io::Error::other)?;
         pairs_cache.push(&revision);
         revisions.push(revision);
-        if first_full_screen.is_some() {
+        if received_rows
+            .as_ref()
+            .is_some_and(|received| received.drawn.is_some())
+        {
             continue;
         }
         let screen = terminal.size()?;
@@ -528,16 +551,23 @@ fn receive_revisions(
         ) else {
             continue;
         };
-        if rows.len() < height {
+        let fills_screen = rows.len() >= height;
+        let received = received_rows.insert(ReceivedRows {
+            rows,
+            widths: Widths { width: screen.width, left_width },
+            revisions_count: revisions.len(),
+            drawn: None,
+        });
+        if !fills_screen {
             continue;
         }
         let mut viewport = Viewport::default();
-        viewport.resize(rows.len(), height);
+        viewport.resize(received.rows.len(), height);
         terminal.draw(|frame| {
             view::draw(
                 frame,
                 &revisions,
-                &rows,
+                &received.rows,
                 &mut viewport,
                 left_width,
                 Mode::Review,
@@ -547,9 +577,9 @@ fn receive_revisions(
                 &mut StickyFileNameCache::default(),
             )
         })?;
-        first_full_screen = Some(Instant::now());
+        received.drawn = Some(Instant::now());
     }
-    Ok((revisions, pairs_cache, first_full_screen))
+    Ok((revisions, pairs_cache, received_rows))
 }
 
 /// Rows being built in the background. Dropping it cancels it.
@@ -610,11 +640,13 @@ struct Rewrapper<'scope, 'env> {
 
 impl<'scope, 'env> Rewrapper<'scope, 'env> {
     /// A rewrapper of the rows displaying `revisions`, in the threads of `scope`, with the pairs of
-    /// `pairs_cache` (made for `revisions`).
+    /// `pairs_cache` (made for `revisions`), the displayed rows being wrapped for
+    /// `wrapped_widths`, if any.
     fn new(
         scope: &'scope Scope<'scope, 'env>,
         revisions: &'env [Revision],
         pairs_cache: &'env PairsCache,
+        wrapped_widths: Option<Widths>,
         theme: &'env Theme,
         dates: &'env DateDisplay,
     ) -> Self {
@@ -624,7 +656,7 @@ impl<'scope, 'env> Rewrapper<'scope, 'env> {
             pairs_cache,
             theme,
             dates,
-            wrapped_widths: None,
+            wrapped_widths,
             job: None,
         }
     }
@@ -978,6 +1010,7 @@ mod tests {
                 scope,
                 revisions,
                 &pairs_cache,
+                /* wrapped_widths */ None,
                 &theme,
                 &dates,
             ))
