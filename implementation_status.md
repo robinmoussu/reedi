@@ -617,6 +617,14 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] at startup, the first screen stays displayed while the rows of all the revisions are
    built, instead of being replaced by an empty screen
 
+ - [x] `--timing` also writes the time from start to the first complete screen (drawn with the
+   rows of all the revisions), which `just measure` saves and `just compare` compares, with the
+   README's "1 second max to open" as target, instead of the wall time of an `open` scenario that
+   isn't measured
+
+ - [x] `just compare` applies the 5 % threshold of the times, with their notes, to the times to the
+   first full and complete screens and to the longest refresh
+
  - [-] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
      - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain

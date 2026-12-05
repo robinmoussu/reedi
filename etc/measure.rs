@@ -385,6 +385,10 @@ fn run(
             "first_full_screen_ms",
             timing["first_full_screen_ms"].as_f64(),
         ),
+        (
+            "first_complete_screen_ms",
+            timing["first_complete_screen_ms"].as_f64(),
+        ),
         ("longest_refresh_ms", longest_refresh),
     ])
 }

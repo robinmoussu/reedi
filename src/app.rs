@@ -243,17 +243,24 @@ fn navigate(
 pub struct Timing {
     /// From the start of `reedi` until the first frame displaying rows is drawn.
     pub first_full_screen: Option<Duration>,
+    /// From the start of `reedi` until the first frame displaying the rows of all the revisions is
+    /// drawn.
+    pub first_complete_screen: Option<Duration>,
     /// From reading each key until the next frame is drawn.
     pub refreshes: Vec<Duration>,
 }
 
 impl Timing {
-    /// The durations in milliseconds, as JSON: `{"first_full_screen_ms": …, "refresh_ms": […]}`
-    /// (`null` if no frame displayed rows).
+    /// The durations in milliseconds, as JSON: `{"first_full_screen_ms": …,
+    /// "first_complete_screen_ms": …, "refresh_ms": […]}` (`null` for a frame not drawn).
     pub fn to_json(&self) -> String {
         let milliseconds = |duration: &Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
         let first_full_screen = self
             .first_full_screen
+            .as_ref()
+            .map_or("null".to_string(), milliseconds);
+        let first_complete_screen = self
+            .first_complete_screen
             .as_ref()
             .map_or("null".to_string(), milliseconds);
         let refreshes = self
@@ -263,7 +270,8 @@ impl Timing {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "{{\"first_full_screen_ms\": {first_full_screen}, \"refresh_ms\": [{refreshes}]}}\n"
+            "{{\"first_full_screen_ms\": {first_full_screen}, \
+             \"first_complete_screen_ms\": {first_complete_screen}, \"refresh_ms\": [{refreshes}]}}\n"
         )
     }
 }
@@ -327,14 +335,14 @@ pub fn run(
         )?;
         let revisions = &revisions;
         let min_half_width = view::min_half_width(revisions);
-        let (mut rows, wrapped_widths) = match received_rows {
+        let (mut rows, mut rows_display_all_revisions, wrapped_widths) = match received_rows {
             Some(received) => {
                 timing.first_full_screen = received.drawn.map(|drawn| drawn - start);
-                let wrapped_widths =
-                    (received.revisions_count == revisions.len()).then_some(received.widths);
-                (received.rows, wrapped_widths)
+                let rows_display_all_revisions = received.revisions_count == revisions.len();
+                let wrapped_widths = rows_display_all_revisions.then_some(received.widths);
+                (received.rows, rows_display_all_revisions, wrapped_widths)
             }
-            None => (Vec::new(), None),
+            None => (Vec::new(), false, None),
         };
         thread::scope(|scope| {
             let mut rewrapper = Rewrapper::new(
@@ -358,6 +366,7 @@ pub fn run(
                 let rows_replaced = new_rows.is_some();
                 if let Some(new_rows) = new_rows {
                     replace_rows(&mut rows, new_rows, &mut viewport, mouse.drag_anchor);
+                    rows_display_all_revisions = true;
                 }
                 if !rewrapper.is_running() {
                     mouse.forget_released_drag();
@@ -387,6 +396,9 @@ pub fn run(
                     let drawn = Instant::now();
                     if timing.first_full_screen.is_none() && !rows.is_empty() {
                         timing.first_full_screen = Some(drawn - start);
+                    }
+                    if timing.first_complete_screen.is_none() && rows_display_all_revisions {
+                        timing.first_complete_screen = Some(drawn - start);
                     }
                     if let Some(read) = key_read.take() {
                         timing.refreshes.push(drawn - read);
@@ -2807,19 +2819,22 @@ mod tests {
     fn timing_is_written_in_milliseconds() {
         let timing = Timing {
             first_full_screen: Some(Duration::from_micros(123_456)),
+            first_complete_screen: Some(Duration::from_micros(234_567)),
             refreshes: vec![Duration::from_micros(1_500), Duration::from_millis(2)],
         };
         assert_eq!(
             timing.to_json(),
-            "{\"first_full_screen_ms\": 123.456, \"refresh_ms\": [1.500, 2.000]}\n"
+            "{\"first_full_screen_ms\": 123.456, \"first_complete_screen_ms\": 234.567, \
+             \"refresh_ms\": [1.500, 2.000]}\n"
         );
     }
 
     #[test]
-    fn timing_without_full_screen_is_null() {
+    fn timing_of_frames_not_drawn_is_null() {
         assert_eq!(
             Timing::default().to_json(),
-            "{\"first_full_screen_ms\": null, \"refresh_ms\": []}\n"
+            "{\"first_full_screen_ms\": null, \"first_complete_screen_ms\": null, \
+             \"refresh_ms\": []}\n"
         );
     }
 
