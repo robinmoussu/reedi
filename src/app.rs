@@ -43,6 +43,7 @@ use ratatui::crossterm::event::MouseEventKind;
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal;
 use ratatui::crossterm::terminal::EnterAlternateScreen;
+use ratatui::layout::Size;
 use reedi_crossterm_compat::PointerShape;
 use reedi_crossterm_compat::SetPointerShape;
 
@@ -76,9 +77,9 @@ use crate::view::StickyFileNameCache;
 use crate::viewport::Viewport;
 use crate::wrap::TooNarrow;
 
-/// How long to wait for a terminal event before checking whether the rows being rewrapped are
-/// built.
-const REWRAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How long to wait for a terminal event before checking whether rows built in the background are
+/// ready.
+const ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How often the syntax colors computed and the grammars built in the background are checked.
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -264,6 +265,9 @@ fn navigate(
 pub struct Timing {
     /// From the start of `reedi` until the first frame displaying rows is drawn.
     pub first_full_screen: Option<Duration>,
+    /// From the start of `reedi` until the first frame displaying rows wrapped for the screen is
+    /// drawn once all the revisions are received: keys act on it.
+    pub first_usable_screen: Option<Duration>,
     /// From the start of `reedi` until the first frame displaying the rows of all the revisions,
     /// wrapped for the screen, is drawn.
     pub first_complete_screen: Option<Duration>,
@@ -279,12 +283,16 @@ pub struct Timing {
 
 impl Timing {
     /// The durations in milliseconds, as JSON: `{"first_full_screen_ms": …,
-    /// "first_complete_screen_ms": …, "first_colored_screen_ms": …, "whole_content_parsed_ms": …,
-    /// "refresh_ms": […]}` (`null` for what doesn't happen).
+    /// "first_usable_screen_ms": …, "first_complete_screen_ms": …, "first_colored_screen_ms": …,
+    /// "whole_content_parsed_ms": …, "refresh_ms": […]}` (`null` for what doesn't happen).
     pub fn to_json(&self) -> String {
         let milliseconds = |duration: &Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
         let first_full_screen = self
             .first_full_screen
+            .as_ref()
+            .map_or("null".to_string(), milliseconds);
+        let first_usable_screen = self
+            .first_usable_screen
             .as_ref()
             .map_or("null".to_string(), milliseconds);
         let first_complete_screen = self
@@ -307,6 +315,7 @@ impl Timing {
             .join(", ");
         format!(
             "{{\"first_full_screen_ms\": {first_full_screen}, \
+             \"first_usable_screen_ms\": {first_usable_screen}, \
              \"first_complete_screen_ms\": {first_complete_screen}, \
              \"first_colored_screen_ms\": {first_colored_screen}, \
              \"whole_content_parsed_ms\": {whole_content_parsed}, \"refresh_ms\": [{refreshes}]}}\n"
@@ -328,15 +337,18 @@ pub enum Drawing {
 /// over them, if any, until a key is pressed or the mouse is clicked. The `sent_keys` are pressed
 /// before the keys of the terminal. The frames are drawn as `drawing` says.
 ///
-/// The first screen is drawn as soon as the revisions received fill it, and stays displayed until
-/// the rows of all the revisions are built; quitting can be pressed from then on, and the other
-/// keys once all the revisions are received.
+/// The first screen is drawn as soon as the revisions received fill it; quitting can be pressed
+/// from then on, and the other keys once all the revisions are received. The rows of the other
+/// revisions are then built in the background, those of the revisions nearest to the cursor first,
+/// alternately below and above it. A movement first builds the rows it goes over or displays: `g`
+/// and `G` build those of the first and last revisions.
 ///
 /// Like `less`, the alternate screen is used, and the screen is redrawn when its size changes.
-/// The rows are rewrapped in the background, the previous ones being displayed meanwhile. The
-/// syntax colors are computed in the background, those of the revisions nearest to the screen
-/// first, and the rows displayed on and around the screen are built again with them in the
-/// background: they appear after the text. The mouse events are captured while running.
+/// The rows are rewrapped in the background in the same order, the previous ones being displayed
+/// until those of the screen are rewrapped. The syntax colors are computed in the background,
+/// those of the revisions nearest to the screen first, and the rows displayed on and around the
+/// screen are built again with them in the background: they appear after the text. The mouse
+/// events are captured while running.
 ///
 /// When quitting, the terminal is restored, then `quit` is called with how fast the screen was
 /// displayed since `start`, and refreshed, without waiting for the work in the background. Fails
@@ -384,8 +396,13 @@ pub fn run(
             &mut sent_keys,
             &mut pending_events,
         )?;
-        let (revisions, pairs_cache, received_rows) = match received {
-            Received::All { revisions, pairs_cache, rows } => (revisions, pairs_cache, rows),
+        let (revisions, pairs_cache, lines_counts, received_rows) = match received {
+            Received::All {
+                revisions,
+                pairs_cache,
+                lines_counts,
+                rows,
+            } => (revisions, pairs_cache, lines_counts, rows),
             Received::Quit { first_full_screen } => {
                 timing.first_full_screen = first_full_screen.map(|drawn| drawn - start);
                 return Ok(quit(timing));
@@ -393,51 +410,41 @@ pub fn run(
         };
         let revisions = &revisions;
         let min_half_width = view::min_half_width(revisions);
-        // The widths the displayed rows are wrapped for, if any.
-        let (mut rows, mut rows_widths, mut rows_display_all_revisions) = match received_rows {
+        let widths_of = |screen: Size, ratio: SplitRatio| Widths {
+            width: screen.width,
+            left_width: ratio.left_width(screen.width, min_half_width),
+        };
+        let mut displayed = match received_rows {
             Some(received) => {
                 timing.first_full_screen = received.drawn.map(|drawn| drawn - start);
-                let rows_display_all_revisions = received.revisions_count == revisions.len();
-                (
-                    received.rows,
-                    Some(received.widths),
-                    rows_display_all_revisions,
-                )
+                WrappedRows::new(received.rows, received.widths)
             }
-            None => (DisplayedRows::default(), None, false),
+            None => WrappedRows::new(
+                DisplayedRows::unbuilt(revisions.len()),
+                widths_of(terminal.size()?, mouse.displayed_ratio()),
+            ),
         };
-        let wrapped_widths = if rows_display_all_revisions {
-            rows_widths
-        } else {
-            None
-        };
+        // The rows wrapped for the widths of the screen, while they differ from those of the
+        // displayed rows, until the rows displayed on the screen are built.
+        let mut rewrapped: Option<WrappedRows> = None;
         let colors = settings
             .syntax
             .as_ref()
             .map(|_| RevisionsColors::new(revisions.len()));
-        // The syntax colors the displayed rows of each revision are known to be built with.
-        let mut rows_colors: Vec<Option<Arc<[FileColors]>>> = vec![None; revisions.len()];
         // Whether the rows of each revision are being built with its syntax colors.
         let mut pending_rows = vec![false; revisions.len()];
         let mut state = state::read();
         // The warnings waiting for the displayed modal to be closed.
         let mut pending_modals = VecDeque::new();
         thread::scope(|scope| {
-            let mut rewrapper = Rewrapper::new(
-                scope,
-                revisions,
-                &pairs_cache,
-                wrapped_widths,
-                &settings.theme,
-                colors.as_ref(),
-                &settings.dates,
-            );
             let rows_inputs = RowsInputs {
                 revisions,
                 pairs_cache: &pairs_cache,
                 theme: &settings.theme,
                 dates: &settings.dates,
             };
+            // Builds the missing rows of the displayed or rewrapped rows.
+            let mut rows_job: Option<RowsJob> = None;
             let mut colorizer = match (&settings.syntax, &colors) {
                 (Some(syntax), Some(colors)) => {
                     Colorizer::start(scope, rows_inputs, syntax, colors, &state)
@@ -450,25 +457,96 @@ pub fn run(
                 }
                 let screen = terminal.size()?;
                 let height = usize::from(screen.height.saturating_sub(view::STATUS_BAR_HEIGHT));
-                let widths = Widths {
-                    width: screen.width,
-                    left_width: mouse
-                        .displayed_ratio()
-                        .left_width(screen.width, min_half_width),
-                };
-                let new_rows = rewrapper.poll_rows_for(widths).map_err(io::Error::other)?;
-                let rows_replaced = new_rows.is_some();
-                if let Some(new_rows) = new_rows {
-                    replace_rows(&mut rows, new_rows, &mut viewport, mouse.drag_anchor);
-                    rows_widths = Some(widths);
-                    rows_display_all_revisions = true;
-                    // Their colors are unknown: those displayed are built again.
-                    rows_colors.fill(None);
+                let widths = widths_of(screen, mouse.displayed_ratio());
+                if displayed.widths == widths {
+                    rewrapped = None;
+                } else if rewrapped
+                    .as_ref()
+                    .is_none_or(|rewrapped| rewrapped.widths != widths)
+                {
+                    rewrapped = Some(WrappedRows::new(
+                        DisplayedRows::unbuilt(revisions.len()),
+                        widths,
+                    ));
                 }
-                if !rewrapper.is_running() {
+                let anchor = mouse
+                    .drag_anchor
+                    .or_else(|| displayed.rows.get(viewport.cursor).map(Row::anchor));
+                let focus_index = anchor.map_or(0, |anchor| anchor.revision_index);
+                let job_rows = rewrapped.as_ref().unwrap_or(&displayed);
+                if job_rows.rows.all_built() {
+                    rows_job = None;
+                } else if rows_job
+                    .as_ref()
+                    .is_none_or(|rows_job| rows_job.widths != job_rows.widths)
+                {
+                    rows_job = Some(RowsJob::spawn(
+                        scope,
+                        rows_inputs,
+                        colors.as_ref(),
+                        &job_rows.rows,
+                        job_rows.widths,
+                        focus_index,
+                    ));
+                }
+                let mut rows_changed = false;
+                if let Some(job) = &rows_job {
+                    job.set_focus(focus_index);
+                    let drained = drain(&job.built);
+                    for built in drained.messages {
+                        let revision_rows = match built.rows {
+                            Ok(revision_rows) => revision_rows,
+                            Err(RowsError::TooNarrow(error)) => {
+                                return Err(io::Error::other(error));
+                            }
+                            Err(RowsError::Cancelled) => {
+                                unreachable!("only a dropped job is cancelled")
+                            }
+                        };
+                        if built.widths == displayed.widths {
+                            rows_changed |= displayed.build(
+                                built.revision_index,
+                                revision_rows,
+                                built.colors,
+                                &mut viewport,
+                            );
+                        } else if let Some(rewrapped) = &mut rewrapped
+                            && built.widths == rewrapped.widths
+                        {
+                            rewrapped.build(
+                                built.revision_index,
+                                revision_rows,
+                                built.colors,
+                                &mut Viewport::default(),
+                            );
+                        }
+                    }
+                    if drained.disconnected {
+                        rows_job = None;
+                    }
+                }
+                if let Some(new_rows) = rewrapped.take_if(|rewrapped| {
+                    is_screen_built_after_replacing(
+                        &displayed.rows,
+                        &rewrapped.rows,
+                        viewport,
+                        mouse.drag_anchor,
+                        height,
+                    )
+                }) {
+                    replace_rows(
+                        &mut displayed.rows,
+                        new_rows.rows,
+                        &mut viewport,
+                        mouse.drag_anchor,
+                    );
+                    displayed.widths = new_rows.widths;
+                    displayed.colors = new_rows.colors;
+                    rows_changed = true;
+                }
+                if rewrapped.is_none() {
                     mouse.forget_released_drag();
                 }
-                let mut rows_spliced = false;
                 if let Some(colorizer) = &mut colorizer {
                     let was_parsed = colorizer.whole_content_parsed;
                     let (built_rows, warnings) = colorizer.poll(&mut state);
@@ -480,10 +558,9 @@ pub fn run(
                     }
                     pending_modals.extend(warnings);
                     for built in built_rows {
-                        rows_spliced = true;
                         pending_rows[built.revision_index] = false;
                         // Rows built for other widths are dropped, and built again if needed.
-                        if rows_display_all_revisions && rows_widths == Some(built.widths) {
+                        if displayed.widths == built.widths {
                             let revision_rows = match built.rows {
                                 Ok(result) => result,
                                 Err(RowsError::TooNarrow(error)) => {
@@ -493,51 +570,65 @@ pub fn run(
                                     unreachable!("the rows of a revision are never cancelled")
                                 }
                             };
-                            rows.replace_revision_rows(built.revision_index, revision_rows);
-                            rows_colors[built.revision_index] = built.colors;
+                            rows_changed |= displayed.build(
+                                built.revision_index,
+                                revision_rows,
+                                built.colors,
+                                &mut viewport,
+                            );
                         }
                     }
                 }
-                if rows_replaced || rows_spliced || size != Some(screen) {
-                    viewport.resize(rows.len(), height);
+                if rows_changed || size != Some(screen) {
+                    viewport.resize(displayed.rows.len(), height);
                     size = Some(screen);
                 }
-                viewport.fit(rows.len(), height);
-                let displayed_revision_indexes =
-                    displayed_revision_indexes(&rows, viewport, height);
+                viewport.fit(displayed.rows.len(), height);
+                // Like after a move, only built rows are displayed (the screen may be taller).
+                displayed
+                    .build_around(
+                        viewport.top,
+                        /* above_count */ 0,
+                        /* below_count */ height,
+                        &mut viewport,
+                        &RowsBuilder::new(rows_inputs, colors.as_ref(), rows_job.as_ref()),
+                    )
+                    .map_err(io::Error::other)?;
+                let rows = &displayed.rows;
+                let displayed_revision_indexes = displayed_revision_indexes(rows, viewport, height);
+                let rows_complete = rewrapped.is_none() && rows.all_built();
                 // While the rows of all the revisions are being built, only the colors of the
                 // revisions displayed around the screen are computed, so that both are fast.
                 if let Some(colorizer) = &colorizer {
-                    let rows_building = !rows_display_all_revisions || rewrapper.is_running();
                     colorizer.set_focus(displayed_revision_indexes.start);
-                    let restriction = if rows_building {
+                    let restriction = if rows_complete {
+                        None
+                    } else {
                         Some(displayed_revision_indexes_between(
-                            &rows,
+                            rows,
                             viewport.top.saturating_sub(height),
                             viewport.top + 2 * height,
                         ))
-                    } else {
-                        None
                     };
                     colorizer.restrict_to(restriction);
                 }
                 // The rows displayed on the screen, then those of the screens above and below, are
                 // built again with the syntax colors of their revisions.
-                if let (Some(colorizer), Some(colors), Some(rows_widths)) =
-                    (&colorizer, &colors, rows_widths)
-                    && rows_display_all_revisions
+                if let (Some(colorizer), Some(colors)) = (&colorizer, &colors)
+                    && rewrapped.is_none()
                 {
-                    colorizer.set_widths(rows_widths);
+                    colorizer.set_widths(displayed.widths);
                     let around = displayed_revision_indexes_between(
-                        &rows,
+                        rows,
                         viewport.top.saturating_sub(height),
                         viewport.top + 2 * height,
                     );
                     for revision_index in displayed_revision_indexes.clone().chain(around) {
                         if !pending_rows[revision_index]
+                            && rows.is_built(revision_index)
                             && needs_colored_rows(
                                 colors.get(revision_index),
-                                &rows_colors[revision_index],
+                                &displayed.colors[revision_index],
                             )
                         {
                             colorizer.request_rows(revision_index);
@@ -545,8 +636,7 @@ pub fn run(
                         }
                     }
                 }
-                let parsing = if rows_display_all_revisions
-                    && !rewrapper.is_running()
+                let parsing = if rows_complete
                     && colorizer
                         .as_ref()
                         .is_none_or(|colorizer| colorizer.whole_content_parsed)
@@ -564,7 +654,8 @@ pub fn run(
                         view::draw(
                             frame,
                             revisions,
-                            &rows,
+                            rows,
+                            &lines_counts,
                             &mut viewport,
                             widths.left_width,
                             Mode::Review,
@@ -578,9 +669,12 @@ pub fn run(
                     if timing.first_full_screen.is_none() && !rows.is_empty() {
                         timing.first_full_screen = Some(drawn - start);
                     }
-                    let complete = !rows.is_empty()
-                        && rows_display_all_revisions
-                        && rows_widths == Some(widths);
+                    // The rows displayed on the screen are always built.
+                    let usable = !rows.is_empty() && rewrapped.is_none();
+                    if timing.first_usable_screen.is_none() && usable {
+                        timing.first_usable_screen = Some(drawn - start);
+                    }
+                    let complete = usable && rows_complete;
                     if timing.first_complete_screen.is_none() && complete {
                         timing.first_complete_screen = Some(drawn - start);
                     }
@@ -591,7 +685,7 @@ pub fn run(
                                 colors.get(revision_index).is_some_and(|revision_colors| {
                                     !needs_colored_rows(
                                         Some(revision_colors),
-                                        &rows_colors[revision_index],
+                                        &displayed.colors[revision_index],
                                     )
                                 })
                             })
@@ -603,13 +697,13 @@ pub fn run(
                         timing.refreshes.push(drawn - read);
                     }
                 }
-                let poll_interval = if rewrapper.is_running()
+                let poll_interval = if rows_job.is_some()
                     || pending_rows.contains(&true)
                     || colorizer
                         .as_ref()
                         .is_some_and(|colorizer| !colorizer.whole_content_parsed)
                 {
-                    Some(REWRAP_POLL_INTERVAL)
+                    Some(ROWS_POLL_INTERVAL)
                 } else if colorizer.as_ref().is_some_and(Colorizer::is_building) {
                     Some(BACKGROUND_POLL_INTERVAL)
                 } else {
@@ -635,10 +729,14 @@ pub fn run(
                     close_on_key_press_or_click(&event, &mut error_modal);
                     continue;
                 }
+                let builder = RowsBuilder::new(rows_inputs, colors.as_ref(), rows_job.as_ref());
                 if let Event::Mouse(mouse_event) = event {
-                    if let Some(action) = mouse.apply(&mouse_event, &rows, viewport, widths, height)
+                    if let Some(action) =
+                        mouse.apply(&mouse_event, &displayed.rows, viewport, widths, height)
                     {
-                        navigate(action, None, &mut viewport, &rows, height);
+                        displayed
+                            .navigate(action, None, &mut viewport, height, &builder)
+                            .map_err(io::Error::other)?;
                     }
                     if mouse.pointer_shape != displayed_pointer_shape {
                         execute!(io::stdout(), SetPointerShape(mouse.pointer_shape))?;
@@ -653,7 +751,9 @@ pub fn run(
                     }
                     // The next frame draws the whole screen.
                     Some((Action::ClearScreen, _)) => terminal.clear()?,
-                    Some((action, count)) => navigate(action, count, &mut viewport, &rows, height),
+                    Some((action, count)) => displayed
+                        .navigate(action, count, &mut viewport, height, &builder)
+                        .map_err(io::Error::other)?,
                     None => {}
                 }
             }
@@ -809,7 +909,7 @@ fn next_event(
     }
     // The terminal is not read, so that its keys are pressed after the sent ones.
     if sent_keys.remain() {
-        thread::sleep(REWRAP_POLL_INTERVAL);
+        thread::sleep(ROWS_POLL_INTERVAL);
         return Ok(None);
     }
     if let Some(event) = pending_events.pop_front() {
@@ -869,21 +969,22 @@ struct Widths {
 
 /// The rows built while receiving the revisions.
 struct ReceivedRows {
+    /// The rows of all the revisions, those of the first ones built.
     rows: DisplayedRows,
     widths: Widths,
-    /// Number of revisions displayed by `rows`, the first ones.
-    revisions_count: usize,
     /// When the first screen displaying `rows` was drawn, if it was.
     drawn: Option<Instant>,
 }
 
 /// What [`receive_revisions()`] ends with.
 enum Received {
-    /// All the revisions, with the pairs computed to draw the first screen, and the last rows built
+    /// All the revisions, with the pairs computed to draw the first screen, the estimated number of
+    /// lines of each revision (see [`view::estimated_lines_count()`]), and the last rows built
     /// (those of the first screen if it was drawn).
     All {
         revisions: Vec<Revision>,
         pairs_cache: PairsCache,
+        lines_counts: Vec<usize>,
         rows: Option<ReceivedRows>,
     },
     /// Quitting is pressed once the first screen, drawn when it was, is drawn.
@@ -903,12 +1004,19 @@ fn receive_revisions(
     sent_keys: &mut SentKeys,
     pending_events: &mut VecDeque<Event>,
 ) -> io::Result<Received> {
-    let mut revisions = Vec::with_capacity(stream.len());
+    let revisions_count = stream.len();
+    let mut revisions = Vec::with_capacity(revisions_count);
     let mut pairs_cache = PairsCache::default();
+    let mut lines_counts = Vec::with_capacity(revisions_count);
     let mut received_rows: Option<ReceivedRows> = None;
     for revision in stream {
         let revision = revision.map_err(io::Error::other)?;
         pairs_cache.push(&revision);
+        lines_counts.push(view::estimated_lines_count(
+            &revision,
+            revisions.len(),
+            revisions_count,
+        ));
         revisions.push(revision);
         if let Some(drawn) = received_rows.as_ref().and_then(|received| received.drawn) {
             if quit_pressed(sent_keys, pending_events)? {
@@ -918,31 +1026,48 @@ fn receive_revisions(
         }
         let screen = terminal.size()?;
         let height = usize::from(screen.height.saturating_sub(view::STATUS_BAR_HEIGHT));
-        let left_width = ratio.left_width(screen.width, view::min_half_width(&revisions));
-        let not_cancelled = AtomicBool::new(false);
-        // A text area too narrow is reported by the wrap of all the revisions.
-        let Ok(rows) = view::rows(
-            &revisions,
-            &pairs_cache,
-            screen.width,
-            left_width,
-            &settings.theme,
-            // The colors are computed once all the revisions are loaded.
-            /* colors */
-            None,
-            &settings.dates,
-            &not_cancelled,
-        ) else {
-            continue;
+        let widths = Widths {
+            width: screen.width,
+            left_width: ratio.left_width(screen.width, view::min_half_width(&revisions)),
         };
-        let fills_screen = rows.len() >= height;
-        let received = received_rows.insert(ReceivedRows {
-            rows,
-            widths: Widths { width: screen.width, left_width },
-            revisions_count: revisions.len(),
-            drawn: None,
+        // The rows built for other widths are built again.
+        let received = match &mut received_rows {
+            Some(received) if received.widths == widths => received,
+            _ => received_rows.insert(ReceivedRows {
+                rows: DisplayedRows::unbuilt(revisions_count),
+                widths,
+                drawn: None,
+            }),
+        };
+        let not_cancelled = AtomicBool::new(false);
+        // The revisions are built in order.
+        let built_count = (0..revisions.len())
+            .take_while(|&revision_index| received.rows.is_built(revision_index))
+            .count();
+        let built = (built_count..revisions.len()).try_for_each(|revision_index| {
+            let (rows, _) = view::revision_rows(
+                &revisions[revision_index],
+                revision_index,
+                revisions_count,
+                &pairs_cache,
+                widths.width,
+                widths.left_width,
+                &settings.theme,
+                // The colors are computed once all the revisions are loaded.
+                /* colors */
+                None,
+                &settings.dates,
+                &not_cancelled,
+            )?;
+            received.rows.replace_revision_rows(revision_index, rows);
+            Ok::<_, RowsError>(())
         });
-        if !fills_screen {
+        // A text area too narrow is reported once all the revisions are received.
+        if built.is_err() {
+            received_rows = None;
+            continue;
+        }
+        if received.rows.len() < height {
             continue;
         }
         let mut viewport = Viewport::default();
@@ -952,8 +1077,9 @@ fn receive_revisions(
                 frame,
                 &revisions,
                 &received.rows,
+                &lines_counts,
                 &mut viewport,
-                left_width,
+                widths.left_width,
                 Mode::Review,
                 /* pending_count */ None,
                 error_modal,
@@ -966,6 +1092,7 @@ fn receive_revisions(
     Ok(Received::All {
         revisions,
         pairs_cache,
+        lines_counts,
         rows: received_rows,
     })
 }
@@ -1160,27 +1287,13 @@ impl ColorJob {
                             }
                             ColorEvent::WholeContentParsed
                         }
-                        ColorTask::Rows { revision_index, widths } => {
-                            let revision_colors = colors.get(revision_index);
-                            let rows = view::revision_rows(
-                                revisions,
-                                revision_index,
-                                inputs.pairs_cache,
-                                widths.width,
-                                widths.left_width,
-                                inputs.theme,
-                                Some(colors),
-                                inputs.dates,
-                                &queue.cancellation,
-                            )
-                            .map(|(rows, _)| rows);
-                            ColorEvent::Rows(BuiltRows {
-                                revision_index,
-                                widths,
-                                colors: revision_colors,
-                                rows,
-                            })
-                        }
+                        ColorTask::Rows { revision_index, widths } => ColorEvent::Rows(build_rows(
+                            inputs,
+                            Some(colors),
+                            revision_index,
+                            widths,
+                            &queue.cancellation,
+                        )),
                     };
                     // The job may have been dropped.
                     let _ = sender.send(event);
@@ -1435,133 +1548,489 @@ fn drain<T>(receiver: &Receiver<T>) -> Drained<T> {
     }
 }
 
-/// Rows being built in the background. Dropping it cancels it.
-struct RewrapJob {
+/// Build the rows of the revision `revision_index` of `inputs` for `widths`, with its syntax colors
+/// in `colors`, if any, until `cancellation` is set.
+fn build_rows(
+    inputs: RowsInputs,
+    colors: Option<&RevisionsColors>,
+    revision_index: usize,
     widths: Widths,
-    cancellation: Arc<AtomicBool>,
-    result: Receiver<Result<DisplayedRows, RowsError>>,
+    cancellation: &AtomicBool,
+) -> BuiltRows {
+    let revision_colors = colors.and_then(|colors| colors.get(revision_index));
+    let rows = view::revision_rows(
+        &inputs.revisions[revision_index],
+        revision_index,
+        inputs.revisions.len(),
+        inputs.pairs_cache,
+        widths.width,
+        widths.left_width,
+        inputs.theme,
+        colors,
+        inputs.dates,
+        cancellation,
+    )
+    .map(|(rows, _)| rows);
+    BuiltRows {
+        revision_index,
+        widths,
+        colors: revision_colors,
+        rows,
+    }
 }
 
-impl RewrapJob {
-    /// Start building, in a thread of `scope`, the rows displaying `revisions` for `widths`.
+/// A side of a revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Above,
+    Below,
+}
+
+/// The rows of the revisions not built yet, built in the background for some widths, those of the
+/// revisions nearest to the focus first, alternately below and above it. Dropping it cancels it.
+struct RowsJob {
+    widths: Widths,
+    queue: Arc<RowsQueue>,
+    /// Receives the rows built.
+    built: Receiver<BuiltRows>,
+}
+
+/// The work shared by the threads of a [`RowsJob`].
+struct RowsQueue {
+    tasks: Mutex<RowsTasks>,
+    cancellation: AtomicBool,
+}
+
+/// The work of a [`RowsJob`] not started yet.
+struct RowsTasks {
+    /// The revisions whose rows are not started.
+    revision_indexes: BTreeSet<usize>,
+    /// See [`RowsJob::set_focus()`].
+    focus_index: usize,
+    /// The side of the focus the next revision is taken from, if it has revisions left.
+    next_side: Side,
+}
+
+impl RowsTasks {
+    /// Take the revision whose rows are built next: the nearest one to the revision `focus_index`
+    /// (which is below it), on the side of it whose turn it is.
+    fn take_next(&mut self) -> Option<usize> {
+        let below = self.revision_indexes.range(self.focus_index..).next();
+        let above = self.revision_indexes.range(..self.focus_index).next_back();
+        let revision_index = *match self.next_side {
+            Side::Below => below.or(above),
+            Side::Above => above.or(below),
+        }?;
+        self.next_side = match self.next_side {
+            Side::Below => Side::Above,
+            Side::Above => Side::Below,
+        };
+        self.revision_indexes.remove(&revision_index);
+        Some(revision_index)
+    }
+}
+
+impl RowsJob {
+    /// Start building, in threads of `scope`, the rows of the revisions of `inputs` not built in
+    /// `rows`, for `widths`, with the syntax colors of `colors` computed so far, those of the
+    /// revisions nearest to the revision `focus_index` first.
     fn spawn<'scope, 'env>(
         scope: &'scope Scope<'scope, 'env>,
-        revisions: &'env [Revision],
-        pairs_cache: &'env PairsCache,
+        inputs: RowsInputs<'env>,
+        colors: Option<&'env RevisionsColors>,
+        rows: &DisplayedRows,
         widths: Widths,
-        theme: &'env Theme,
-        colors: Option<&'env RevisionsColors>,
-        dates: &'env DateDisplay,
+        focus_index: usize,
     ) -> Self {
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let (sender, result) = mpsc::channel();
-        let thread_cancellation = Arc::clone(&cancellation);
-        scope.spawn(move || {
-            let rows = view::rows(
-                revisions,
-                pairs_cache,
-                widths.width,
-                widths.left_width,
-                theme,
-                colors,
-                dates,
-                &thread_cancellation,
-            );
-            // The job may have been dropped.
-            let _ = sender.send(rows);
+        let revision_indexes = (0..rows.revisions_count())
+            .filter(|&revision_index| !rows.is_built(revision_index))
+            .collect();
+        let queue = Arc::new(RowsQueue {
+            tasks: Mutex::new(RowsTasks {
+                revision_indexes,
+                focus_index,
+                next_side: Side::Below,
+            }),
+            cancellation: AtomicBool::new(false),
         });
-        Self { widths, cancellation, result }
-    }
-}
-
-impl Drop for RewrapJob {
-    fn drop(&mut self) {
-        self.cancellation.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Rewraps the rows in the background when the widths they are displayed with change.
-struct Rewrapper<'scope, 'env> {
-    scope: &'scope Scope<'scope, 'env>,
-    revisions: &'env [Revision],
-    /// The pairs of the hunks of `revisions`, kept from one rewrap to the next.
-    pairs_cache: &'env PairsCache,
-    theme: &'env Theme,
-    colors: Option<&'env RevisionsColors>,
-    dates: &'env DateDisplay,
-    /// The widths the displayed rows are wrapped for, if any.
-    wrapped_widths: Option<Widths>,
-    job: Option<RewrapJob>,
-}
-
-impl<'scope, 'env> Rewrapper<'scope, 'env> {
-    /// A rewrapper of the rows displaying `revisions`, in the threads of `scope`, with the pairs of
-    /// `pairs_cache` (made for `revisions`), and the syntax colors of `colors`, the displayed rows
-    /// being wrapped for `wrapped_widths`, if any.
-    fn new(
-        scope: &'scope Scope<'scope, 'env>,
-        revisions: &'env [Revision],
-        pairs_cache: &'env PairsCache,
-        wrapped_widths: Option<Widths>,
-        theme: &'env Theme,
-        colors: Option<&'env RevisionsColors>,
-        dates: &'env DateDisplay,
-    ) -> Self {
-        Self {
-            scope,
-            revisions,
-            pairs_cache,
-            theme,
-            colors,
-            dates,
-            wrapped_widths,
-            job: None,
+        let (sender, built) = mpsc::channel();
+        for _ in 0..log::threads_count() {
+            let queue = Arc::clone(&queue);
+            let sender = sender.clone();
+            scope.spawn(move || {
+                while let Some(revision_index) = queue.take_next() {
+                    let rows =
+                        build_rows(inputs, colors, revision_index, widths, &queue.cancellation);
+                    // The job may have been dropped.
+                    let _ = sender.send(rows);
+                }
+            });
         }
+        Self { widths, queue, built }
     }
 
-    /// Make progress on rewrapping the rows for `widths`, and return them once they are built, if
-    /// they are not displayed yet. A running rewrap for other widths is cancelled.
+    /// Build first the rows of the revisions nearest to the revision `revision_index`.
+    fn set_focus(&self, revision_index: usize) {
+        self.queue.lock_tasks().focus_index = revision_index;
+    }
+
+    /// Don't build the rows of the revision `revision_index` if they are not started.
+    fn skip(&self, revision_index: usize) {
+        self.queue
+            .lock_tasks()
+            .revision_indexes
+            .remove(&revision_index);
+    }
+}
+
+impl RowsQueue {
+    fn lock_tasks(&self) -> MutexGuard<'_, RowsTasks> {
+        self.tasks
+            .lock()
+            .expect("no thread panics while holding the lock")
+    }
+
+    /// Take the next revision whose rows are to be built. `None` once they are all started, or
+    /// once the job is dropped.
+    fn take_next(&self) -> Option<usize> {
+        if self.cancellation.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.lock_tasks().take_next()
+    }
+}
+
+impl Drop for RowsJob {
+    fn drop(&mut self) {
+        self.queue.cancellation.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What builds the missing rows at once.
+struct RowsBuilder<'a, 'env> {
+    inputs: RowsInputs<'env>,
+    colors: Option<&'env RevisionsColors>,
+    /// The job building the missing rows in the background, if any, which doesn't build those
+    /// built at once.
+    rows_job: Option<&'a RowsJob>,
+}
+
+impl<'a, 'env> RowsBuilder<'a, 'env> {
+    /// The builder of the rows of `inputs`, with the syntax colors of `colors` computed so far,
+    /// telling `rows_job`, if any, which rows are built at once.
+    fn new(
+        inputs: RowsInputs<'env>,
+        colors: Option<&'env RevisionsColors>,
+        rows_job: Option<&'a RowsJob>,
+    ) -> Self {
+        Self { inputs, colors, rows_job }
+    }
+}
+
+/// The rows of the revisions wrapped for some widths, those of some revisions being missing until
+/// they are built.
+struct WrappedRows {
+    rows: DisplayedRows,
+    widths: Widths,
+    /// By revision, the syntax colors its rows are known to be built with.
+    colors: Vec<Option<Arc<[FileColors]>>>,
+}
+
+impl WrappedRows {
+    /// `rows`, wrapped for `widths`, built without syntax colors.
+    fn new(rows: DisplayedRows, widths: Widths) -> Self {
+        let colors = vec![None; rows.revisions_count()];
+        Self { rows, widths, colors }
+    }
+
+    /// Set the rows of the revision `revision_index` to `rows`, built with `colors`, moving
+    /// `viewport` with the rows it is on. Return whether it changes the displayed rows: unless the
+    /// revision is built and `rows` are built without syntax colors (they would replace colored
+    /// ones).
+    fn build(
+        &mut self,
+        revision_index: usize,
+        rows: Vec<Row>,
+        colors: Option<Arc<[FileColors]>>,
+        viewport: &mut Viewport,
+    ) -> bool {
+        let old_len = self.rows.revision_rows(revision_index).len();
+        if old_len > 0 && colors.is_none() {
+            return false;
+        }
+        let start = self.rows.revision_start(revision_index);
+        let len = self.rows.len();
+        let new_len = rows.len();
+        self.rows.replace_revision_rows(revision_index, rows);
+        self.colors[revision_index] = colors;
+        // The rows after the replaced ones move (those of an unbuilt revision are inserted before
+        // the row at its start).
+        let moved = start + old_len..len;
+        let new_row_index = |row_index: usize| {
+            if moved.contains(&row_index) {
+                row_index + new_len - old_len
+            } else {
+                row_index
+            }
+        };
+        viewport.top = new_row_index(viewport.top);
+        viewport.cursor = new_row_index(viewport.cursor);
+        true
+    }
+
+    /// Build at once the rows of the revision `revision_index` with `builder`, unless they are
+    /// built, moving `viewport` with the rows it is on.
     ///
     /// Fails if a text area outside of the hunks is too narrow to display a grapheme cluster of
     /// its line.
-    fn poll_rows_for(&mut self, widths: Widths) -> Result<Option<DisplayedRows>, TooNarrow> {
-        self.start_rewrapping_for(widths);
-        let Some(result) = self.job.as_ref().and_then(|job| job.result.try_recv().ok()) else {
-            return Ok(None);
+    fn build_now(
+        &mut self,
+        revision_index: usize,
+        viewport: &mut Viewport,
+        builder: &RowsBuilder,
+    ) -> Result<(), TooNarrow> {
+        if self.rows.is_built(revision_index) {
+            return Ok(());
+        }
+        if let Some(rows_job) = builder.rows_job
+            && rows_job.widths == self.widths
+        {
+            rows_job.skip(revision_index);
+        }
+        let not_cancelled = AtomicBool::new(false);
+        let built = build_rows(
+            builder.inputs,
+            builder.colors,
+            revision_index,
+            self.widths,
+            &not_cancelled,
+        );
+        let rows = match built.rows {
+            Ok(rows) => rows,
+            Err(RowsError::TooNarrow(error)) => return Err(error),
+            Err(RowsError::Cancelled) => unreachable!("the rows are not cancelled"),
         };
-        self.job = None;
-        match result {
-            Ok(rows) => {
-                self.wrapped_widths = Some(widths);
-                Ok(Some(rows))
+        self.build(revision_index, rows, built.colors, viewport);
+        Ok(())
+    }
+
+    /// Build at once with `builder` the missing revisions next to the revisions built around the
+    /// row `row_index` (see [`DisplayedRows::built_block()`]), until there are `above_count` rows
+    /// above it and `below_count` rows from it, or until the first and last revisions are built,
+    /// moving `viewport` with the rows it is on. Nothing is built if there are no rows, but the
+    /// first revision.
+    ///
+    /// Fails if a text area outside of the hunks is too narrow to display a grapheme cluster of
+    /// its line.
+    fn build_around(
+        &mut self,
+        row_index: usize,
+        above_count: usize,
+        below_count: usize,
+        viewport: &mut Viewport,
+        builder: &RowsBuilder,
+    ) -> Result<(), TooNarrow> {
+        if self.rows.is_empty() && self.rows.revisions_count() > 0 {
+            self.build_now(/* revision_index */ 0, viewport, builder)?;
+        }
+        let Some(row) = self.rows.get(row_index) else {
+            return Ok(());
+        };
+        let revision_index = row.revision_index;
+        let offset = row_index - self.rows.revision_start(revision_index);
+        loop {
+            let block = self.rows.built_block(revision_index);
+            let row_index = self.rows.revision_start(revision_index) + offset;
+            let next_revision_index = if block.start > 0
+                && row_index - self.rows.revision_start(block.start) < above_count
+            {
+                block.start - 1
+            } else if block.end < self.rows.revisions_count()
+                && self.rows.revision_start(block.end) - row_index < below_count
+            {
+                block.end
+            } else {
+                return Ok(());
+            };
+            self.build_now(next_revision_index, viewport, builder)?;
+        }
+    }
+
+    /// Build at once with `builder` the missing revisions after those built around the cursor of
+    /// `viewport`, until `count` files start below the cursor in them, or the last revision is
+    /// built.
+    fn build_files_below(
+        &mut self,
+        count: usize,
+        viewport: &mut Viewport,
+        builder: &RowsBuilder,
+    ) -> Result<(), TooNarrow> {
+        loop {
+            let block = self
+                .rows
+                .built_block(view::revision_index(&self.rows, viewport.cursor));
+            let end = self.rows.revision_start(block.end);
+            let enough = (viewport.cursor + 1..end)
+                .filter(|&row_index| view::starts_file_name(&self.rows, row_index))
+                .nth(count - 1)
+                .is_some();
+            if enough || block.end == self.rows.revisions_count() {
+                return Ok(());
             }
-            Err(RowsError::TooNarrow(error)) => Err(error),
-            // Only a dropped job is cancelled.
-            Err(RowsError::Cancelled) => Ok(None),
+            self.build_now(block.end, viewport, builder)?;
         }
     }
 
-    /// Start rewrapping the rows for `widths`, unless the displayed rows are wrapped for them or
-    /// are being rewrapped for them. A running rewrap for other widths is cancelled.
-    fn start_rewrapping_for(&mut self, widths: Widths) {
-        if self.wrapped_widths == Some(widths) {
-            self.job = None;
-        } else if self.job.as_ref().is_none_or(|job| job.widths != widths) {
-            self.job = Some(RewrapJob::spawn(
-                self.scope,
-                self.revisions,
-                self.pairs_cache,
-                widths,
-                self.theme,
-                self.colors,
-                self.dates,
-            ));
+    /// Build at once with `builder` the missing revisions before those built around the cursor of
+    /// `viewport`, until `count` files start above the cursor in them, or the first revision is
+    /// built, moving `viewport` with the rows it is on.
+    fn build_files_above(
+        &mut self,
+        count: usize,
+        viewport: &mut Viewport,
+        builder: &RowsBuilder,
+    ) -> Result<(), TooNarrow> {
+        loop {
+            let block = self
+                .rows
+                .built_block(view::revision_index(&self.rows, viewport.cursor));
+            let start = self.rows.revision_start(block.start);
+            let enough = (start..viewport.cursor)
+                .rev()
+                .filter(|&row_index| view::starts_file_name(&self.rows, row_index))
+                .nth(count - 1)
+                .is_some();
+            if enough || block.start == 0 {
+                return Ok(());
+            }
+            self.build_now(block.start - 1, viewport, builder)?;
         }
     }
 
-    fn is_running(&self) -> bool {
-        self.job.is_some()
+    /// Build at once with `builder` the missing rows that the movement `action`, repeated `count`
+    /// times, goes over or displays, then apply it to `viewport` (see [`navigate()`]), on a screen
+    /// `height` rows tall (without the status bar).
+    ///
+    /// `g` and `G` build the rows of the first and last revisions first: they don't go over the
+    /// rows between.
+    ///
+    /// Fails if a text area outside of the hunks is too narrow to display a grapheme cluster of
+    /// its line.
+    fn navigate(
+        &mut self,
+        action: Action,
+        count: Option<usize>,
+        viewport: &mut Viewport,
+        height: usize,
+        builder: &RowsBuilder,
+    ) -> Result<(), TooNarrow> {
+        let repeat_count = count.unwrap_or(1);
+        let revisions_count = self.rows.revisions_count();
+        let moved_rows_count = match action {
+            Action::Down | Action::Up | Action::ScrollDown | Action::ScrollUp => Some(repeat_count),
+            Action::HalfPageDown | Action::HalfPageUp => {
+                Some(half_page_len(height).saturating_mul(repeat_count))
+            }
+            Action::PageDown | Action::PageUp => {
+                Some(page_len(height).saturating_mul(repeat_count))
+            }
+            _ => None,
+        };
+        if let Some(moved_rows_count) = moved_rows_count {
+            let around_count = moved_rows_count.saturating_add(height);
+            self.build_around(
+                viewport.cursor,
+                around_count,
+                around_count,
+                viewport,
+                builder,
+            )?;
+        } else if revisions_count > 0 {
+            let cursor_revision_index = view::revision_index(&self.rows, viewport.cursor);
+            let target_row_index = match action {
+                Action::First => {
+                    self.build_now(/* revision_index */ 0, viewport, builder)?;
+                    Some(0)
+                }
+                Action::Last => {
+                    self.build_now(revisions_count - 1, viewport, builder)?;
+                    Some(self.rows.len() - 1)
+                }
+                Action::NextRevision => {
+                    let target_index = cursor_revision_index
+                        .saturating_add(repeat_count)
+                        .min(revisions_count - 1);
+                    self.build_now(target_index, viewport, builder)?;
+                    Some(view::next_revision(
+                        &self.rows,
+                        viewport.cursor,
+                        repeat_count,
+                    ))
+                }
+                Action::PreviousRevision => {
+                    // The revision the cursor is on counts if the cursor is below its header.
+                    for back_count in [repeat_count, repeat_count - 1] {
+                        let target_index = cursor_revision_index.saturating_sub(back_count);
+                        self.build_now(target_index, viewport, builder)?;
+                    }
+                    Some(view::previous_revision(
+                        &self.rows,
+                        viewport.cursor,
+                        repeat_count,
+                    ))
+                }
+                Action::NextFile => {
+                    self.build_files_below(repeat_count, viewport, builder)?;
+                    Some(view::next_file(&self.rows, viewport.cursor, repeat_count))
+                }
+                Action::PreviousFile => {
+                    self.build_files_above(repeat_count, viewport, builder)?;
+                    Some(view::previous_file(
+                        &self.rows,
+                        viewport.cursor,
+                        repeat_count,
+                    ))
+                }
+                // The rows displayed on the screen are built.
+                _ => None,
+            };
+            if let Some(target_row_index) = target_row_index {
+                self.build_around(target_row_index, height, height, viewport, builder)?;
+            }
+        }
+        navigate(action, count, viewport, &self.rows, height);
+        Ok(())
     }
+}
+
+/// Whether the rows displayed on a screen `height` rows tall (without the status bar), from the row
+/// `viewport.top` of `rows`, are built: they all are if there are no revisions.
+fn is_screen_built(rows: &DisplayedRows, viewport: Viewport, height: usize) -> bool {
+    let Some(top_row) = rows.get(viewport.top) else {
+        return rows.revisions_count() == 0;
+    };
+    let block = rows.built_block(top_row.revision_index);
+    block.end == rows.revisions_count() || rows.revision_start(block.end) >= viewport.top + height
+}
+
+/// Whether the rows displayed on a screen `height` rows tall (without the status bar) would be
+/// built in `new_rows` once they replace `rows`, displayed from the row `viewport.top` (see
+/// [`replace_rows()`]).
+fn is_screen_built_after_replacing(
+    rows: &DisplayedRows,
+    new_rows: &DisplayedRows,
+    viewport: Viewport,
+    anchor: Option<Anchor>,
+    height: usize,
+) -> bool {
+    let mut replaced = viewport;
+    if let Some(anchor) = anchor.or_else(|| rows.get(viewport.cursor).map(Row::anchor)) {
+        if !new_rows.is_built(anchor.revision_index) {
+            return false;
+        }
+        replaced.move_cursor(view::find(new_rows, anchor));
+    }
+    is_screen_built(new_rows, replaced, height)
 }
 
 /// Replace `rows` by `new_rows`, displaying the same lines. The cursor goes, at the same screen
@@ -1753,6 +2222,7 @@ mod tests {
     use crate::test_support::fifty_fifty_left_width;
     use crate::test_support::file_name_row_indexes;
     use crate::test_support::header_row_indexes;
+    use crate::test_support::revisions_of;
     use crate::test_support::rows_of;
     use crate::test_support::rows_of_revisions;
     use crate::test_support::short_commits;
@@ -1864,102 +2334,288 @@ mod tests {
         }
     }
 
-    /// Run `test` with a rewrapper of `revisions`.
-    fn with_rewrapper(revisions: &[Revision], test: impl FnOnce(&mut Rewrapper)) {
+    /// Run `test` with the inputs of the rows of `revisions`.
+    fn with_inputs(revisions: &[Revision], test: impl FnOnce(RowsInputs)) {
         let theme = Theme::monochrome();
         let dates = DateDisplay::for_snapshots();
         let pairs_cache = PairsCache::new(revisions);
-        thread::scope(|scope| {
-            test(&mut Rewrapper::new(
-                scope,
-                revisions,
-                &pairs_cache,
-                /* wrapped_widths */ None,
-                &theme,
+        test(RowsInputs {
+            revisions,
+            pairs_cache: &pairs_cache,
+            theme: &theme,
+            dates: &dates,
+        });
+    }
+
+    /// The rows of `revisions` on a screen 110 columns wide, split 50/50, only those of the
+    /// revisions `built_revision_indexes` being built.
+    fn partially_built(revisions: &[Revision], built_revision_indexes: &[usize]) -> WrappedRows {
+        let all_rows = rows_of_revisions(revisions, /* width */ 110);
+        let mut rows = WrappedRows::new(
+            DisplayedRows::unbuilt(revisions.len()),
+            fifty_fifty(/* width */ 110),
+        );
+        for &revision_index in built_revision_indexes {
+            rows.build(
+                revision_index,
+                all_rows.revision_rows(revision_index).to_vec(),
                 /* colors */ None,
-                &dates,
-            ))
-        });
-    }
-
-    /// Poll `rewrapper` for the rows wrapped for `widths` until its rewrap is finished (see
-    /// [`Rewrapper::poll_rows_for()`]).
-    fn poll_rows_until_finished(
-        rewrapper: &mut Rewrapper,
-        widths: Widths,
-    ) -> Result<Option<DisplayedRows>, TooNarrow> {
-        loop {
-            let rows = rewrapper.poll_rows_for(widths)?;
-            if rows.is_some() || !rewrapper.is_running() {
-                return Ok(rows);
-            }
+                &mut Viewport::default(),
+            );
         }
+        rows
     }
 
-    /// The cancellation of the rewrap running in `rewrapper`.
-    fn cancellation(rewrapper: &Rewrapper) -> Arc<AtomicBool> {
-        let job = rewrapper.job.as_ref().expect("a rewrap is running");
-        Arc::clone(&job.cancellation)
+    /// The indexes of the revisions of `rows` whose rows are built.
+    fn built_revision_indexes(rows: &DisplayedRows) -> Vec<usize> {
+        (0..rows.revisions_count())
+            .filter(|&revision_index| rows.is_built(revision_index))
+            .collect()
     }
 
     #[test]
-    fn rows_are_polled_once_for_each_width() {
-        // Its content does not matter.
-        let revisions = [Revision::Commit(fake::ltr_then_rtl_summary())];
-        with_rewrapper(&revisions, |rewrapper| {
+    fn rows_are_built_outward_from_the_focus_alternately_below_and_above_it() {
+        let mut tasks = RowsTasks {
+            revision_indexes: (0..6).collect(),
+            focus_index: 2,
+            next_side: Side::Below,
+        };
+        let taken: Vec<_> = iter::from_fn(|| tasks.take_next()).collect();
+        assert_eq!(taken, [2, 1, 3, 0, 4, 5]);
+    }
+
+    #[test]
+    fn rows_job_builds_the_rows_of_the_revisions_not_built() {
+        let revisions = revisions_of(&short_commits());
+        let rows = partially_built(&revisions, /* built_revision_indexes */ &[1]);
+        with_inputs(&revisions, |inputs| {
+            thread::scope(|scope| {
+                let rows_job = RowsJob::spawn(
+                    scope,
+                    inputs,
+                    /* colors */ None,
+                    &rows.rows,
+                    rows.widths,
+                    /* focus_index */ 0,
+                );
+                let built: BTreeSet<_> = rows_job
+                    .built
+                    .iter()
+                    .map(|built| built.revision_index)
+                    .collect();
+                assert_eq!(built, BTreeSet::from([0, 2]));
+            });
+        });
+    }
+
+    #[test]
+    fn building_the_rows_of_a_revision_above_the_screen_keeps_the_screen_on_its_rows() {
+        let revisions = revisions_of(&short_commits());
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[2]);
+        let mut viewport = Viewport { cursor: 2, top: 1 };
+        let cursor_row = rows.rows[viewport.cursor].clone();
+        let top_row = rows.rows[viewport.top].clone();
+        let all_rows = rows_of_revisions(&revisions, /* width */ 110);
+        rows.build(
+            /* revision_index */ 0,
+            all_rows.revision_rows(0).to_vec(),
+            /* colors */ None,
+            &mut viewport,
+        );
+        assert_eq!(rows.rows[viewport.cursor], cursor_row);
+        assert_eq!(rows.rows[viewport.top], top_row);
+    }
+
+    #[test]
+    fn building_the_rows_of_a_revision_below_the_screen_moves_nothing() {
+        let revisions = revisions_of(&short_commits());
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[0]);
+        let mut viewport = Viewport { cursor: 2, top: 1 };
+        let all_rows = rows_of_revisions(&revisions, /* width */ 110);
+        rows.build(
+            /* revision_index */ 1,
+            all_rows.revision_rows(1).to_vec(),
+            /* colors */ None,
+            &mut viewport,
+        );
+        assert_eq!(viewport, Viewport { cursor: 2, top: 1 });
+    }
+
+    #[test]
+    fn rows_built_without_syntax_colors_do_not_replace_built_rows() {
+        let revisions = revisions_of(&short_commits());
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[0]);
+        assert!(!rows.build(
+            /* revision_index */ 0,
+            Vec::new(),
+            /* colors */ None,
+            &mut Viewport::default(),
+        ));
+        assert!(rows.rows.is_built(0));
+    }
+
+    #[test]
+    fn building_the_rows_around_a_row_builds_the_revisions_next_to_it_until_there_are_enough() {
+        let revisions = revisions_of(&short_commits());
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[1]);
+        with_inputs(&revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* colors */ None, /* rows_job */ None);
+            let mut viewport = Viewport::default();
+            // The last row of the revision 1, with one row needed below it.
+            let row_index = rows.rows.len() - 1;
+            rows.build_around(
+                row_index,
+                /* above_count */ 0,
+                /* below_count */ 2,
+                &mut viewport,
+                &builder,
+            )
+            .unwrap();
+            assert_eq!(built_revision_indexes(&rows.rows), [1, 2]);
+        });
+        assert_eq!(
+            rows.rows.revision_rows(2),
+            rows_of_revisions(&revisions, /* width */ 110).revision_rows(2)
+        );
+    }
+
+    #[test]
+    fn building_a_revision_too_narrow_is_an_error() {
+        let revisions = revisions_of(&short_commits());
+        let mut rows = WrappedRows::new(
+            DisplayedRows::unbuilt(revisions.len()),
+            fifty_fifty(/* width */ 0),
+        );
+        with_inputs(&revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* colors */ None, /* rows_job */ None);
             assert!(
-                poll_rows_until_finished(rewrapper, fifty_fifty(/* width */ 110))
-                    .unwrap()
-                    .is_some()
-            );
-            assert!(
-                rewrapper
-                    .poll_rows_for(fifty_fifty(/* width */ 110))
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(!rewrapper.is_running());
-            assert!(
-                poll_rows_until_finished(rewrapper, fifty_fifty(/* width */ 60))
-                    .unwrap()
-                    .is_some()
+                rows.build_now(
+                    /* revision_index */ 0,
+                    &mut Viewport::default(),
+                    &builder
+                )
+                .is_err()
             );
         });
     }
 
-    #[test]
-    fn polling_the_rows_for_a_too_narrow_screen_is_an_error() {
-        // Its content does not matter.
-        let revisions = [Revision::Commit(fake::ltr_then_rtl_summary())];
-        with_rewrapper(&revisions, |rewrapper| {
-            assert!(poll_rows_until_finished(rewrapper, fifty_fifty(/* width */ 0)).is_err());
+    /// Apply `action` to `viewport` on `rows`, displayed on a screen `height` rows tall, building
+    /// the missing rows it needs (see [`WrappedRows::navigate()`]).
+    fn navigated_building(
+        revisions: &[Revision],
+        rows: &mut WrappedRows,
+        action: Action,
+        viewport: &mut Viewport,
+        height: usize,
+    ) {
+        with_inputs(revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* colors */ None, /* rows_job */ None);
+            rows.navigate(action, /* count */ None, viewport, height, &builder)
+                .unwrap();
         });
     }
 
     #[test]
-    fn rewrapping_for_the_widths_being_rewrapped_keeps_the_running_rewrap() {
-        // Its content does not matter.
-        let revisions = [Revision::Commit(fake::ltr_then_rtl_summary())];
-        with_rewrapper(&revisions, |rewrapper| {
-            rewrapper.start_rewrapping_for(fifty_fifty(/* width */ 110));
-            let running = cancellation(rewrapper);
-            rewrapper.start_rewrapping_for(fifty_fifty(/* width */ 110));
-            assert!(Arc::ptr_eq(&running, &cancellation(rewrapper)));
-            assert!(!running.load(Ordering::Relaxed));
-        });
+    fn navigate_down_into_a_revision_not_built_builds_it_first() {
+        let revisions = revisions_of(&short_commits());
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[0, 2]);
+        let last_row_index = rows.rows.revision_rows(0).len() - 1;
+        let mut viewport = Viewport { cursor: last_row_index, top: 0 };
+        navigated_building(
+            &revisions,
+            &mut rows,
+            Action::Down,
+            &mut viewport,
+            /* height */ 3,
+        );
+        assert_eq!(rows.rows[viewport.cursor].revision_index, 1);
     }
 
     #[test]
-    fn polling_the_rows_for_other_widths_cancels_the_running_rewrap() {
-        // Its content does not matter.
-        let revisions = [Revision::Commit(fake::ltr_then_rtl_summary())];
-        with_rewrapper(&revisions, |rewrapper| {
-            rewrapper.start_rewrapping_for(fifty_fifty(/* width */ 60));
-            let running = cancellation(rewrapper);
-            let rows = poll_rows_until_finished(rewrapper, fifty_fifty(/* width */ 110)).unwrap();
-            assert!(running.load(Ordering::Relaxed));
-            assert_eq!(rows, Some(rows_of_revisions(&revisions, /* width */ 110)));
-        });
+    fn navigate_first_and_last_build_the_first_and_last_revisions_but_not_those_between() {
+        // Each commit fills a screen of 1 row.
+        let revisions = revisions_of(&[
+            fake::ltr_then_rtl_summary(),
+            fake::rtl_summary(),
+            fake::rtl_then_ltr_summary(),
+            fake::rtl_summary(),
+        ]);
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[1]);
+        let mut viewport = Viewport::default();
+        navigated_building(
+            &revisions,
+            &mut rows,
+            Action::Last,
+            &mut viewport,
+            /* height */ 1,
+        );
+        assert_eq!(built_revision_indexes(&rows.rows), [1, 3]);
+        assert_eq!(viewport.cursor, rows.rows.len() - 1);
+        navigated_building(
+            &revisions,
+            &mut rows,
+            Action::First,
+            &mut viewport,
+            /* height */ 1,
+        );
+        assert_eq!(built_revision_indexes(&rows.rows), [0, 1, 3]);
+        assert_eq!(viewport.cursor, 0);
+    }
+
+    #[test]
+    fn navigate_next_file_builds_the_revisions_until_the_file() {
+        let commits = [
+            fake::file_changes(),
+            fake::file_changes(),
+            fake::file_changes(),
+        ];
+        let revisions = revisions_of(&commits);
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[0]);
+        let last_row_index = rows.rows.revision_rows(0).len() - 1;
+        let mut viewport = Viewport { cursor: last_row_index, top: 0 };
+        navigated_building(
+            &revisions,
+            &mut rows,
+            Action::NextFile,
+            &mut viewport,
+            /* height */ 1,
+        );
+        assert_eq!(rows.rows[viewport.cursor].revision_index, 1);
+        assert!(view::starts_file_name(&rows.rows, viewport.cursor));
+        assert!(!rows.rows.is_built(2));
+    }
+
+    #[test]
+    fn navigate_previous_revision_builds_the_revision_above() {
+        let revisions = revisions_of(&short_commits());
+        let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[2]);
+        // On the header of the last revision, below its separator.
+        let mut viewport = Viewport { cursor: 1, top: 0 };
+        navigated_building(
+            &revisions,
+            &mut rows,
+            Action::PreviousRevision,
+            &mut viewport,
+            /* height */ 1,
+        );
+        assert_eq!(rows.rows[viewport.cursor].revision_index, 1);
+        assert_eq!(view::header_row(&rows.rows, 1), Some(viewport.cursor));
+    }
+
+    #[test]
+    fn screen_is_built_if_the_revisions_from_its_top_row_are_built_until_its_bottom_row() {
+        let revisions = revisions_of(&short_commits());
+        let rows = partially_built(&revisions, /* built_revision_indexes */ &[0, 2]);
+        let first_len = rows.rows.revision_rows(0).len();
+        let viewport = Viewport { cursor: 0, top: 0 };
+        assert!(is_screen_built(&rows.rows, viewport, first_len));
+        assert!(!is_screen_built(&rows.rows, viewport, first_len + 1));
+        // The last revision ends the rows.
+        let viewport = Viewport { cursor: first_len, top: first_len };
+        assert!(is_screen_built(&rows.rows, viewport, /* height */ 100));
     }
 
     #[test]
@@ -3658,6 +4314,7 @@ mod tests {
     fn timing_is_written_in_milliseconds() {
         let timing = Timing {
             first_full_screen: Some(Duration::from_micros(123_456)),
+            first_usable_screen: Some(Duration::from_micros(200_000)),
             first_complete_screen: Some(Duration::from_micros(234_567)),
             first_colored_screen: Some(Duration::from_micros(300_000)),
             whole_content_parsed: Some(Duration::from_micros(345_678)),
@@ -3665,9 +4322,9 @@ mod tests {
         };
         assert_eq!(
             timing.to_json(),
-            "{\"first_full_screen_ms\": 123.456, \"first_complete_screen_ms\": 234.567, \
-             \"first_colored_screen_ms\": 300.000, \"whole_content_parsed_ms\": 345.678, \
-             \"refresh_ms\": [1.500, 2.000]}\n"
+            "{\"first_full_screen_ms\": 123.456, \"first_usable_screen_ms\": 200.000, \
+             \"first_complete_screen_ms\": 234.567, \"first_colored_screen_ms\": 300.000, \
+             \"whole_content_parsed_ms\": 345.678, \"refresh_ms\": [1.500, 2.000]}\n"
         );
     }
 
@@ -3675,9 +4332,9 @@ mod tests {
     fn timing_of_frames_not_drawn_is_null() {
         assert_eq!(
             Timing::default().to_json(),
-            "{\"first_full_screen_ms\": null, \"first_complete_screen_ms\": null, \
-             \"first_colored_screen_ms\": null, \"whole_content_parsed_ms\": null, \
-             \"refresh_ms\": []}\n"
+            "{\"first_full_screen_ms\": null, \"first_usable_screen_ms\": null, \
+             \"first_complete_screen_ms\": null, \"first_colored_screen_ms\": null, \
+             \"whole_content_parsed_ms\": null, \"refresh_ms\": []}\n"
         );
     }
 

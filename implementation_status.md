@@ -646,6 +646,17 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
 
  - [x] remove `${number}g`/`${number}G`: a number before `g`/`G` is ignored
 
+ - [x] the rows of the revisions on and around the screen are built first, and the keys act at
+   once; the other rows are built in the background, outward from the cursor, alternately above and
+   below it (when opening, when rewrapping, and after `g`/`G`)
+ - [x] until the rows of all the revisions are built, the percentage of the status bar is estimated
+   from the lines, with a `~`
+ - [x] `g`/`G` build the rows of the first/last revisions first
+ - [x] `--timing` also writes the time to the first usable screen (all the revisions received, and
+   the rows of those displayed on the screen built), which `just measure` saves as
+   `first_usable_screen_ms`, with the 5 % threshold of the times and the README's "1 second max to
+   open" as target, instead of the first complete screen (kept, without target)
+
  - [x] the syntax colors appear after the text: the first complete screen is the first one
    displaying the rows of all the revisions, wrapped, without waiting for the syntax colors;
    `--timing` also writes the time to the first colored screen (the first complete screen whose

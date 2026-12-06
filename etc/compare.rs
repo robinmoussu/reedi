@@ -47,12 +47,13 @@ const INSTRUCTIONS_THRESHOLD: f64 = 0.01;
 
 /// The degradation of a measure above which a remark is printed, as a fraction of its base value,
 /// and what the measure is.
-const THRESHOLDS: [(&str, f64, Kind); 11] = [
+const THRESHOLDS: [(&str, f64, Kind); 12] = [
     ("instructions", INSTRUCTIONS_THRESHOLD, Kind::Stable),
     ("cpu_time_s", 0.05, Kind::Seconds),
     ("wall_time_s", 0.05, Kind::Seconds),
     ("peak_memory_kb", 0.05, Kind::Stable),
     ("first_full_screen_ms", 0.05, Kind::Milliseconds),
+    ("first_usable_screen_ms", 0.05, Kind::Milliseconds),
     ("first_complete_screen_ms", 0.05, Kind::Milliseconds),
     ("first_colored_screen_ms", 0.05, Kind::Milliseconds),
     ("whole_content_parsed_ms", 0.05, Kind::Milliseconds),
@@ -124,7 +125,7 @@ const TARGETS: [(&str, f64, Scenarios); 5] = [
     ("peak_memory_kb", 500.0 * 1024.0, Scenarios::All),
     ("wall_time_s", 0.2, Scenarios::Open),
     // The time to open.
-    ("first_complete_screen_ms", 1000.0, Scenarios::All),
+    ("first_usable_screen_ms", 1000.0, Scenarios::All),
     ("first_full_screen_ms", 200.0, Scenarios::All),
     ("longest_refresh_ms", 500.0, Scenarios::All),
 ];
@@ -782,7 +783,7 @@ mod tests {
         assert!(
             remarks(
                 TEST_GROUP,
-                "first_complete_screen_ms",
+                "first_usable_screen_ms",
                 None,
                 Some(900.0),
                 None
@@ -792,7 +793,7 @@ mod tests {
         assert_eq!(
             remarks(
                 TEST_GROUP,
-                "first_complete_screen_ms",
+                "first_usable_screen_ms",
                 None,
                 Some(1100.0),
                 None

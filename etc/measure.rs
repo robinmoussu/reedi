@@ -479,6 +479,10 @@ fn run(
             timing["first_full_screen_ms"].as_f64(),
         ),
         (
+            "first_usable_screen_ms",
+            timing["first_usable_screen_ms"].as_f64(),
+        ),
+        (
             "first_complete_screen_ms",
             timing["first_complete_screen_ms"].as_f64(),
         ),

@@ -114,7 +114,7 @@ Areas
     - index and working directory: `index for $branch: $summary` (`index for git rebase --continue:
     $summary` during a rebase) and `working directory` (see "Commit creation")
 - The right end of the status bar displays in gray the position of the cursor, in percent of the
-  rows
+  rows (`~42%` while it is still an estimate)
 - In light mode, the background of the status bar (but the mode) is light gray
 
 Commit creation

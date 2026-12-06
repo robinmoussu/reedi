@@ -40,6 +40,7 @@ fn screen(
                 frame,
                 &revisions,
                 &rows,
+                /* lines_counts */ &[],
                 &mut viewport,
                 fifty_fifty_left_width(width),
                 Mode::Review,

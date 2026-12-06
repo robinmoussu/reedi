@@ -261,7 +261,8 @@ impl Row {
     }
 }
 
-/// The rows of all the displayed revisions, stored by revision.
+/// The rows of all the displayed revisions, stored by revision. The rows of a revision may not be
+/// built yet: it then has no rows (a built revision always has some).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DisplayedRows {
     /// By revision, its rows.
@@ -280,6 +281,11 @@ impl DisplayedRows {
             }))
             .collect();
         Self { revisions: revisions_rows, starts }
+    }
+
+    /// The rows of `revisions_count` revisions, none of them built.
+    pub fn unbuilt(revisions_count: usize) -> Self {
+        Self::new(vec![Vec::new(); revisions_count])
     }
 
     /// The rows `rows`, sorted by revision, of the first revisions.
@@ -301,6 +307,44 @@ impl DisplayedRows {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Number of revisions, whether their rows are built or not.
+    pub fn revisions_count(&self) -> usize {
+        self.revisions.len()
+    }
+
+    pub fn is_built(&self, revision_index: usize) -> bool {
+        !self.revision_rows(revision_index).is_empty()
+    }
+
+    pub fn all_built(&self) -> bool {
+        self.revisions.iter().all(|rows| !rows.is_empty())
+    }
+
+    /// The largest range of revisions whose rows are built that contains the revision
+    /// `revision_index`: their rows follow each other without missing revision. Empty if it is
+    /// not built.
+    pub fn built_block(&self, revision_index: usize) -> Range<usize> {
+        if !self.is_built(revision_index) {
+            return revision_index..revision_index;
+        }
+        let start = self.revisions[..revision_index]
+            .iter()
+            .rposition(Vec::is_empty)
+            .map_or(0, |unbuilt_index| unbuilt_index + 1);
+        let end = self.revisions[revision_index..]
+            .iter()
+            .position(Vec::is_empty)
+            .map_or(self.revisions.len(), |len| revision_index + len);
+        start..end
+    }
+
+    /// Index of the first row of the revision `revision_index`, or of the row its rows are
+    /// inserted before if it has none. The number of rows if `revision_index` is the number of
+    /// revisions.
+    pub fn revision_start(&self, revision_index: usize) -> usize {
+        self.starts[revision_index]
     }
 
     /// The revision of the row `row_index`, and the index of the row among those of its revision,
@@ -366,7 +410,8 @@ impl DisplayedRows {
         }
     }
 
-    /// Replace the rows of the revision `revision_index` by `rows`, if it is displayed.
+    /// Replace the rows of the revision `revision_index` by `rows` (which builds them if they are
+    /// not built yet), if it is displayed.
     pub fn replace_revision_rows(&mut self, revision_index: usize, rows: Vec<Row>) {
         let Some(revision_rows) = self.revisions.get_mut(revision_index) else {
             return;
@@ -2351,8 +2396,9 @@ pub fn rows(
                 return None;
             }
             let result = revision_rows(
-                revisions,
+                &revisions[revision_index],
                 revision_index,
+                revisions.len(),
                 pairs_cache,
                 width,
                 left_width,
@@ -2387,12 +2433,13 @@ pub fn rows(
     Ok(DisplayedRows::new(revisions_rows))
 }
 
-/// The rows displaying the revision `revision_index` of `revisions` (see [`rows()`]), and its
-/// number of lines.
+/// The rows displaying `revision`, the revision `revision_index` among `revisions_count` displayed
+/// revisions (see [`rows()`]), and its number of lines.
 #[allow(clippy::too_many_arguments)]
 pub fn revision_rows(
-    revisions: &[Revision],
+    revision: &Revision,
     revision_index: usize,
+    revisions_count: usize,
     pairs_cache: &PairsCache,
     width: u16,
     left_width: u16,
@@ -2405,9 +2452,66 @@ pub fn revision_rows(
     rows.pairs_cache = Some(pairs_cache);
     rows.colors = colors;
     rows.revision_index = revision_index;
-    rows.last_revision_index = revisions.len() - 1;
-    rows.revision(&revisions[revision_index])?;
+    rows.last_revision_index = revisions_count - 1;
+    rows.revision(revision)?;
     Ok((rows.rows, rows.lines_count))
+}
+
+/// Estimated number of lines of `revision`, the revision `revision_index` among `revisions_count`
+/// displayed revisions (see [`Row::line_index`]), without building its rows: the removed and added
+/// lines between two unchanged lines are counted as if they were all paired.
+pub fn estimated_lines_count(
+    revision: &Revision,
+    revision_index: usize,
+    revisions_count: usize,
+) -> usize {
+    let body = match revision {
+        Revision::Commit(commit) => commit.body.as_str(),
+        Revision::Index(index) => index.body.as_str(),
+        Revision::WorkingDirectory(_) => "",
+    };
+    // A blank line, then the lines of the body.
+    let body_lines_count = if body.is_empty() {
+        0
+    } else {
+        1 + body.split_terminator('\n').count()
+    };
+    let files = displayed_files(revision);
+    let diff_lines_count = match revision {
+        Revision::Commit(commit) if commit.is_merge() => 0,
+        // A blank line, then `NO_CHANGES`.
+        _ if files.is_empty() => 2,
+        // By file, a blank line, its name and a rule, then its hunks, separated by blank lines.
+        _ => files
+            .iter()
+            .map(|file| {
+                3 + file.hunks.len().saturating_sub(1)
+                    + file
+                        .hunks
+                        .iter()
+                        .map(estimated_hunk_lines_count)
+                        .sum::<usize>()
+            })
+            .sum(),
+    };
+    let separators_count =
+        usize::from(revision_index > 0) + usize::from(revision_index + 1 == revisions_count);
+    // The header, and the blank line ending the revision.
+    separators_count + 1 + body_lines_count + diff_lines_count + 1
+}
+
+/// Estimated number of lines displaying `hunk`: the removed and added lines between two unchanged
+/// lines are counted as if they were all paired.
+fn estimated_hunk_lines_count(hunk: &Hunk) -> usize {
+    let (lines_count, removed_count, added_count) = hunk.lines.iter().fold(
+        (0, 0, 0),
+        |(lines_count, removed_count, added_count), line| match line.kind {
+            LineKind::Unchanged => (lines_count + removed_count.max(added_count) + 1, 0, 0),
+            LineKind::Removed => (lines_count, removed_count + 1, added_count),
+            LineKind::Added => (lines_count, removed_count, added_count + 1),
+        },
+    );
+    usize::from(missing_newline_kind(hunk).is_some()) + lines_count + removed_count.max(added_count)
 }
 
 /// What a sticky file name is built from (see [`sticky_file_name()`]).
@@ -2601,9 +2705,9 @@ pub struct StatusBar<'a> {
     /// Displayed after the mode, and a blank column. It is cropped, and its last column displays
     /// `…`, if it doesn't fit before a blank column and the percentage.
     pub content: Line<'static>,
-    /// Position of the cursor among the rows, in percent, displayed right-aligned on the last
+    /// Position of the cursor among the rows, displayed right-aligned on the last
     /// [`PERCENTAGE_WIDTH`] columns. Hidden if it doesn't fit after the mode and a blank column.
-    pub percentage: Option<usize>,
+    pub percentage: Option<Percentage>,
     pub theme: &'a Theme,
 }
 
@@ -2630,13 +2734,67 @@ impl Widget for StatusBar<'_> {
             .render(area, buf);
         if let Some(percentage) = percentage {
             let width = u16::try_from(PERCENTAGE_WIDTH).expect("PERCENTAGE_WIDTH fits in u16");
+            let text = match percentage {
+                Percentage::Exact(percent) => format!("{percent}%"),
+                Percentage::Estimated(percent) => format!("~{percent}%"),
+            };
             Span::styled(
-                format!("{:>PERCENTAGE_WIDTH$}", format!("{percentage}%")),
+                format!("{text:>PERCENTAGE_WIDTH$}"),
                 self.theme.status_bar_content,
             )
             .render(Rect { x: area.right() - width, width, ..area }, buf);
         }
     }
+}
+
+/// Position of the cursor among the rows, in percent, rounded down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Percentage {
+    Exact(usize),
+    /// Displayed after a `~`. Below 100: only the last row is at 100 %, where it is exact.
+    Estimated(usize),
+}
+
+/// Return the position of the row `cursor_row_index` among the `rows`, in percent rounded down:
+/// 100 on the last row. `None` if there are no rows.
+///
+/// Until the rows of all the revisions are built, it is estimated from the estimated numbers of
+/// lines of the revisions `lines_counts` (see [`estimated_lines_count()`]; the revisions missing
+/// at its end count as their average) and the line of the cursor row in its revision. It is exact
+/// on the last row.
+fn percentage(
+    rows: &DisplayedRows,
+    cursor_row_index: usize,
+    lines_counts: &[usize],
+) -> Option<Percentage> {
+    let cursor_row = rows.get(cursor_row_index)?;
+    let is_last_row = cursor_row_index + 1 == rows.len()
+        && cursor_row.revision_index + 1 == rows.revisions_count();
+    if is_last_row || rows.all_built() {
+        return cursor_percentage(cursor_row_index, rows.len()).map(Percentage::Exact);
+    }
+    let average_lines_count = lines_counts.iter().sum::<usize>() / lines_counts.len().max(1);
+    let estimated_lines_count = |revision_index: usize| {
+        lines_counts
+            .get(revision_index)
+            .copied()
+            .unwrap_or(average_lines_count)
+    };
+    let revision_index = cursor_row.revision_index;
+    let lines_count_before: usize = (0..revision_index).map(estimated_lines_count).sum();
+    let lines_count_from: usize = (revision_index..rows.revisions_count())
+        .map(estimated_lines_count)
+        .sum();
+    // The position in its revision is the fraction of its lines up to the cursor row.
+    let built_lines_count = rows
+        .revision_rows(revision_index)
+        .last()
+        .map_or(1, |row| row.line_index + 1);
+    let position = lines_count_before * built_lines_count
+        + (cursor_row.line_index + 1) * estimated_lines_count(revision_index);
+    let percent = position.saturating_mul(100)
+        / ((lines_count_before + lines_count_from) * built_lines_count).max(1);
+    Some(Percentage::Estimated(percent))
 }
 
 /// Return the position of the row `cursor_row_index` among `rows_count` rows, in percent rounded
@@ -2913,12 +3071,12 @@ pub fn header_row(rows: &DisplayedRows, revision_index: usize) -> Option<usize> 
 
 /// Row of the header of the revision `count` revisions after the one displayed by the row
 /// `row_index` of `rows`, or of the last revision if there are not enough of them. It is
-/// `row_index` if it belongs to the last revision.
+/// `row_index` if it belongs to the last revision, or if the rows of that revision are not built.
 ///
 /// The separator line between two revisions is the first line of the next revision: it belongs
 /// to the revision below it.
 pub fn next_revision(rows: &DisplayedRows, row_index: usize, count: usize) -> usize {
-    let last_revision_index = rows.last().map_or(0, |row| row.revision_index);
+    let last_revision_index = rows.revisions_count().saturating_sub(1);
     let revision = revision_index(rows, row_index);
     if revision >= last_revision_index {
         return row_index;
@@ -2961,6 +3119,18 @@ pub fn first_file_name_rows(rows: &DisplayedRows) -> impl Iterator<Item = usize>
         .map(|(row_index, _)| row_index)
 }
 
+/// Whether the row `row_index` of `rows` is the first row of the name of a file.
+pub fn starts_file_name(rows: &DisplayedRows, row_index: usize) -> bool {
+    let file_of = |row: &Row| (row.revision_index, row.file_index);
+    rows.get(row_index).is_some_and(|row| {
+        let previous_file = row_index
+            .checked_sub(1)
+            .and_then(|previous_index| rows.get(previous_index))
+            .map(file_of);
+        row.file_index.is_some() && previous_file != Some(file_of(row))
+    })
+}
+
 /// Row of the name (its first row) of the file `count` files after the row `row_index` of `rows`,
 /// counting the files of all the displayed revisions, or of the last file if there are not enough
 /// of them. It is `row_index` if no file name starts below it.
@@ -2989,7 +3159,8 @@ pub fn previous_file(rows: &DisplayedRows, row_index: usize, count: usize) -> us
 
 /// Draw `rows` (displaying `revisions`, their split rows having a left half `left_width` columns
 /// wide), with the status bar on the last line of the screen, and `error_modal` over them. The status bar displays the revision the cursor is on, or the number
-/// `pending_count` while there is one, then the position of the cursor in percent.
+/// `pending_count` while there is one, then the position of the cursor in percent, estimated
+/// with `lines_counts` until the rows of all the revisions are built (see [`percentage()`]).
 ///
 /// `viewport` is first scrolled, if needed, to display the cursor on the screen.
 /// `sticky_file_name_cache` must be used only with `revisions` and `theme`.
@@ -2998,6 +3169,7 @@ pub fn draw(
     frame: &mut Frame,
     revisions: &[Revision],
     rows: &DisplayedRows,
+    lines_counts: &[usize],
     viewport: &mut Viewport,
     left_width: u16,
     mode: Mode,
@@ -3033,7 +3205,7 @@ pub fn draw(
         StatusBar {
             mode,
             content,
-            percentage: cursor_percentage(viewport.cursor, rows.len()),
+            percentage: percentage(rows, viewport.cursor, lines_counts),
             theme,
         },
         status_bar,
@@ -3289,6 +3461,7 @@ mod tests {
                     frame,
                     &revisions,
                     &rows,
+                    /* lines_counts */ &[],
                     &mut viewport,
                     fifty_fifty_left_width(width),
                     Mode::Review,
@@ -4705,6 +4878,22 @@ mod tests {
         assert_eq!(lines_of(rows.range(2..2)), []);
         assert_eq!(rows.first_row_index(1), None);
         assert_eq!(rows.first_row_index(2), Some(2));
+    }
+
+    #[test]
+    fn built_block_is_the_built_revisions_around_a_revision_without_unbuilt_one_between() {
+        let rows = DisplayedRows::new(vec![
+            vec![row_of(0, 0)],
+            Vec::new(),
+            vec![row_of(2, 0)],
+            vec![row_of(3, 0)],
+            Vec::new(),
+        ]);
+        assert_eq!(rows.built_block(0), 0..1);
+        assert_eq!(rows.built_block(1), 1..1);
+        assert_eq!(rows.built_block(3), 2..4);
+        assert_eq!(rows.revision_start(1), 1);
+        assert_eq!(rows.revision_start(5), 3);
     }
 
     #[test]
@@ -6195,6 +6384,52 @@ mod tests {
     }
 
     #[test]
+    fn percentage_is_estimated_from_the_lines_until_the_rows_of_all_revisions_are_built() {
+        // The cursor is on the second of the 2 lines of the first revision, which is estimated to
+        // be 4 lines long: its 3rd estimated line out of 4 + 12.
+        let rows = DisplayedRows::new(vec![vec![row_of(0, 0), row_of(0, 1)], Vec::new()]);
+        assert_eq!(
+            percentage(
+                &rows,
+                /* cursor_row_index */ 1,
+                /* lines_counts */ &[4, 12]
+            ),
+            Some(Percentage::Estimated(25))
+        );
+        // The second revision, not loaded, counts as the average of the first one.
+        assert_eq!(
+            percentage(
+                &rows,
+                /* cursor_row_index */ 1,
+                /* lines_counts */ &[4]
+            ),
+            Some(Percentage::Estimated(50))
+        );
+    }
+
+    #[test]
+    fn percentage_is_exact_on_the_last_row_and_once_the_rows_of_all_revisions_are_built() {
+        let rows = DisplayedRows::new(vec![Vec::new(), vec![row_of(1, 0), row_of(1, 1)]]);
+        assert_eq!(
+            percentage(
+                &rows,
+                /* cursor_row_index */ 1,
+                /* lines_counts */ &[4, 12]
+            ),
+            Some(Percentage::Exact(100))
+        );
+        let rows = DisplayedRows::new(vec![vec![row_of(0, 0)], vec![row_of(1, 0), row_of(1, 1)]]);
+        assert_eq!(
+            percentage(
+                &rows,
+                /* cursor_row_index */ 0,
+                /* lines_counts */ &[4, 12]
+            ),
+            Some(Percentage::Exact(33))
+        );
+    }
+
+    #[test]
     fn no_percentage_without_rows() {
         assert_eq!(
             cursor_percentage(/* cursor_row_index */ 0, /* rows_count */ 0),
@@ -6211,7 +6446,7 @@ mod tests {
     }
 
     /// The status bar `width` columns wide displaying `content` and `percentage`.
-    fn render_status_bar(content: &str, percentage: Option<usize>, width: u16) -> String {
+    fn render_status_bar(content: &str, percentage: Option<Percentage>, width: u16) -> String {
         let area = Rect::new(/* x */ 0, /* y */ 0, width, /* height */ 1);
         let mut buf = Buffer::empty(area);
         StatusBar {
@@ -6226,7 +6461,13 @@ mod tests {
 
     #[test]
     fn percentage_is_right_aligned_on_the_last_4_columns() {
-        for (percentage, expected) in [(0, "  0%"), (42, " 42%"), (100, "100%")] {
+        for (percentage, expected) in [
+            (Percentage::Exact(0), "  0%"),
+            (Percentage::Exact(42), " 42%"),
+            (Percentage::Exact(100), "100%"),
+            (Percentage::Estimated(5), " ~5%"),
+            (Percentage::Estimated(42), "~42%"),
+        ] {
             let status_bar = render_status_bar("", Some(percentage), /* width */ 20);
             assert_eq!(status_bar, format!(" Review{}{expected}", " ".repeat(9)));
         }
@@ -6238,7 +6479,7 @@ mod tests {
         // percentage.
         let content = "abcdefghijklmnopqr";
         assert_eq!(
-            render_status_bar(content, Some(42), /* width */ 29),
+            render_status_bar(content, Some(Percentage::Exact(42)), /* width */ 29),
             " Review  abcdefghijklmn…  42%"
         );
     }
@@ -6247,11 +6488,11 @@ mod tests {
     fn percentage_is_hidden_if_it_does_not_fit_after_the_mode_and_a_blank_column() {
         // The narrowest status bar with the percentage, then one column narrower.
         assert_eq!(
-            render_status_bar("abc", Some(42), /* width */ 13),
+            render_status_bar("abc", Some(Percentage::Exact(42)), /* width */ 13),
             " Review   42%"
         );
         assert_eq!(
-            render_status_bar("abc", Some(42), /* width */ 12),
+            render_status_bar("abc", Some(Percentage::Exact(42)), /* width */ 12),
             " Review  abc"
         );
     }
@@ -7446,8 +7687,9 @@ mod tests {
             // The colors change the rows.
             assert_ne!(rows, all_rows(Some(&colors)));
             let (revision_rows, _) = super::revision_rows(
-                &revisions,
+                &revisions[revision_index],
                 revision_index,
+                revisions.len(),
                 &pairs_cache,
                 /* width */ 80,
                 fifty_fifty_left_width(80),

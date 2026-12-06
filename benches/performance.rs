@@ -205,6 +205,7 @@ fn draw(revisions: &[Revision], rows: &DisplayedRows, left_width: u16, screen: S
                 frame,
                 revisions,
                 rows,
+                /* lines_counts */ &[],
                 &mut Viewport::default(),
                 left_width,
                 Mode::Review,
