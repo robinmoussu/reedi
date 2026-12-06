@@ -396,20 +396,20 @@ pub fn run(
             &mut sent_keys,
             &mut pending_events,
         )?;
-        let (revisions, pairs_cache, lines_counts, received_rows) = match received {
+        let (revisions, pairs_cache, lines_counts, min_half_width, received_rows) = match received {
             Received::All {
                 revisions,
                 pairs_cache,
                 lines_counts,
+                min_half_width,
                 rows,
-            } => (revisions, pairs_cache, lines_counts, rows),
+            } => (revisions, pairs_cache, lines_counts, min_half_width, rows),
             Received::Quit { first_full_screen } => {
                 timing.first_full_screen = first_full_screen.map(|drawn| drawn - start);
                 return Ok(quit(timing));
             }
         };
         let revisions = &revisions;
-        let min_half_width = view::min_half_width(revisions);
         let widths_of = |screen: Size, ratio: SplitRatio| Widths {
             width: screen.width,
             left_width: ratio.left_width(screen.width, min_half_width),
@@ -979,12 +979,14 @@ struct ReceivedRows {
 /// What [`receive_revisions()`] ends with.
 enum Received {
     /// All the revisions, with the pairs computed to draw the first screen, the estimated number of
-    /// lines of each revision (see [`view::estimated_lines_count()`]), and the last rows built
+    /// lines of each revision (see [`view::estimated_lines_count()`]), the narrowest half of a
+    /// split row displaying all of them (see [`view::min_half_width()`]), and the last rows built
     /// (those of the first screen if it was drawn).
     All {
         revisions: Vec<Revision>,
         pairs_cache: PairsCache,
         lines_counts: Vec<usize>,
+        min_half_width: u16,
         rows: Option<ReceivedRows>,
     },
     /// Quitting is pressed once the first screen, drawn when it was, is drawn.
@@ -1008,6 +1010,8 @@ fn receive_revisions(
     let mut revisions = Vec::with_capacity(revisions_count);
     let mut pairs_cache = PairsCache::default();
     let mut lines_counts = Vec::with_capacity(revisions_count);
+    // Measured while the next revisions are loaded, instead of once they all are.
+    let mut min_half_width = 0;
     let mut received_rows: Option<ReceivedRows> = None;
     for revision in stream {
         let revision = revision.map_err(io::Error::other)?;
@@ -1017,6 +1021,7 @@ fn receive_revisions(
             revisions.len(),
             revisions_count,
         ));
+        min_half_width = min_half_width.max(view::min_half_width(&revision));
         revisions.push(revision);
         if let Some(drawn) = received_rows.as_ref().and_then(|received| received.drawn) {
             if quit_pressed(sent_keys, pending_events)? {
@@ -1028,7 +1033,7 @@ fn receive_revisions(
         let height = usize::from(screen.height.saturating_sub(view::STATUS_BAR_HEIGHT));
         let widths = Widths {
             width: screen.width,
-            left_width: ratio.left_width(screen.width, view::min_half_width(&revisions)),
+            left_width: ratio.left_width(screen.width, min_half_width),
         };
         // The rows built for other widths are built again.
         let received = match &mut received_rows {
@@ -1093,6 +1098,7 @@ fn receive_revisions(
         revisions,
         pairs_cache,
         lines_counts,
+        min_half_width,
         rows: received_rows,
     })
 }

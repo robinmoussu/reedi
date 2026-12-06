@@ -172,7 +172,12 @@ fn load_revisions() -> Vec<Revision> {
 
 /// Width of the left half of the split rows on a screen `width` columns wide, as at startup.
 fn left_width(revisions: &[Revision], width: u16) -> u16 {
-    SplitRatio::default().left_width(width, view::min_half_width(revisions))
+    let min_half_width = revisions
+        .iter()
+        .map(view::min_half_width)
+        .max()
+        .unwrap_or(0);
+    SplitRatio::default().left_width(width, min_half_width)
 }
 
 /// The rows of `revisions`, with the pairs of `pairs_cache`.

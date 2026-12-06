@@ -1031,11 +1031,10 @@ fn text_width(width: usize, number_width: usize) -> usize {
     width.saturating_sub(number_width + HALF_FRAME_WIDTH)
 }
 
-/// The narrowest half of a split row in which every hunk of `revisions` can be displayed.
-pub fn min_half_width(revisions: &[Revision]) -> u16 {
-    let min_width = revisions
+/// The narrowest half of a split row in which every hunk of `revision` can be displayed.
+pub fn min_half_width(revision: &Revision) -> u16 {
+    let min_width = displayed_files(revision)
         .iter()
-        .flat_map(displayed_files)
         .flat_map(|file| {
             let final_cr = final_cr(file);
             file.hunks.iter().map(move |hunk| {
@@ -6828,7 +6827,7 @@ mod tests {
         // `日` is 2 columns wide, and the line numbers are 1 column wide.
         let commit = commit_with_hunk(hunk("日本", "a"));
         assert_eq!(
-            min_half_width(&[Revision::Commit(commit)]),
+            min_half_width(&Revision::Commit(commit)),
             1 + u16::try_from(HALF_FRAME_WIDTH).unwrap() + 2
         );
     }
@@ -6837,7 +6836,7 @@ mod tests {
     fn min_half_width_ignores_the_files_of_merge_commits() {
         let mut commit = commit_with_hunk(hunk("日本", "a"));
         commit.parent_ids = vec![ObjectId::null(gix::hash::Kind::Sha1); 2];
-        assert_eq!(min_half_width(&[Revision::Commit(commit)]), 0);
+        assert_eq!(min_half_width(&Revision::Commit(commit)), 0);
     }
 
     /// A commit of `files`, for the tests of the sticky file name.
