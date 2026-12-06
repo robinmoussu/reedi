@@ -9,6 +9,7 @@ use std::panic;
 use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -63,7 +64,9 @@ use crate::settings::MAX_PAIRING_DISTANCE;
 use crate::settings::TAB_WIDTH;
 use crate::state::Warning;
 use crate::syntax::FileColors;
-use crate::syntax::RevisionsColors;
+use crate::syntax::IgnoredLens;
+use crate::syntax::RevisionSyntax;
+use crate::syntax::RevisionsSyntax;
 use crate::syntax::Version;
 use crate::theme::LineMarkers;
 use crate::theme::MoveStyle;
@@ -1364,10 +1367,12 @@ struct Rows<'a> {
     /// The pairs and the moved lines of the revision being added, if they are kept in
     /// [`Self::pairs_cache`].
     layout: Option<&'a RevisionLayout>,
-    /// The syntax colors of the revisions, if they have some.
-    colors: Option<&'a RevisionsColors>,
-    /// The syntax colors of [`Self::files`], if they are computed.
-    files_colors: Option<Arc<[FileColors]>>,
+    /// The syntax of the revisions, if it is computed.
+    syntax: Option<&'a RevisionsSyntax>,
+    /// The syntax of [`Self::files`], if it is computed.
+    revision_syntax: Option<Arc<RevisionSyntax>>,
+    /// The moved lines of [`Self::files`], once they are known.
+    moves: Option<Arc<RevisionMoves>>,
 }
 
 impl<'a> Rows<'a> {
@@ -1392,8 +1397,9 @@ impl<'a> Rows<'a> {
             pairs_cache: None,
             files: &[],
             layout: None,
-            colors: None,
-            files_colors: None,
+            syntax: None,
+            revision_syntax: None,
+            moves: None,
         }
     }
 
@@ -1450,15 +1456,18 @@ impl<'a> Rows<'a> {
         let file_index = self
             .file_index
             .map(|file_index| usize::try_from(file_index.get()).expect("u32 fits in usize"));
-        let files_colors = self.files_colors.clone();
-        let files_colors = files_colors.as_deref().unwrap_or_default();
+        let revision_syntax = self.revision_syntax.clone();
+        let files_colors = revision_syntax
+            .as_deref()
+            .map_or(&[][..], |revision_syntax| revision_syntax.colors.as_slice());
+        let revision_moves = self.moves.clone();
         let (pairs, emphasis, moves, colors) = match (self.layout, file_index) {
             (Some(layout), Some(file_index)) => (
                 layout.pairs[file_index][hunk_index].clone(),
                 Cow::Borrowed(layout.emphasis[file_index][hunk_index].as_slice()),
-                Some(HunkMoves {
-                    moves: &layout.moves,
-                    emphasis: &layout.moves_emphasis,
+                revision_moves.as_deref().map(|revision_moves| HunkMoves {
+                    moves: &revision_moves.moves,
+                    emphasis: &revision_moves.emphasis,
                     line_numbers: &layout.line_numbers,
                     colors: files_colors,
                     files: self.files,
@@ -1726,7 +1735,17 @@ impl<'a> Rows<'a> {
         self.layout = self
             .pairs_cache
             .map(|cache| cache.0[revision_index].get_or_init(|| RevisionLayout::new(files)));
-        self.files_colors = self.colors.and_then(|colors| colors.get(revision_index));
+        self.revision_syntax = self.syntax.and_then(|syntax| syntax.get(revision_index));
+        let ignored_lens = self
+            .revision_syntax
+            .as_ref()
+            .and_then(|revision_syntax| revision_syntax.ignored_lens.as_ref());
+        self.moves = match (self.layout, self.syntax) {
+            // Without syntax, no file has a grammar: the moved lines are known at once.
+            (Some(layout), None) => Some(layout.moves(files, /* ignored_lens */ None)),
+            (Some(layout), Some(_)) => ignored_lens.map(|lens| layout.moves(files, Some(lens))),
+            (None, _) => None,
+        };
         if files.is_empty() {
             self.blank();
             self.text(
@@ -1826,8 +1845,8 @@ struct RevisionLayout {
     /// The emphasized byte ranges of each line, by file, hunk and line (see
     /// [`hunk_emphasis()`]).
     emphasis: Vec<Vec<Vec<Vec<Range<usize>>>>>,
-    moves: Moves,
-    moves_emphasis: MovesEmphasis,
+    /// The moved lines last computed (see [`Self::moves()`]).
+    moves: Mutex<Option<KeptMoves>>,
     /// The line numbers of each hunk, by file and by hunk (see [`Hunk::line_numbers()`]), computed
     /// at their first use.
     line_numbers: Vec<Vec<OnceLock<Vec<LineNumbers>>>>,
@@ -1855,22 +1874,6 @@ impl RevisionLayout {
                     .collect()
             })
             .collect();
-        let ignored_lens: Vec<Vec<Vec<usize>>> = files
-            .iter()
-            .map(|file| {
-                file.hunks
-                    .iter()
-                    .map(|hunk| {
-                        hunk.lines
-                            .iter()
-                            .map(|line| moves::doc_prefix_len(&line.text))
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
-        let moves = moves::moves(files, &pairs, &ignored_lens, MAX_MOVE_DISTANCE, TAB_WIDTH);
-        let moves_emphasis = MovesEmphasis::new(files, &moves);
         let line_numbers = files
             .iter()
             .map(|file| file.hunks.iter().map(|_| OnceLock::new()).collect())
@@ -1878,11 +1881,55 @@ impl RevisionLayout {
         Self {
             pairs,
             emphasis,
-            moves,
-            moves_emphasis,
+            moves: Mutex::new(None),
             line_numbers,
         }
     }
+
+    /// The moved lines of `files`, the files of the revision, whose lines start with the ignored
+    /// starts `ignored_lens`, if any (see [`moves::moves()`]). They are kept until they are asked
+    /// for with other ignored starts.
+    fn moves(
+        &self,
+        files: &[FileDiff],
+        ignored_lens: Option<&Arc<IgnoredLens>>,
+    ) -> Arc<RevisionMoves> {
+        let mut kept = self
+            .moves
+            .lock()
+            .expect("no thread panics while holding the lock");
+        if let Some(kept) = &*kept
+            && kept.ignored_lens.as_ref().map(Arc::as_ptr) == ignored_lens.map(Arc::as_ptr)
+        {
+            return Arc::clone(&kept.moves);
+        }
+        let moves = moves::moves(
+            files,
+            &self.pairs,
+            ignored_lens.map_or(&[][..], |lens| lens.as_slice()),
+            MAX_MOVE_DISTANCE,
+            TAB_WIDTH,
+        );
+        let emphasis = MovesEmphasis::new(files, &moves);
+        let revision_moves = Arc::new(RevisionMoves { moves, emphasis });
+        *kept = Some(KeptMoves {
+            ignored_lens: ignored_lens.cloned(),
+            moves: Arc::clone(&revision_moves),
+        });
+        revision_moves
+    }
+}
+
+/// The moved lines of a revision, with the ignored starts of the lines they are computed with.
+struct KeptMoves {
+    ignored_lens: Option<Arc<IgnoredLens>>,
+    moves: Arc<RevisionMoves>,
+}
+
+/// The moved lines of a revision, with their emphasis.
+struct RevisionMoves {
+    moves: Moves,
+    emphasis: MovesEmphasis,
 }
 
 /// The emphasized byte ranges of the moved lines of a revision, and of their copies.
@@ -2397,7 +2444,7 @@ pub fn rows(
     width: u16,
     left_width: u16,
     theme: &Theme,
-    colors: Option<&RevisionsColors>,
+    syntax: Option<&RevisionsSyntax>,
     dates: &DateDisplay,
     cancellation: &AtomicBool,
 ) -> Result<DisplayedRows, RowsError> {
@@ -2416,7 +2463,7 @@ pub fn rows(
                 width,
                 left_width,
                 theme,
-                colors,
+                syntax,
                 dates,
                 cancellation,
             );
@@ -2457,13 +2504,13 @@ pub fn revision_rows(
     width: u16,
     left_width: u16,
     theme: &Theme,
-    colors: Option<&RevisionsColors>,
+    syntax: Option<&RevisionsSyntax>,
     dates: &DateDisplay,
     cancellation: &AtomicBool,
 ) -> Result<(Vec<Row>, usize), RowsError> {
     let mut rows = Rows::new(width, left_width, theme, dates, cancellation);
     rows.pairs_cache = Some(pairs_cache);
-    rows.colors = colors;
+    rows.syntax = syntax;
     rows.revision_index = revision_index;
     rows.last_revision_index = revisions_count - 1;
     rows.revision(revision)?;
@@ -3273,7 +3320,7 @@ mod tests {
             width,
             fifty_fifty_left_width(width),
             theme,
-            /* colors */ None,
+            /* syntax */ None,
             &DateDisplay::for_snapshots(),
             &NOT_CANCELLED,
         )
@@ -3463,7 +3510,7 @@ mod tests {
             width,
             fifty_fifty_left_width(width),
             theme,
-            /* colors */ None,
+            /* syntax */ None,
             &DateDisplay::for_snapshots(),
             &NOT_CANCELLED,
         )
@@ -6745,7 +6792,7 @@ mod tests {
             /* width */ 1,
             /* left_width */ 1,
             &Theme::monochrome(),
-            /* colors */ None,
+            /* syntax */ None,
             &DateDisplay::for_snapshots(),
             &NOT_CANCELLED,
         );
@@ -6765,7 +6812,7 @@ mod tests {
             /* width */ 110,
             /* left_width */ 55,
             &Theme::monochrome(),
-            /* colors */ None,
+            /* syntax */ None,
             &DateDisplay::for_snapshots(),
             &cancellation,
         );
@@ -7358,11 +7405,12 @@ mod tests {
     fn hunk_moves<'a>(
         commit: &'a Commit,
         layout: &'a RevisionLayout,
+        revision_moves: &'a RevisionMoves,
         file_index: usize,
     ) -> HunkMoves<'a> {
         HunkMoves {
-            moves: &layout.moves,
-            emphasis: &layout.moves_emphasis,
+            moves: &revision_moves.moves,
+            emphasis: &revision_moves.emphasis,
             line_numbers: &layout.line_numbers,
             colors: &[],
             files: &commit.files,
@@ -7400,7 +7448,8 @@ mod tests {
             ),
         ]);
         let layout = RevisionLayout::new(&commit.files);
-        let moves = hunk_moves(&commit, &layout, /* file_index */ 0);
+        let revision_moves = layout.moves(&commit.files, /* ignored_lens */ None);
+        let moves = hunk_moves(&commit, &layout, &revision_moves, /* file_index */ 0);
         assert_eq!(moves.matches(/* line_index */ 1).unwrap().len(), 2);
         let emphasized = moves.emphasis(/* line_index */ 1);
         assert_eq!(
@@ -7462,7 +7511,8 @@ mod tests {
             ),
         ]);
         let layout = RevisionLayout::new(&commit.files);
-        let moves = hunk_moves(&commit, &layout, /* file_index */ 0);
+        let revision_moves = layout.moves(&commit.files, /* ignored_lens */ None);
+        let moves = hunk_moves(&commit, &layout, &revision_moves, /* file_index */ 0);
         let found = moves.matches(/* line_index */ 1).unwrap();
         let emphasized = moves.copy_emphasis(/* line_index */ 1, found[0]);
         assert_eq!(range_texts(&copy, emphasized), ["    ", "settings"]);
@@ -7486,18 +7536,25 @@ mod tests {
         vec![(0..3, color)]
     }
 
-    /// The syntax colors of `files_colors`, those of the files of a single revision.
-    fn revision_colors(files_colors: Vec<FileColors>) -> RevisionsColors {
-        let colors = RevisionsColors::new(1);
-        colors.set(0, files_colors.into());
-        colors
+    /// The syntax of a single revision whose files have the syntax colors `files_colors`, and no
+    /// ignored start of line.
+    fn syntax_with_colors(files_colors: Vec<FileColors>) -> RevisionsSyntax {
+        let syntax = RevisionsSyntax::new(1);
+        syntax.set(
+            0,
+            Arc::new(RevisionSyntax {
+                colors: files_colors,
+                ignored_lens: Some(Arc::default()),
+            }),
+        );
+        syntax
     }
 
-    /// The split rows of the hunks of `commit`, with its syntax `colors` and `theme`, on a screen
-    /// `width` columns wide.
+    /// The split rows of the hunks of `commit`, with its `syntax` and `theme`, on a screen `width`
+    /// columns wide.
     fn colored_hunk_rows(
         commit: &Commit,
-        colors: &RevisionsColors,
+        syntax: &RevisionsSyntax,
         width: u16,
         theme: &Theme,
     ) -> Vec<Row> {
@@ -7508,7 +7565,7 @@ mod tests {
             width,
             fifty_fifty_left_width(width),
             theme,
-            Some(colors),
+            Some(syntax),
             &DateDisplay::for_snapshots(),
             &NOT_CANCELLED,
         )
@@ -7534,8 +7591,8 @@ mod tests {
 
     /// The syntax colors of [`commit_of_a_modified_line()`]: the first word of its unchanged line
     /// is blue, of its removed line magenta, of its added line yellow.
-    fn colors_of_a_modified_line() -> RevisionsColors {
-        revision_colors(vec![FileColors {
+    fn colors_of_a_modified_line() -> RevisionsSyntax {
+        syntax_with_colors(vec![FileColors {
             before: vec![
                 first_word_colored(Color::Blue),
                 first_word_colored(Color::Magenta),
@@ -7635,7 +7692,7 @@ mod tests {
             ("a.rs", &[(LineKind::Removed, MOVED_LINE)]),
             ("b.rs", &[(LineKind::Added, MOVED_LINE)]),
         ]);
-        let colors = revision_colors(vec![
+        let colors = syntax_with_colors(vec![
             FileColors {
                 before: vec![first_word_colored(Color::Blue)],
                 after: Vec::new(),
@@ -7675,28 +7732,30 @@ mod tests {
         let pairs_cache = PairsCache::new(&revisions);
         let theme = Theme::dark();
         let dates = DateDisplay::for_snapshots();
-        let all_rows = |colors: Option<&RevisionsColors>| {
+        let all_rows = |syntax: Option<&RevisionsSyntax>| {
             rows(
                 &revisions,
                 &pairs_cache,
                 /* width */ 80,
                 fifty_fifty_left_width(80),
                 &theme,
-                colors,
+                syntax,
                 &dates,
                 &NOT_CANCELLED,
             )
             .unwrap()
         };
         for revision_index in [1, 2] {
-            let colors = RevisionsColors::new(revisions.len());
+            let colors = RevisionsSyntax::new(revisions.len());
             colors.set(
                 revision_index,
-                vec![FileColors {
-                    before: vec![first_word_colored(Color::Blue); 2],
-                    after: vec![first_word_colored(Color::Yellow); 2],
-                }]
-                .into(),
+                Arc::new(RevisionSyntax {
+                    colors: vec![FileColors {
+                        before: vec![first_word_colored(Color::Blue); 2],
+                        after: vec![first_word_colored(Color::Yellow); 2],
+                    }],
+                    ignored_lens: Some(Arc::default()),
+                }),
             );
             let mut rows = all_rows(None);
             // The colors change the rows.
@@ -7968,6 +8027,25 @@ mod tests {
     /// without their trailing spaces, separated by ` ┃ `.
     fn moved_lines_rows(paths: &[&str]) -> Vec<String> {
         let commit = fake::moved_lines();
+        let syntax = RevisionsSyntax::new(1);
+        syntax.set(
+            0,
+            Arc::new(RevisionSyntax {
+                colors: vec![FileColors::default(); commit.files.len()],
+                ignored_lens: Some(Arc::new(doc_ignored_lens(&commit.files))),
+            }),
+        );
+        moved_lines_rows_with(&commit, paths, &syntax)
+    }
+
+    /// The rows of the files `paths` of `commit`, displayed with `syntax`, like
+    /// [`moved_lines_rows()`].
+    fn moved_lines_rows_with(
+        commit: &Commit,
+        paths: &[&str],
+        syntax: &RevisionsSyntax,
+    ) -> Vec<String> {
+        let revisions = revisions_of(std::slice::from_ref(commit));
         let file_indexes: Vec<_> = paths
             .iter()
             .map(|path| {
@@ -7979,10 +8057,15 @@ mod tests {
                 NonMaxU32::new(u32::try_from(file_index).unwrap())
             })
             .collect();
-        fifty_fifty_rows(
-            &revisions_of(std::slice::from_ref(&commit)),
+        rows(
+            &revisions,
+            &PairsCache::new(&revisions),
             /* width */ 240,
+            fifty_fifty_left_width(240),
             &Theme::monochrome(),
+            Some(syntax),
+            &DateDisplay::for_snapshots(),
+            &NOT_CANCELLED,
         )
         .unwrap()
         .iter()
@@ -7996,6 +8079,44 @@ mod tests {
             _ => None,
         })
         .collect()
+    }
+
+    /// The ignored starts of the lines of `files` that tree-sitter gives for their doc comments
+    /// (`///`) and doctests (`>>>`, `...`), the only comments and strings starting the moved lines
+    /// of [`fake::moved_lines()`].
+    fn doc_ignored_lens(files: &[FileDiff]) -> IgnoredLens {
+        files
+            .iter()
+            .map(|file| {
+                file.hunks
+                    .iter()
+                    .map(|hunk| {
+                        hunk.lines
+                            .iter()
+                            .map(|line| {
+                                let rest = line.text.trim_start();
+                                let indentation_len = line.text.len() - rest.len();
+                                ["///", ">>>", "..."]
+                                    .iter()
+                                    .find(|prefix| rest.starts_with(*prefix))
+                                    .map_or(0, |prefix| indentation_len + prefix.len())
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moved_lines_are_displayed_once_the_syntax_of_their_revision_is_computed() {
+        let commit = fake::moved_lines();
+        let paths = ["src/duration.rs", "tests/duration.rs"];
+        let is_moved = |row: &String| row.contains("│<") || row.contains("│>");
+        let not_computed = RevisionsSyntax::new(1);
+        let rows = moved_lines_rows_with(&commit, &paths, &not_computed);
+        assert!(!rows.iter().any(is_moved), "{rows:#?}");
+        assert!(moved_lines_rows(&paths).iter().any(is_moved));
     }
 
     /// Assert that `rows` are one of `renderings`.

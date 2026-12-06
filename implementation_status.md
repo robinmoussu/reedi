@@ -727,9 +727,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
    file); unreachable network silent
  - [x] user themes and queries like helix
 
- - [ ] move detection: tree-sitter gives the ignored prefixes (comment punctuation, `>>>`/`...` in
+ - [x] move detection: tree-sitter gives the ignored prefixes (comment punctuation, `>>>`/`...` in
    strings); the hardcoded list is removed
- - [ ] moved lines appear once the files of their revision are parsed (monochrome too); `-`/`+`
+ - [-] moved lines appear once the files of their revision are parsed (monochrome too); `-`/`+`
    until then
  - [x] a missing compiler is warned about at startup (`Grammars cannot be built: no C/C++ compiler`)
 

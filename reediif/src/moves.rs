@@ -20,10 +20,6 @@ use crate::pairing::tokens_distance;
 /// like git.
 pub const MIN_BLOCK_ALPHANUMERICS_COUNT: usize = 20;
 
-/// The prefixes of doc comment and doctest lines (see [`doc_prefix_len()`]). The longest ones
-/// first, since a prefix can start with another one.
-const DOC_PREFIXES: [&str; 5] = ["///", "//!", ">>>", "...", "#"];
-
 /// The largest number of removed lines, and of added lines, a text or a word can be found in to be
 /// rare: identical lines whose text is more frequent don't make their neighbors considered, and a
 /// more frequent word doesn't make the lines of different files containing it compared.
@@ -61,8 +57,8 @@ impl Moves {
 ///
 /// A removed line and an added line that aren't displayed side by side are compared ignoring the
 /// whitespace at both ends of each one, and the start of each line given by `ignored_lens` (by
-/// file, hunk and line, its length in bytes), like the prefix of a doc comment, so that a block
-/// moved from documentation to code (or back) is matched. They are similar
+/// file, hunk and line, its length in bytes; none for the lines missing from it), like the prefix
+/// of a doc comment, so that a block moved from documentation to code (or back) is matched. They are similar
 /// if they are at most `max_distance` apart (see [`crate::pairing::pairs()`]), and matched if:
 /// - they are identical, and their text is rare (see [`MAX_RARE_LINES_COUNT`]),
 /// - or they are similar and in the same file (identical lines with a frequent text excepted),
@@ -519,23 +515,12 @@ impl Candidates {
     }
 }
 
-/// Length, in bytes, of the start of `text` up to the end of the prefix of a doc comment or doctest
-/// line (`///`, `//!`, `#`, `>>>`, `...`) it starts with after its indentation, if any (0
-/// otherwise).
-pub fn doc_prefix_len(text: &str) -> usize {
-    let indentation_len = text.len() - text.trim_start().len();
-    DOC_PREFIXES
-        .iter()
-        .find(|prefix| text[indentation_len..].starts_with(*prefix))
-        .map_or(0, |prefix| indentation_len + prefix.len())
-}
-
 /// The lines of a revision, with the start of each one ignored when they are compared (see
 /// [`moves()`]).
 #[derive(Clone, Copy)]
 struct RevisionLines<'a> {
     files: &'a [FileDiff],
-    /// By file, hunk and line, the length of its ignored start, in bytes.
+    /// By file, hunk and line, the length of its ignored start, in bytes (0 if it is missing).
     ignored_lens: &'a [Vec<Vec<usize>>],
 }
 
@@ -543,7 +528,13 @@ impl<'a> RevisionLines<'a> {
     /// `line` as moved lines are compared: without its ignored start, nor the whitespace at both
     /// ends of the rest.
     fn compared(self, line: LineId) -> &'a str {
-        let ignored_len = self.ignored_lens[line.file_index][line.hunk_index][line.line_index];
+        let ignored_len = self
+            .ignored_lens
+            .get(line.file_index)
+            .and_then(|hunks| hunks.get(line.hunk_index))
+            .and_then(|lines| lines.get(line.line_index))
+            .copied()
+            .unwrap_or(0);
         text(self.files, line)
             .get(ignored_len..)
             .unwrap_or_default()
@@ -813,11 +804,14 @@ mod tests {
         assert_eq!(matched(&moves, 2, 0), [id(3, 0)]);
     }
 
-    #[test]
-    fn doc_prefixes_are_found_only_at_the_start_of_a_line() {
-        assert_eq!(doc_prefix_len("  /// let a = 1;  "), 5);
-        assert_eq!(doc_prefix_len("#[test]"), 1);
-        assert_eq!(doc_prefix_len("let a = 1; // ///"), 0);
+    /// Length of the start of `text` up to the end of the doc comment (`///`) or doctest (`>>>`)
+    /// prefix starting it after its indentation, if any, as the ignored start of the line.
+    fn doc_prefix_len(text: &str) -> usize {
+        let rest = text.trim_start();
+        ["///", ">>>"]
+            .iter()
+            .find(|prefix| rest.starts_with(*prefix))
+            .map_or(0, |prefix| text.len() - rest.len() + prefix.len())
     }
 
     #[test]

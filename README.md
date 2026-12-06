@@ -517,8 +517,9 @@ Word-level diff:
   8 spaces emphasizes 4 spaces)
 
 Moved lines:
-- leading and trailing whitespace, and the prefix of a doc comment or doctest line (`///`, `//!`,
-  `#`, `>>>`, `...`), are ignored when computing move (but are still displayed as word-level diff)
+- leading and trailing whitespace, comment punctuation and doctest prefixes (found by tree-sitter)
+  are ignored when computing move (but are still displayed as word-level diff)
+- Moved lines appear once their revision is parsed
 - Is a best effort, it is always possible that if a line is moved (with or without modifications
   inside the line itself), that the old line will be shown as removed and the new as added
 - Moved lines are tracked across files within a single revision

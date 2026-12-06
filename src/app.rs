@@ -59,8 +59,11 @@ use crate::state::Warning;
 use crate::syntax;
 use crate::syntax::BuildEvent;
 use crate::syntax::FileColors;
+use crate::syntax::FileSyntax;
 use crate::syntax::Highlighting;
-use crate::syntax::RevisionsColors;
+use crate::syntax::IgnoredLens;
+use crate::syntax::RevisionSyntax;
+use crate::syntax::RevisionsSyntax;
 use crate::syntax::SyntaxSettings;
 use crate::theme::Theme;
 use crate::view;
@@ -427,11 +430,17 @@ pub fn run(
         // The rows wrapped for the widths of the screen, while they differ from those of the
         // displayed rows, until the rows displayed on the screen are built.
         let mut rewrapped: Option<WrappedRows> = None;
-        let colors = settings
-            .syntax
+        let highlighting = settings.syntax.as_ref().and_then(|syntax_settings| {
+            let highlighting = Highlighting::new(
+                syntax_settings.runtime.clone(),
+                syntax_settings.theme.clone(),
+            )?;
+            Some((syntax_settings, highlighting))
+        });
+        let syntax = highlighting
             .as_ref()
-            .map(|_| RevisionsColors::new(revisions.len()));
-        // Whether the rows of each revision are being built with its syntax colors.
+            .map(|_| RevisionsSyntax::new(revisions.len()));
+        // Whether the rows of each revision are being built with its syntax.
         let mut pending_rows = vec![false; revisions.len()];
         let mut state = state::read();
         // The warnings waiting for the displayed modal to be closed.
@@ -445,10 +454,15 @@ pub fn run(
             };
             // Builds the missing rows of the displayed or rewrapped rows.
             let mut rows_job: Option<RowsJob> = None;
-            let mut colorizer = match (&settings.syntax, &colors) {
-                (Some(syntax), Some(colors)) => {
-                    Colorizer::start(scope, rows_inputs, syntax, colors, &state)
-                }
+            let mut colorizer = match (highlighting, &syntax) {
+                (Some((syntax_settings, highlighting)), Some(syntax)) => Some(Colorizer::start(
+                    scope,
+                    rows_inputs,
+                    syntax_settings,
+                    highlighting,
+                    syntax,
+                    &state,
+                )),
                 _ => None,
             };
             loop {
@@ -483,7 +497,7 @@ pub fn run(
                     rows_job = Some(RowsJob::spawn(
                         scope,
                         rows_inputs,
-                        colors.as_ref(),
+                        syntax.as_ref(),
                         &job_rows.rows,
                         job_rows.widths,
                         focus_index,
@@ -507,7 +521,7 @@ pub fn run(
                             rows_changed |= displayed.build(
                                 built.revision_index,
                                 revision_rows,
-                                built.colors,
+                                built.syntax,
                                 &mut viewport,
                             );
                         } else if let Some(rewrapped) = &mut rewrapped
@@ -516,7 +530,7 @@ pub fn run(
                             rewrapped.build(
                                 built.revision_index,
                                 revision_rows,
-                                built.colors,
+                                built.syntax,
                                 &mut Viewport::default(),
                             );
                         }
@@ -541,7 +555,7 @@ pub fn run(
                         mouse.drag_anchor,
                     );
                     displayed.widths = new_rows.widths;
-                    displayed.colors = new_rows.colors;
+                    displayed.syntax = new_rows.syntax;
                     rows_changed = true;
                 }
                 if rewrapped.is_none() {
@@ -573,7 +587,7 @@ pub fn run(
                             rows_changed |= displayed.build(
                                 built.revision_index,
                                 revision_rows,
-                                built.colors,
+                                built.syntax,
                                 &mut viewport,
                             );
                         }
@@ -591,7 +605,7 @@ pub fn run(
                         /* above_count */ 0,
                         /* below_count */ height,
                         &mut viewport,
-                        &RowsBuilder::new(rows_inputs, colors.as_ref(), rows_job.as_ref()),
+                        &RowsBuilder::new(rows_inputs, syntax.as_ref(), rows_job.as_ref()),
                     )
                     .map_err(io::Error::other)?;
                 let rows = &displayed.rows;
@@ -614,7 +628,7 @@ pub fn run(
                 }
                 // The rows displayed on the screen, then those of the screens above and below, are
                 // built again with the syntax colors of their revisions.
-                if let (Some(colorizer), Some(colors)) = (&colorizer, &colors)
+                if let (Some(colorizer), Some(syntax)) = (&colorizer, &syntax)
                     && rewrapped.is_none()
                 {
                     colorizer.set_widths(displayed.widths);
@@ -626,9 +640,9 @@ pub fn run(
                     for revision_index in displayed_revision_indexes.clone().chain(around) {
                         if !pending_rows[revision_index]
                             && rows.is_built(revision_index)
-                            && needs_colored_rows(
-                                colors.get(revision_index),
-                                &displayed.colors[revision_index],
+                            && needs_rows_with_syntax(
+                                syntax.get(revision_index),
+                                &displayed.syntax[revision_index],
                             )
                         {
                             colorizer.request_rows(revision_index);
@@ -680,12 +694,12 @@ pub fn run(
                     }
                     if timing.first_colored_screen.is_none()
                         && complete
-                        && colors.as_ref().is_none_or(|colors| {
+                        && syntax.as_ref().is_none_or(|syntax| {
                             displayed_revision_indexes.clone().all(|revision_index| {
-                                colors.get(revision_index).is_some_and(|revision_colors| {
-                                    !needs_colored_rows(
-                                        Some(revision_colors),
-                                        &displayed.colors[revision_index],
+                                syntax.get(revision_index).is_some_and(|revision_syntax| {
+                                    !needs_rows_with_syntax(
+                                        Some(revision_syntax),
+                                        &displayed.syntax[revision_index],
                                     )
                                 })
                             })
@@ -729,7 +743,7 @@ pub fn run(
                     close_on_key_press_or_click(&event, &mut error_modal);
                     continue;
                 }
-                let builder = RowsBuilder::new(rows_inputs, colors.as_ref(), rows_job.as_ref());
+                let builder = RowsBuilder::new(rows_inputs, syntax.as_ref(), rows_job.as_ref());
                 if let Event::Mouse(mouse_event) = event {
                     if let Some(action) =
                         mouse.apply(&mouse_event, &displayed.rows, viewport, widths, height)
@@ -788,18 +802,18 @@ fn displayed_revision_indexes_between(
     }
 }
 
-/// Whether the rows of a revision whose syntax colors are `colors`, if computed, are to be built
-/// again with them, being built with `rows_colors`, if known: unless they are built with the same
-/// colors, or the revision has none.
-fn needs_colored_rows(
-    colors: Option<Arc<[FileColors]>>,
-    rows_colors: &Option<Arc<[FileColors]>>,
+/// Whether the rows of a revision whose syntax is `syntax`, if computed, are to be built again with
+/// it, being built with `rows_syntax`, if known: unless they are built with the same syntax, or it
+/// changes nothing (no colors, and the moved lines not known yet).
+fn needs_rows_with_syntax(
+    syntax: Option<Arc<RevisionSyntax>>,
+    rows_syntax: &Option<Arc<RevisionSyntax>>,
 ) -> bool {
-    colors.is_some_and(|colors| {
-        rows_colors
+    syntax.is_some_and(|syntax| {
+        rows_syntax
             .as_ref()
-            .is_none_or(|rows_colors| !Arc::ptr_eq(rows_colors, &colors))
-            && !colors.iter().all(FileColors::is_empty)
+            .is_none_or(|rows_syntax| !Arc::ptr_eq(rows_syntax, &syntax))
+            && (syntax.ignored_lens.is_some() || !syntax.colors.iter().all(FileColors::is_empty))
     })
 }
 
@@ -1132,8 +1146,8 @@ enum ColorEvent {
 struct BuiltRows {
     revision_index: usize,
     widths: Widths,
-    /// The syntax colors of the revision they are built with, if it had some.
-    colors: Option<Arc<[FileColors]>>,
+    /// The syntax of the revision they are built with, if it was computed.
+    syntax: Option<Arc<RevisionSyntax>>,
     /// See [`view::revision_rows()`].
     rows: Result<Vec<Row>, RowsError>,
 }
@@ -1152,8 +1166,14 @@ struct ColorQueue {
 struct ColorTasks {
     /// By revision whose displayed files are not all started, the index of the next one.
     next_file_indexes: BTreeMap<usize, usize>,
-    /// By revision, the colors of its displayed files computed so far, until they all are.
-    files_colors: Vec<Vec<Option<FileColors>>>,
+    /// By revision, the syntax of its displayed files computed so far, until they all are.
+    files_syntax: Vec<Vec<Option<FileSyntax>>>,
+    /// The grammars being built in the background, which the moved lines of the revisions with
+    /// files of their languages wait for.
+    pending_grammars: BTreeSet<String>,
+    /// By revision whose displayed files are all parsed, but which waits for pending grammars: the
+    /// ignored starts of its lines, and the grammars of its files.
+    waiting: BTreeMap<usize, (IgnoredLens, BTreeSet<String>)>,
     /// The number of displayed files whose colors are not computed yet.
     remaining_files_count: usize,
     /// The revisions whose rows are to be built, in the order they are requested.
@@ -1181,6 +1201,29 @@ enum ColorTask {
 }
 
 impl ColorTasks {
+    /// Make `pending_grammars` the grammars being built, and stop waiting for the revisions that
+    /// no longer wait for a grammar. Return these revisions, with the ignored starts of their
+    /// lines.
+    fn settle(&mut self, pending_grammars: &BTreeSet<String>) -> Vec<(usize, IgnoredLens)> {
+        self.pending_grammars.clone_from(pending_grammars);
+        let settled_indexes: Vec<_> = self
+            .waiting
+            .iter()
+            .filter(|(_, (_, grammars))| grammars.is_disjoint(pending_grammars))
+            .map(|(&revision_index, _)| revision_index)
+            .collect();
+        settled_indexes
+            .into_iter()
+            .map(|revision_index| {
+                let (ignored_lens, _) = self
+                    .waiting
+                    .remove(&revision_index)
+                    .expect("the revision waits");
+                (revision_index, ignored_lens)
+            })
+            .collect()
+    }
+
     /// Take the next task: the rows requested first, else the next displayed file of the revision
     /// nearest to the revision `focus_index` (the one below it on a tie), among those of the
     /// restriction, if any.
@@ -1210,7 +1253,7 @@ impl ColorTasks {
             .expect("the revision has files not started");
         let file_index = *next_file_index;
         *next_file_index += 1;
-        if *next_file_index == self.files_colors[revision_index].len() {
+        if *next_file_index == self.files_syntax[revision_index].len() {
             self.next_file_indexes.remove(&revision_index);
         }
         Some(ColorTask::File { revision_index, file_index })
@@ -1218,18 +1261,21 @@ impl ColorTasks {
 }
 
 impl ColorJob {
-    /// Start computing, in threads of `scope`, the syntax colors of the displayed files of each
-    /// revision of `inputs` with `highlighting`, those of the revisions nearest to the focus (see
-    /// [`Self::set_focus()`]) first, setting them in `colors` (made for these revisions), and
-    /// building the rows requested with [`Self::request_rows()`].
+    /// Start computing, in threads of `scope`, the syntax of the displayed files of each revision
+    /// of `inputs` with `highlighting`, those of the revisions nearest to the focus (see
+    /// [`Self::set_focus()`]) first, setting it in `syntax` (made for these revisions), and
+    /// building the rows requested with [`Self::request_rows()`]. The moved lines of a revision
+    /// with a file of a language whose grammar is among `pending_grammars` wait for it (see
+    /// [`Self::settle()`]).
     fn spawn<'scope, 'env>(
         scope: &'scope Scope<'scope, 'env>,
         inputs: RowsInputs<'env>,
         highlighting: Arc<Highlighting>,
-        colors: &'env RevisionsColors,
+        syntax: &'env RevisionsSyntax,
+        pending_grammars: BTreeSet<String>,
     ) -> Self {
         let revisions = inputs.revisions;
-        let files_colors: Vec<Vec<Option<FileColors>>> = revisions
+        let files_syntax: Vec<Vec<Option<FileSyntax>>> = revisions
             .iter()
             .map(|revision| {
                 iter::repeat_with(|| None)
@@ -1237,23 +1283,31 @@ impl ColorJob {
                     .collect()
             })
             .collect();
-        // The revisions without displayed files are colored at once.
-        for (revision_index, revision_files_colors) in files_colors.iter().enumerate() {
-            if revision_files_colors.is_empty() {
-                colors.set(revision_index, Arc::new([]));
+        // The syntax of the revisions without displayed files is known at once.
+        for (revision_index, revision_files_syntax) in files_syntax.iter().enumerate() {
+            if revision_files_syntax.is_empty() {
+                syntax.set(
+                    revision_index,
+                    Arc::new(RevisionSyntax {
+                        colors: Vec::new(),
+                        ignored_lens: Some(Arc::default()),
+                    }),
+                );
             }
         }
-        let next_file_indexes = files_colors
+        let next_file_indexes = files_syntax
             .iter()
             .enumerate()
-            .filter(|(_, revision_files_colors)| !revision_files_colors.is_empty())
+            .filter(|(_, revision_files_syntax)| !revision_files_syntax.is_empty())
             .map(|(revision_index, _)| (revision_index, 0))
             .collect();
-        let remaining_files_count = files_colors.iter().map(Vec::len).sum();
+        let remaining_files_count = files_syntax.iter().map(Vec::len).sum();
         let queue = Arc::new(ColorQueue {
             tasks: Mutex::new(ColorTasks {
                 next_file_indexes,
-                files_colors,
+                files_syntax,
+                pending_grammars,
+                waiting: BTreeMap::new(),
                 remaining_files_count,
                 rows_requests: VecDeque::new(),
                 widths: None,
@@ -1275,16 +1329,36 @@ impl ColorJob {
                 while let Some(task) = queue.wait_for_task() {
                     let event = match task {
                         ColorTask::File { revision_index, file_index } => {
-                            let file =
-                                &view::displayed_files(&revisions[revision_index])[file_index];
-                            let file_colors = highlighting.hunk_colors(file);
+                            let files = view::displayed_files(&revisions[revision_index]);
+                            let file_syntax = highlighting.hunk_syntax(&files[file_index]);
                             let mut tasks = queue.lock_tasks();
-                            let revision_files_colors = &mut tasks.files_colors[revision_index];
-                            revision_files_colors[file_index] = Some(file_colors);
-                            if revision_files_colors.iter().all(Option::is_some) {
-                                colors.set(
+                            let revision_files_syntax = &mut tasks.files_syntax[revision_index];
+                            revision_files_syntax[file_index] = Some(file_syntax);
+                            if revision_files_syntax.iter().all(Option::is_some) {
+                                let (colors, ignored_lens): (Vec<_>, IgnoredLens) =
+                                    revision_files_syntax
+                                        .drain(..)
+                                        .flatten()
+                                        .map(|file_syntax| {
+                                            (file_syntax.colors, file_syntax.ignored_lens)
+                                        })
+                                        .unzip();
+                                let grammars: BTreeSet<_> = files
+                                    .iter()
+                                    .flat_map(|file| highlighting.grammars(file))
+                                    .collect();
+                                let ignored_lens = if grammars.is_disjoint(&tasks.pending_grammars)
+                                {
+                                    Some(Arc::new(ignored_lens))
+                                } else {
+                                    tasks
+                                        .waiting
+                                        .insert(revision_index, (ignored_lens, grammars));
+                                    None
+                                };
+                                syntax.set(
                                     revision_index,
-                                    revision_files_colors.drain(..).flatten().collect(),
+                                    Arc::new(RevisionSyntax { colors, ignored_lens }),
                                 );
                             }
                             tasks.remaining_files_count -= 1;
@@ -1295,7 +1369,7 @@ impl ColorJob {
                         }
                         ColorTask::Rows { revision_index, widths } => ColorEvent::Rows(build_rows(
                             inputs,
-                            Some(colors),
+                            Some(syntax),
                             revision_index,
                             widths,
                             &queue.cancellation,
@@ -1342,6 +1416,26 @@ impl ColorJob {
             self.queue.changed.notify_all();
         }
     }
+
+    /// Make `pending_grammars` the grammars being built, and set in `syntax` the ignored starts of
+    /// the lines of the revisions that no longer wait for a grammar, so that their moved lines are
+    /// computed.
+    fn settle(&self, pending_grammars: &BTreeSet<String>, syntax: &RevisionsSyntax) {
+        let settled = self.queue.lock_tasks().settle(pending_grammars);
+        for (revision_index, ignored_lens) in settled {
+            let colors = syntax
+                .get(revision_index)
+                .map(|revision_syntax| revision_syntax.colors.clone())
+                .unwrap_or_default();
+            syntax.set(
+                revision_index,
+                Arc::new(RevisionSyntax {
+                    colors,
+                    ignored_lens: Some(Arc::new(ignored_lens)),
+                }),
+            );
+        }
+    }
 }
 
 impl ColorQueue {
@@ -1378,17 +1472,18 @@ impl Drop for ColorJob {
     }
 }
 
-/// Computes the syntax colors of the displayed files of the revisions in the background, again
-/// each time grammars are built in the background (with `build-grammars`), and the rows requested
-/// with them.
+/// Computes the syntax of the displayed files of the revisions in the background, again each time
+/// grammars are built in the background (with `build-grammars`), and the rows requested with it.
 struct Colorizer<'scope, 'env> {
     scope: &'scope Scope<'scope, 'env>,
     inputs: RowsInputs<'env>,
     settings: &'env SyntaxSettings,
-    colors: &'env RevisionsColors,
+    syntax: &'env RevisionsSyntax,
     job: ColorJob,
     /// The events of the grammars built in the background, until they are all processed.
     builds: Option<Receiver<BuildEvent>>,
+    /// The grammars being built in the background.
+    pending_grammars: BTreeSet<String>,
     /// The grammars that cannot be fetched or built, with their error.
     failures: Vec<(String, String)>,
     /// Whether the files whose grammar is built at startup are parsed: a color job has parsed all
@@ -1397,48 +1492,53 @@ struct Colorizer<'scope, 'env> {
 }
 
 impl<'scope, 'env> Colorizer<'scope, 'env> {
-    /// Start computing, in threads of `scope`, the syntax colors of the displayed files of the
-    /// revisions of `inputs` with `settings`, setting them in `colors`, and building their missing
-    /// grammars in the background (but those that failed with this version according to `state`),
-    /// if `settings` say so. `None` if the languages cannot be read.
+    /// Start computing, in threads of `scope`, the syntax of the displayed files of the revisions
+    /// of `inputs` with `highlighting` (made with `settings`), setting it in `syntax`, and
+    /// building their missing grammars in the background (but those that failed with this
+    /// version according to `state`), if `settings` say so.
     fn start(
         scope: &'scope Scope<'scope, 'env>,
         inputs: RowsInputs<'env>,
         settings: &'env SyntaxSettings,
-        colors: &'env RevisionsColors,
+        highlighting: Highlighting,
+        syntax: &'env RevisionsSyntax,
         state: &State,
-    ) -> Option<Self> {
-        let highlighting = Arc::new(Highlighting::new(
-            settings.runtime.clone(),
-            settings.theme.clone(),
-        )?);
-        let builds = if settings.build_grammars {
-            let missing_grammars: BTreeSet<_> = highlighting
+    ) -> Self {
+        let pending_grammars: BTreeSet<_> = if settings.build_grammars {
+            highlighting
                 .missing_grammars(inputs.revisions.iter().flat_map(view::displayed_files))
                 .into_iter()
                 .filter(|grammar| !state.has_failed(grammar))
-                .collect();
-            if missing_grammars.is_empty() {
-                None
-            } else {
-                Some(syntax::build_in_background(
-                    settings.runtime.clone(),
-                    missing_grammars,
-                ))
-            }
+                .collect()
         } else {
-            None
+            BTreeSet::new()
         };
-        Some(Self {
+        let builds = if pending_grammars.is_empty() {
+            None
+        } else {
+            Some(syntax::build_in_background(
+                settings.runtime.clone(),
+                pending_grammars.clone(),
+            ))
+        };
+        let job = ColorJob::spawn(
+            scope,
+            inputs,
+            Arc::new(highlighting),
+            syntax,
+            pending_grammars.clone(),
+        );
+        Self {
             scope,
             inputs,
             settings,
-            colors,
-            job: ColorJob::spawn(scope, inputs, highlighting, colors),
+            syntax,
+            job,
             builds,
+            pending_grammars,
             failures: Vec::new(),
             whole_content_parsed: false,
-        })
+        }
     }
 
     /// Whether grammars are being built.
@@ -1470,7 +1570,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
     /// soon as it is found, and once all the grammars are built, the failures, which are
     /// remembered in `state` (and its file), unless the warning is silenced in `state`.
     ///
-    /// The colors are computed again when grammars are built.
+    /// The syntax is computed again when grammars are built.
     fn poll(&mut self, state: &mut State) -> (Vec<BuiltRows>, Vec<ErrorModal>) {
         let mut built_rows = Vec::new();
         for event in drain(&self.job.events).messages {
@@ -1486,25 +1586,51 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         let mut built = false;
         let mut finished = events.disconnected;
         let mut warnings = Vec::new();
+        let pending_grammars_count = self.pending_grammars.len();
         for event in events.messages {
             match event {
-                BuildEvent::Built => built = true,
+                BuildEvent::Built { grammar_id } => {
+                    self.pending_grammars.remove(&grammar_id);
+                    built = true;
+                }
                 BuildEvent::MissingCompiler(error) => {
+                    self.pending_grammars.clear();
                     if !state.is_silenced(Warning::MissingCompiler) {
                         warnings.push(ErrorModal::MissingCompiler { error });
                     }
                 }
-                BuildEvent::Failed { grammar_id, error } => self.failures.push((grammar_id, error)),
-                BuildEvent::Finished => finished = true,
+                BuildEvent::Failed { grammar_id, error } => {
+                    self.pending_grammars.remove(&grammar_id);
+                    self.failures.push((grammar_id, error));
+                }
+                BuildEvent::NotBuilt { grammar_id } => {
+                    self.pending_grammars.remove(&grammar_id);
+                }
+                BuildEvent::Finished => {
+                    self.pending_grammars.clear();
+                    finished = true;
+                }
             }
         }
-        if built
-            && let Some(highlighting) =
-                Highlighting::new(self.settings.runtime.clone(), self.settings.theme.clone())
-        {
+        if events.disconnected {
+            self.pending_grammars.clear();
+        }
+        let new_highlighting = if built {
+            Highlighting::new(self.settings.runtime.clone(), self.settings.theme.clone())
+        } else {
+            None
+        };
+        if let Some(highlighting) = new_highlighting {
             // Replaces (and cancels) the running job.
-            self.job =
-                ColorJob::spawn(self.scope, self.inputs, Arc::new(highlighting), self.colors);
+            self.job = ColorJob::spawn(
+                self.scope,
+                self.inputs,
+                Arc::new(highlighting),
+                self.syntax,
+                self.pending_grammars.clone(),
+            );
+        } else if self.pending_grammars.len() != pending_grammars_count {
+            self.job.settle(&self.pending_grammars, self.syntax);
         }
         if !finished {
             return (built_rows, warnings);
@@ -1550,16 +1676,16 @@ fn drain<T>(receiver: &Receiver<T>) -> Drained<T> {
     }
 }
 
-/// Build the rows of the revision `revision_index` of `inputs` for `widths`, with its syntax colors
-/// in `colors`, if any, until `cancellation` is set.
+/// Build the rows of the revision `revision_index` of `inputs` for `widths`, with its syntax in
+/// `syntax`, if any, until `cancellation` is set.
 fn build_rows(
     inputs: RowsInputs,
-    colors: Option<&RevisionsColors>,
+    syntax: Option<&RevisionsSyntax>,
     revision_index: usize,
     widths: Widths,
     cancellation: &AtomicBool,
 ) -> BuiltRows {
-    let revision_colors = colors.and_then(|colors| colors.get(revision_index));
+    let revision_syntax = syntax.and_then(|syntax| syntax.get(revision_index));
     let rows = view::revision_rows(
         &inputs.revisions[revision_index],
         revision_index,
@@ -1568,7 +1694,7 @@ fn build_rows(
         widths.width,
         widths.left_width,
         inputs.theme,
-        colors,
+        syntax,
         inputs.dates,
         cancellation,
     )
@@ -1576,7 +1702,7 @@ fn build_rows(
     BuiltRows {
         revision_index,
         widths,
-        colors: revision_colors,
+        syntax: revision_syntax,
         rows,
     }
 }
@@ -1634,12 +1760,12 @@ impl RowsTasks {
 
 impl RowsJob {
     /// Start building, in threads of `scope`, the rows of the revisions of `inputs` not built in
-    /// `rows`, for `widths`, with the syntax colors of `colors` computed so far, those of the
-    /// revisions nearest to the revision `focus_index` first.
+    /// `rows`, for `widths`, with the syntax of `syntax` computed so far, those of the revisions
+    /// nearest to the revision `focus_index` first.
     fn spawn<'scope, 'env>(
         scope: &'scope Scope<'scope, 'env>,
         inputs: RowsInputs<'env>,
-        colors: Option<&'env RevisionsColors>,
+        syntax: Option<&'env RevisionsSyntax>,
         rows: &DisplayedRows,
         widths: Widths,
         focus_index: usize,
@@ -1662,7 +1788,7 @@ impl RowsJob {
             scope.spawn(move || {
                 while let Some(revision_index) = queue.take_next() {
                     let rows =
-                        build_rows(inputs, colors, revision_index, widths, &queue.cancellation);
+                        build_rows(inputs, syntax, revision_index, widths, &queue.cancellation);
                     // The job may have been dropped.
                     let _ = sender.send(rows);
                 }
@@ -1711,21 +1837,21 @@ impl Drop for RowsJob {
 /// What builds the missing rows at once.
 struct RowsBuilder<'a, 'env> {
     inputs: RowsInputs<'env>,
-    colors: Option<&'env RevisionsColors>,
+    syntax: Option<&'env RevisionsSyntax>,
     /// The job building the missing rows in the background, if any, which doesn't build those
     /// built at once.
     rows_job: Option<&'a RowsJob>,
 }
 
 impl<'a, 'env> RowsBuilder<'a, 'env> {
-    /// The builder of the rows of `inputs`, with the syntax colors of `colors` computed so far,
-    /// telling `rows_job`, if any, which rows are built at once.
+    /// The builder of the rows of `inputs`, with the syntax of `syntax` computed so far, telling
+    /// `rows_job`, if any, which rows are built at once.
     fn new(
         inputs: RowsInputs<'env>,
-        colors: Option<&'env RevisionsColors>,
+        syntax: Option<&'env RevisionsSyntax>,
         rows_job: Option<&'a RowsJob>,
     ) -> Self {
-        Self { inputs, colors, rows_job }
+        Self { inputs, syntax, rows_job }
     }
 }
 
@@ -1734,37 +1860,37 @@ impl<'a, 'env> RowsBuilder<'a, 'env> {
 struct WrappedRows {
     rows: DisplayedRows,
     widths: Widths,
-    /// By revision, the syntax colors its rows are known to be built with.
-    colors: Vec<Option<Arc<[FileColors]>>>,
+    /// By revision, the syntax its rows are known to be built with.
+    syntax: Vec<Option<Arc<RevisionSyntax>>>,
 }
 
 impl WrappedRows {
-    /// `rows`, wrapped for `widths`, built without syntax colors.
+    /// `rows`, wrapped for `widths`, built without syntax.
     fn new(rows: DisplayedRows, widths: Widths) -> Self {
-        let colors = vec![None; rows.revisions_count()];
-        Self { rows, widths, colors }
+        let syntax = vec![None; rows.revisions_count()];
+        Self { rows, widths, syntax }
     }
 
-    /// Set the rows of the revision `revision_index` to `rows`, built with `colors`, moving
+    /// Set the rows of the revision `revision_index` to `rows`, built with `syntax`, moving
     /// `viewport` with the rows it is on. Return whether it changes the displayed rows: unless the
-    /// revision is built and `rows` are built without syntax colors (they would replace colored
-    /// ones).
+    /// revision is built and `rows` are built without syntax (they would replace rows built with
+    /// it).
     fn build(
         &mut self,
         revision_index: usize,
         rows: Vec<Row>,
-        colors: Option<Arc<[FileColors]>>,
+        syntax: Option<Arc<RevisionSyntax>>,
         viewport: &mut Viewport,
     ) -> bool {
         let old_len = self.rows.revision_rows(revision_index).len();
-        if old_len > 0 && colors.is_none() {
+        if old_len > 0 && syntax.is_none() {
             return false;
         }
         let start = self.rows.revision_start(revision_index);
         let len = self.rows.len();
         let new_len = rows.len();
         self.rows.replace_revision_rows(revision_index, rows);
-        self.colors[revision_index] = colors;
+        self.syntax[revision_index] = syntax;
         // The rows after the replaced ones move (those of an unbuilt revision are inserted before
         // the row at its start).
         let moved = start + old_len..len;
@@ -1802,7 +1928,7 @@ impl WrappedRows {
         let not_cancelled = AtomicBool::new(false);
         let built = build_rows(
             builder.inputs,
-            builder.colors,
+            builder.syntax,
             revision_index,
             self.widths,
             &not_cancelled,
@@ -1812,7 +1938,7 @@ impl WrappedRows {
             Err(RowsError::TooNarrow(error)) => return Err(error),
             Err(RowsError::Cancelled) => unreachable!("the rows are not cancelled"),
         };
-        self.build(revision_index, rows, built.colors, viewport);
+        self.build(revision_index, rows, built.syntax, viewport);
         Ok(())
     }
 
@@ -2361,7 +2487,7 @@ mod tests {
             rows.build(
                 revision_index,
                 all_rows.revision_rows(revision_index).to_vec(),
-                /* colors */ None,
+                /* syntax */ None,
                 &mut Viewport::default(),
             );
         }
@@ -2395,7 +2521,7 @@ mod tests {
                 let rows_job = RowsJob::spawn(
                     scope,
                     inputs,
-                    /* colors */ None,
+                    /* syntax */ None,
                     &rows.rows,
                     rows.widths,
                     /* focus_index */ 0,
@@ -2421,7 +2547,7 @@ mod tests {
         rows.build(
             /* revision_index */ 0,
             all_rows.revision_rows(0).to_vec(),
-            /* colors */ None,
+            /* syntax */ None,
             &mut viewport,
         );
         assert_eq!(rows.rows[viewport.cursor], cursor_row);
@@ -2437,7 +2563,7 @@ mod tests {
         rows.build(
             /* revision_index */ 1,
             all_rows.revision_rows(1).to_vec(),
-            /* colors */ None,
+            /* syntax */ None,
             &mut viewport,
         );
         assert_eq!(viewport, Viewport { cursor: 2, top: 1 });
@@ -2450,7 +2576,7 @@ mod tests {
         assert!(!rows.build(
             /* revision_index */ 0,
             Vec::new(),
-            /* colors */ None,
+            /* syntax */ None,
             &mut Viewport::default(),
         ));
         assert!(rows.rows.is_built(0));
@@ -2462,7 +2588,7 @@ mod tests {
         let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[1]);
         with_inputs(&revisions, |inputs| {
             let builder =
-                RowsBuilder::new(inputs, /* colors */ None, /* rows_job */ None);
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
             let mut viewport = Viewport::default();
             // The last row of the revision 1, with one row needed below it.
             let row_index = rows.rows.len() - 1;
@@ -2491,7 +2617,7 @@ mod tests {
         );
         with_inputs(&revisions, |inputs| {
             let builder =
-                RowsBuilder::new(inputs, /* colors */ None, /* rows_job */ None);
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
             assert!(
                 rows.build_now(
                     /* revision_index */ 0,
@@ -2514,7 +2640,7 @@ mod tests {
     ) {
         with_inputs(revisions, |inputs| {
             let builder =
-                RowsBuilder::new(inputs, /* colors */ None, /* rows_job */ None);
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
             rows.navigate(action, /* count */ None, viewport, height, &builder)
                 .unwrap();
         });
@@ -4256,7 +4382,7 @@ mod tests {
     /// The tasks of revisions of one displayed file each but the revision 3 (two files), the rows
     /// of `rows_requests` being requested, and the colors restricted to `restriction`.
     fn color_tasks(rows_requests: &[usize], restriction: Option<Range<usize>>) -> ColorTasks {
-        let files_colors = vec![
+        let files_syntax = vec![
             vec![None],
             vec![None],
             vec![None],
@@ -4264,9 +4390,11 @@ mod tests {
             vec![None],
         ];
         ColorTasks {
-            next_file_indexes: (0..files_colors.len()).map(|index| (index, 0)).collect(),
-            remaining_files_count: files_colors.iter().map(Vec::len).sum(),
-            files_colors,
+            next_file_indexes: (0..files_syntax.len()).map(|index| (index, 0)).collect(),
+            remaining_files_count: files_syntax.iter().map(Vec::len).sum(),
+            files_syntax,
+            pending_grammars: BTreeSet::new(),
+            waiting: BTreeMap::new(),
             rows_requests: rows_requests.iter().copied().collect(),
             widths: Some(Widths { width: 80, left_width: 40 }),
             restriction,
@@ -4284,6 +4412,25 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn revisions_stop_waiting_once_none_of_their_grammars_is_pending() {
+        let grammars = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let mut tasks = color_tasks(&[], /* restriction */ None);
+        tasks.pending_grammars = grammars(&["python", "zig"]);
+        tasks
+            .waiting
+            .insert(0, (vec![vec![vec![3]]], grammars(&["rust", "zig"])));
+        tasks.waiting.insert(1, (Vec::new(), grammars(&["python"])));
+        assert_eq!(
+            tasks.settle(&grammars(&["python"])),
+            [(0, vec![vec![vec![3]]])]
+        );
+        assert_eq!(tasks.pending_grammars, grammars(&["python"]));
+        assert_eq!(tasks.waiting.keys().copied().collect::<Vec<_>>(), [1]);
     }
 
     #[test]

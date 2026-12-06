@@ -27,6 +27,7 @@ use reedi_highlight::grammar::FetchStatus;
 use reedi_highlight::grammar::GrammarConfiguration;
 use reedi_highlight::runtime::Runtime;
 use reedi_highlight::syntax;
+use reedi_highlight::syntax::Context;
 use reedi_highlight::syntax::Language;
 use reedi_highlight::syntax::Loader;
 use reedi_highlight::syntax::ParsedText;
@@ -34,6 +35,7 @@ use reedi_highlight::theme;
 use reedi_highlight::theme::ThemeError;
 use reediif::model::FileChange;
 use reediif::model::FileDiff;
+use reediif::model::LineKind;
 
 use crate::config;
 use crate::config::APPLICATION_DIRECTORY;
@@ -46,6 +48,9 @@ const DEFAULT_DARK_THEME: &str = "monokai";
 const DEFAULT_LIGHT_THEME: &str = "github_light";
 
 const RUNTIME_DIRECTORY: &str = "runtime";
+
+/// The prefixes of the lines of a doctest, in a string.
+const DOCTEST_PREFIXES: [&str; 2] = [">>>", "..."];
 
 /// The runtime directories: the grammars, queries and themes are written to
 /// `$XDG_DATA_HOME/reedi/runtime`, and those of `$XDG_CONFIG_HOME/reedi/runtime` replace them,
@@ -231,9 +236,16 @@ impl Highlighting {
     ) -> BTreeSet<String> {
         files
             .into_iter()
-            .flat_map(|file| self.languages(file))
-            .map(|language| self.loader.language(language).grammar_name().to_string())
+            .flat_map(|file| self.grammars(file))
             .filter(|grammar| !grammar::is_built(&self.runtime, grammar))
+            .collect()
+    }
+
+    /// The grammars of the languages of the versions of `file`, if they are detected.
+    pub fn grammars(&self, file: &FileDiff) -> BTreeSet<String> {
+        self.languages(file)
+            .into_iter()
+            .map(|language| self.loader.language(language).grammar_name().to_string())
             .collect()
     }
 
@@ -273,9 +285,9 @@ impl Highlighting {
         }
     }
 
-    /// The syntax colors of the lines of the hunks of `file`, whose versions are parsed whole: the
-    /// other lines have none. The parsed versions are not kept.
-    pub fn hunk_colors(&self, file: &FileDiff) -> FileColors {
+    /// The syntax of the lines of the hunks of `file`, whose versions are parsed whole: the other
+    /// lines have no colors. The parsed versions are not kept.
+    pub fn hunk_syntax(&self, file: &FileDiff) -> FileSyntax {
         let parsed = self.parse(file);
         let colors = |version: Version| {
             let (parsed_version, text) = match version {
@@ -301,9 +313,37 @@ impl Highlighting {
             }
             lines
         };
-        FileColors {
-            before: colors(Version::Before),
-            after: colors(Version::After),
+        let ignored_lens = file
+            .hunks
+            .iter()
+            .map(|hunk| {
+                hunk.lines
+                    .iter()
+                    .zip(hunk.line_numbers())
+                    .map(|(line, numbers)| {
+                        let (parsed_version, number) = match line.kind {
+                            LineKind::Removed => (&parsed.before, numbers.before),
+                            LineKind::Unchanged | LineKind::Added => (&parsed.after, numbers.after),
+                        };
+                        let line_start = parsed_version.as_ref().zip(number).and_then(
+                            |(parsed_version, number)| parsed_version.line_starts.get(number - 1),
+                        );
+                        match (parsed_version, line_start) {
+                            (Some(parsed_version), Some(&line_start)) => {
+                                ignored_len(&parsed_version.parsed, &line.text, line_start)
+                            }
+                            _ => 0,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        FileSyntax {
+            colors: FileColors {
+                before: colors(Version::Before),
+                after: colors(Version::After),
+            },
+            ignored_lens,
         }
     }
 
@@ -346,6 +386,24 @@ impl Highlighting {
             }
         }
     }
+}
+
+/// Length of the start of `line`, starting at the byte `line_start` of the text of `parsed`, that
+/// the move detection ignores (see [`FileSyntax::ignored_lens`]).
+fn ignored_len(parsed: &ParsedText, line: &str, line_start: usize) -> usize {
+    let rest = line.trim_start();
+    let indentation_len = line.len() - rest.len();
+    let prefix_len = match parsed.context_at(line_start + indentation_len) {
+        Context::Comment => rest
+            .find(|c: char| c.is_alphanumeric() || c.is_whitespace())
+            .unwrap_or(rest.len()),
+        Context::String => DOCTEST_PREFIXES
+            .iter()
+            .find(|prefix| rest.starts_with(*prefix))
+            .map_or(0, |prefix| prefix.len()),
+        Context::Code => 0,
+    };
+    indentation_len + prefix_len
 }
 
 /// A version of a file, parsed.
@@ -403,8 +461,32 @@ impl<T: ?Sized> PerRevision<T> {
     }
 }
 
-/// The syntax colors of the lines of the hunks of the displayed files of each revision.
-pub type RevisionsColors = PerRevision<[FileColors]>;
+/// What the parse of the versions of a file gives for the lines of its hunks.
+#[derive(Debug, Clone, Default)]
+pub struct FileSyntax {
+    pub colors: FileColors,
+    /// By hunk and line, the length of the start of the line that the move detection ignores: the
+    /// punctuation starting a comment line, or a doctest prefix starting a line of a string, with
+    /// the indentation before it (0 for the other lines, and those of a version not parsed).
+    pub ignored_lens: Vec<Vec<usize>>,
+}
+
+/// By displayed file, hunk and line of a revision, the length of the start of the line that the
+/// move detection ignores (see [`FileSyntax::ignored_lens`]).
+pub type IgnoredLens = Vec<Vec<Vec<usize>>>;
+
+/// What the parse of the displayed files of a revision gives.
+#[derive(Debug, Default)]
+pub struct RevisionSyntax {
+    /// By displayed file, the syntax colors of the lines of its hunks.
+    pub colors: Vec<FileColors>,
+    /// The ignored starts of the lines, once each displayed file is parsed or known to have no
+    /// grammar.
+    pub ignored_lens: Option<Arc<IgnoredLens>>,
+}
+
+/// The syntax of the displayed files of each revision.
+pub type RevisionsSyntax = PerRevision<RevisionSyntax>;
 
 /// What the syntax colors are computed with, from the settings.
 #[derive(Debug, Clone)]
@@ -418,20 +500,22 @@ pub struct SyntaxSettings {
 /// What happened to the grammars built in the background (see [`build_in_background()`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildEvent {
-    /// A grammar is built: the colors of its language can be computed.
-    Built,
-    /// The C/C++ compiler cannot be run.
+    /// A grammar is built: the syntax of its language can be computed.
+    Built { grammar_id: String },
+    /// The C/C++ compiler cannot be run: no grammar is built.
     MissingCompiler(String),
     /// The sources of the grammar cannot be fetched (but for an unreachable network), or it
     /// cannot be built.
     Failed { grammar_id: String, error: String },
+    /// A grammar is not built, silently: the network is unreachable, or its sources are missing
+    /// without the `network` feature.
+    NotBuilt { grammar_id: String },
     /// All the grammars are processed; no event follows.
     Finished,
 }
 
 /// Fetches (with the `network` feature) and builds the grammars `grammar_ids` in a thread, which
-/// sends what happens to them. An unreachable network, and missing sources without the `network`
-/// feature, are not reported. Without a C/C++ compiler, nothing is fetched.
+/// sends what happens to them. Without a C/C++ compiler, nothing is fetched.
 pub fn build_in_background(
     runtime: Runtime,
     grammar_ids: BTreeSet<String>,
@@ -449,19 +533,18 @@ pub fn build_in_background(
             .filter(|grammar| grammar_ids.contains(&grammar.grammar_id))
             .collect();
         grammar::run_parallel(&grammars, |grammar| {
-            if let Some(event) = fetch_and_build(&runtime, grammar) {
-                // reedi may have stopped receiving.
-                let _ = sender.send(event);
-            }
+            // reedi may have stopped receiving.
+            let _ = sender.send(fetch_and_build(&runtime, grammar));
         });
         let _ = sender.send(BuildEvent::Finished);
     });
     receiver
 }
 
-/// Fetches (with the `network` feature) and builds `grammar`, and returns what happened, unless it
-/// is not reported (see [`build_in_background()`]).
-fn fetch_and_build(runtime: &Runtime, grammar: &GrammarConfiguration) -> Option<BuildEvent> {
+/// Fetches (with the `network` feature) and builds `grammar`, and returns what happened (see
+/// [`build_in_background()`]).
+fn fetch_and_build(runtime: &Runtime, grammar: &GrammarConfiguration) -> BuildEvent {
+    let grammar_id = grammar.grammar_id.clone();
     let failed = |error: &dyn fmt::Display| BuildEvent::Failed {
         grammar_id: grammar.grammar_id.clone(),
         error: error.to_string(),
@@ -469,15 +552,17 @@ fn fetch_and_build(runtime: &Runtime, grammar: &GrammarConfiguration) -> Option<
     #[cfg(feature = "network")]
     match grammar::fetch_grammar(runtime, grammar) {
         Ok(_) => {}
-        Err(grammar::FetchError::Unreachable(_)) => return None,
-        Err(error) => return Some(failed(&error)),
+        Err(grammar::FetchError::Unreachable(_)) => return BuildEvent::NotBuilt { grammar_id },
+        Err(error) => return failed(&error),
     }
     match grammar::build_grammar(runtime, grammar) {
-        Ok(_) => Some(BuildEvent::Built),
-        Err(BuildError::NoCompiler(error)) => Some(BuildEvent::MissingCompiler(error)),
+        Ok(_) => BuildEvent::Built { grammar_id },
+        Err(BuildError::NoCompiler(error)) => BuildEvent::MissingCompiler(error),
         // The sources are put by hand without the `network` feature.
-        Err(BuildError::NoSources(_)) if !cfg!(feature = "network") => None,
-        Err(error) => Some(failed(&error)),
+        Err(BuildError::NoSources(_)) if !cfg!(feature = "network") => {
+            BuildEvent::NotBuilt { grammar_id }
+        }
+        Err(error) => failed(&error),
     }
 }
 
@@ -627,7 +712,9 @@ pub fn build_grammars(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error
 mod tests {
     use reedi_highlight::test_support::runtime_in;
     use reedi_highlight::test_support::rust_grammar;
+    use reediif::model::Hunk;
     use reediif::model::Texts;
+    use reediif::test_support::line;
     use reediif::test_support::modified;
     use reediif::test_support::unchanged;
 
@@ -817,7 +904,33 @@ mod tests {
 
     /// The syntax colors of the lines of the hunks of `file`, with `highlighting`.
     fn hunk_colors(highlighting: &Highlighting, file: &FileDiff) -> FileColors {
-        highlighting.hunk_colors(file)
+        highlighting.hunk_syntax(file).colors
+    }
+
+    #[test]
+    fn comment_punctuation_and_doctest_prefixes_are_ignored_by_the_move_detection() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = rust_highlighting(directory.path());
+        let lines = ["    /// doc", "#[test]", "let s = \"", ">>> x\";", "// c"];
+        let file = FileDiff {
+            texts: Texts {
+                before: None,
+                after: Some(lines.join("\n") + "\n"),
+            },
+            hunks: vec![Hunk {
+                before_first_line: 1,
+                after_first_line: 1,
+                lines: lines
+                    .iter()
+                    .map(|text| line(LineKind::Added, text))
+                    .collect(),
+            }],
+            ..modified(RUST_PATH, Vec::new())
+        };
+        assert_eq!(
+            highlighting.hunk_syntax(&file).ignored_lens,
+            [[7, 0, 0, 3, 2]]
+        );
     }
 
     #[test]

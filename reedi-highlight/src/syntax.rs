@@ -382,6 +382,14 @@ pub struct ForegroundSpan {
     pub color: Color,
 }
 
+/// What a byte of a parsed text is part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Context {
+    Comment,
+    String,
+    Code,
+}
+
 /// A text parsed as a language.
 #[derive(Debug)]
 pub struct ParsedText {
@@ -404,6 +412,27 @@ pub fn parse(
 }
 
 impl ParsedText {
+    /// What the byte `index` of the parsed text is part of: the innermost comment or string
+    /// containing it, in the innermost language at it, if any.
+    pub fn context_at(&self, index: usize) -> Context {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        let mut node = self
+            .syntax
+            .descendant_for_byte_range(index, index.saturating_add(1));
+        while let Some(current) = node {
+            // The kinds are named by each grammar, like `line_comment` or `string_literal`.
+            let kind = current.kind();
+            if kind.contains("comment") {
+                return Context::Comment;
+            }
+            if kind.contains("string") {
+                return Context::String;
+            }
+            node = current.parent();
+        }
+        Context::Code
+    }
+
     /// The parts of the bytes `range` of `text`, the text that was parsed, that have a foreground
     /// color in `theme`, in order. The scopes of the loader must be those of `theme`.
     pub fn foreground_spans(
@@ -532,6 +561,23 @@ mod tests {
             &loader,
             theme,
         )
+    }
+
+    #[test]
+    fn context_is_the_innermost_comment_or_string() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = runtime_in(directory.path());
+        runtime.write_built_in_files().unwrap();
+        let mut loader = Loader::new(runtime, Vec::new()).unwrap();
+        loader.set_grammar("rust", rust_grammar());
+        let language = loader.language_for_name("rust").unwrap();
+        let text = "/// doc\nfn f() { g(\"// text\"); } // end\n";
+        let parsed = parse(text, language, &loader).unwrap();
+        let context_of = |part: &str| parsed.context_at(text.find(part).unwrap());
+        assert_eq!(context_of("/// doc"), Context::Comment);
+        assert_eq!(context_of("// text"), Context::String);
+        assert_eq!(context_of("// end"), Context::Comment);
+        assert_eq!(context_of("fn"), Context::Code);
     }
 
     #[test]
