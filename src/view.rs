@@ -1150,9 +1150,11 @@ struct Rows<'a> {
     /// The number of lines added so far (a wrapped line is added as several rows, all with the same
     /// [`Row::line_index`]).
     lines_count: usize,
-    /// Index of the revision being added, given to each row added. It is incremented just before
-    /// adding the separator below a revision, which belongs to the next revision.
+    /// Index of the revision being added, given to each row added.
     revision_index: usize,
+    /// Index of the last revision, the only one followed by a separator: the separator between two
+    /// revisions belongs to the next one.
+    last_revision_index: usize,
     /// Index of the file being added, given to each row added. `None` outside of files.
     file_index: Option<NonMaxU32>,
     width: u16,
@@ -1187,6 +1189,7 @@ impl<'a> Rows<'a> {
             rows: Vec::new(),
             lines_count: 0,
             revision_index: 0,
+            last_revision_index: 0,
             file_index: None,
             width,
             left_width,
@@ -1581,8 +1584,12 @@ impl<'a> Rows<'a> {
         self.diff(&working_directory.files)
     }
 
-    /// Add `revision`, including the separator below it.
+    /// Add `revision`, including the separator above it, if it isn't the first revision, and the one
+    /// below it, if it is the last.
     fn revision(&mut self, revision: &'a Revision) -> Result<(), RowsError> {
+        if self.revision_index > 0 {
+            self.rule(self.theme.revision_separator);
+        }
         match revision {
             Revision::Commit(commit) => self.commit(commit)?,
             Revision::Index(index) => self.index(index)?,
@@ -1591,8 +1598,9 @@ impl<'a> Rows<'a> {
             }
         }
         self.blank();
-        self.revision_index += 1;
-        self.rule(self.theme.revision_separator);
+        if self.revision_index == self.last_revision_index {
+            self.rule(self.theme.revision_separator);
+        }
         Ok(())
     }
 }
@@ -2236,16 +2244,11 @@ pub fn rows(
         }));
         lines_count += revision_lines_count;
     }
-    // The separator below the last revision has no next revision.
-    if let Some(last) = rows.last_mut() {
-        last.revision_index = revisions.len() - 1;
-    }
     Ok(rows)
 }
 
 /// The rows displaying the revision `revision_index` of `revisions` (see [`rows()`]), their line
-/// indexes starting at 0, and its number of lines. Its last row is the separator with the next
-/// revision, which belongs to the next revision.
+/// indexes starting at 0, and its number of lines.
 #[allow(clippy::too_many_arguments)]
 pub fn revision_rows(
     revisions: &[Revision],
@@ -2262,35 +2265,24 @@ pub fn revision_rows(
     rows.pairs_cache = Some(pairs_cache);
     rows.colors = colors;
     rows.revision_index = revision_index;
+    rows.last_revision_index = revisions.len() - 1;
     rows.revision(&revisions[revision_index])?;
     Ok((rows.rows, rows.lines_count))
 }
 
-/// Replace, in `rows` (the rows of all the `revisions_count` revisions, see [`rows()`]), the rows
-/// of the revision `revision_index` by `revision_rows`, its rows built again (see
-/// [`revision_rows()`]) for the same widths, displaying its `lines_count` lines.
-pub fn replace_revision_rows(
-    rows: &mut Vec<Row>,
-    revision_index: usize,
-    revision_rows: Vec<Row>,
-    lines_count: usize,
-    revisions_count: usize,
-) {
-    // The rows of a revision follow the separator with the previous one.
-    let start = match revision_index {
-        0 => 0,
-        _ => rows.partition_point(|row| row.revision_index < revision_index) + 1,
-    };
+/// Replace, in `rows` (the rows of all the revisions, see [`rows()`]), the rows of the revision
+/// `revision_index` by `revision_rows`, its rows built again (see [`revision_rows()`]) for the same
+/// widths.
+pub fn replace_revision_rows(rows: &mut Vec<Row>, revision_index: usize, revision_rows: Vec<Row>) {
+    let start = rows.partition_point(|row| row.revision_index < revision_index);
+    let end = rows.partition_point(|row| row.revision_index <= revision_index);
     let Some(first_line_index) = rows.get(start).map(|row| row.line_index) else {
         return;
     };
-    let end = rows.partition_point(|row| row.line_index < first_line_index + lines_count);
-    let last_revision_index = revisions_count - 1;
     rows.splice(
         start..end,
         revision_rows.into_iter().map(|row| Row {
             line_index: first_line_index + row.line_index,
-            revision_index: row.revision_index.min(last_revision_index),
             ..row
         }),
     );
@@ -4672,7 +4664,7 @@ mod tests {
         let commits = short_commits();
         let rows = rows_of(&commits, /* width */ 110);
         let headers = header_row_indexes(&commits, /* width */ 110);
-        // The separator is the last row of the rows of each commit, below a blank row.
+        // The separator is between the blank row ending each commit and the header of the next one.
         headers
             .iter()
             .skip(1)
@@ -4714,8 +4706,7 @@ mod tests {
             .iter()
             .enumerate()
             .for_each(|(commit, header_row_index)| {
-                // Everything but the separator, which is the last row of the previous commit's
-                // rows.
+                // Everything but the separator below it, which is the first row of the next commit.
                 let end_row_index = headers
                     .get(commit + 1)
                     .map_or(rows.len(), |next_header_row_index| {
@@ -7273,7 +7264,7 @@ mod tests {
             let mut rows = all_rows(None);
             // The colors change the rows.
             assert_ne!(rows, all_rows(Some(&colors)));
-            let (revision_rows, lines_count) = super::revision_rows(
+            let (revision_rows, _) = super::revision_rows(
                 &revisions,
                 revision_index,
                 &pairs_cache,
@@ -7285,13 +7276,7 @@ mod tests {
                 &NOT_CANCELLED,
             )
             .unwrap();
-            replace_revision_rows(
-                &mut rows,
-                revision_index,
-                revision_rows,
-                lines_count,
-                revisions.len(),
-            );
+            replace_revision_rows(&mut rows, revision_index, revision_rows);
             assert_eq!(rows, all_rows(Some(&colors)), "{revision_index}");
         }
     }

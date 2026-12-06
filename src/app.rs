@@ -483,7 +483,7 @@ pub fn run(
                         pending_rows[built.revision_index] = false;
                         // Rows built for other widths are dropped, and built again if needed.
                         if rows_display_all_revisions && rows_widths == Some(built.widths) {
-                            let (revision_rows, lines_count) = match built.rows {
+                            let revision_rows = match built.rows {
                                 Ok(result) => result,
                                 Err(RowsError::TooNarrow(error)) => {
                                     return Err(io::Error::other(error));
@@ -496,8 +496,6 @@ pub fn run(
                                 &mut rows,
                                 built.revision_index,
                                 revision_rows,
-                                lines_count,
-                                revisions.len(),
                             );
                             rows_colors[built.revision_index] = built.colors;
                         }
@@ -994,9 +992,8 @@ struct BuiltRows {
     widths: Widths,
     /// The syntax colors of the revision they are built with, if it had some.
     colors: Option<Arc<[FileColors]>>,
-    /// The rows, their line indexes starting at 0, and the number of lines of the revision (see
-    /// [`view::revision_rows()`]).
-    rows: Result<(Vec<Row>, usize), RowsError>,
+    /// The rows, their line indexes starting at 0 (see [`view::revision_rows()`]).
+    rows: Result<Vec<Row>, RowsError>,
 }
 
 /// The work shared by the threads of a [`ColorJob`].
@@ -1166,7 +1163,8 @@ impl ColorJob {
                                 Some(colors),
                                 inputs.dates,
                                 &queue.cancellation,
-                            );
+                            )
+                            .map(|(rows, _)| rows);
                             ColorEvent::Rows(BuiltRows {
                                 revision_index,
                                 widths,
