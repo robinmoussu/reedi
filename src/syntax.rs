@@ -213,19 +213,23 @@ impl FileColors {
     }
 }
 
-/// What the syntax colors are computed with.
+/// What the syntax is computed with.
 #[derive(Debug)]
 pub struct Highlighting {
     loader: Loader,
-    theme: theme::Theme,
+    /// The theme of the syntax colors, if they are computed.
+    theme: Option<theme::Theme>,
     runtime: Runtime,
 }
 
 impl Highlighting {
     /// The highlighting of the languages whose grammars are built in `runtime`, with the colors
-    /// of `theme`. `None` if the languages cannot be read.
-    pub fn new(runtime: Runtime, theme: theme::Theme) -> Option<Self> {
-        let loader = Loader::new(runtime.clone(), theme.scopes().to_vec()).ok()?;
+    /// of `theme`, if any (otherwise without colors). `None` if the languages cannot be read.
+    pub fn new(runtime: Runtime, theme: Option<theme::Theme>) -> Option<Self> {
+        let scopes = theme
+            .as_ref()
+            .map_or_else(Vec::new, |theme| theme.scopes().to_vec());
+        let loader = Loader::new(runtime.clone(), scopes).ok()?;
         Some(Self { loader, theme, runtime })
     }
 
@@ -286,7 +290,7 @@ impl Highlighting {
     }
 
     /// The syntax of the lines of the hunks of `file`, whose versions are parsed whole: the other
-    /// lines have no colors. The parsed versions are not kept.
+    /// lines have no colors, nor any line without theme. The parsed versions are not kept.
     pub fn hunk_syntax(&self, file: &FileDiff) -> FileSyntax {
         let parsed = self.parse(file);
         let colors = |version: Version| {
@@ -294,7 +298,9 @@ impl Highlighting {
                 Version::Before => (&parsed.before, &file.texts.before),
                 Version::After => (&parsed.after, &file.texts.after),
             };
-            let (Some(parsed_version), Some(text)) = (parsed_version, text) else {
+            let (Some(parsed_version), Some(text), Some(theme)) =
+                (parsed_version, text, &self.theme)
+            else {
                 return Vec::new();
             };
             let mut lines = vec![Vec::new(); parsed_version.line_starts.len()];
@@ -308,7 +314,7 @@ impl Highlighting {
                     })
                     .collect();
                 if let (Some(&first), Some(&last)) = (numbers.first(), numbers.last()) {
-                    self.color_lines(parsed_version, text, first..last + 1, &mut lines);
+                    self.color_lines(parsed_version, text, theme, first..last + 1, &mut lines);
                 }
             }
             lines
@@ -347,12 +353,13 @@ impl Highlighting {
         }
     }
 
-    /// Set, in `lines`, the syntax colors of the lines `numbers` (starting at 1) of `text`, whose
-    /// parse is `parsed`.
+    /// Set, in `lines`, the syntax colors of `theme` of the lines `numbers` (starting at 1) of
+    /// `text`, whose parse is `parsed`.
     fn color_lines(
         &self,
         parsed: &ParsedVersion,
         text: &str,
+        theme: &theme::Theme,
         numbers: Range<usize>,
         lines: &mut LinesColors,
     ) {
@@ -362,7 +369,7 @@ impl Highlighting {
         let range = line_start(indexes.start)..line_start(indexes.end);
         let mut spans = parsed
             .parsed
-            .foreground_spans(text, range, &self.loader, &self.theme)
+            .foreground_spans(text, range, &self.loader, theme)
             .into_iter()
             .peekable();
         for index in indexes {
@@ -488,11 +495,13 @@ pub struct RevisionSyntax {
 /// The syntax of the displayed files of each revision.
 pub type RevisionsSyntax = PerRevision<RevisionSyntax>;
 
-/// What the syntax colors are computed with, from the settings.
+/// What the syntax is computed with, from the settings.
 #[derive(Debug, Clone)]
 pub struct SyntaxSettings {
     pub runtime: Runtime,
-    pub theme: theme::Theme,
+    /// The theme of the syntax colors, if they are displayed: without it, the files are parsed
+    /// only for the moved lines.
+    pub theme: Option<theme::Theme>,
     /// Whether the missing grammars are fetched and built in the background (`build-grammars`).
     pub build_grammars: bool,
 }
@@ -878,7 +887,7 @@ mod tests {
         let theme = theme::Loader::new(&[directory.to_path_buf()])
             .load(TEST_THEME)
             .unwrap();
-        let mut highlighting = Highlighting::new(runtime, theme).unwrap();
+        let mut highlighting = Highlighting::new(runtime, Some(theme)).unwrap();
         highlighting.loader.set_grammar("rust", rust_grammar());
         highlighting
     }

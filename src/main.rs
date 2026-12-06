@@ -133,8 +133,8 @@ fn settings(cli: &Cli) -> Result<(Settings, Option<UnknownSettings>), Box<dyn Er
     Ok((settings, unknown_settings))
 }
 
-/// What the syntax colors are computed with, for the reedi `colorscheme` (see [`syntax::theme()`]),
-/// `None` if there are none (monochrome, no runtime directory, no theme). If the missing grammars
+/// What the syntax is computed with, for the reedi `colorscheme` (see [`syntax::theme()`]): without
+/// colors in monochrome or without theme, `None` without runtime directory. If the missing grammars
 /// are built (`build-grammars`, by default), the built-in queries and themes are written first.
 ///
 /// Fails if `syntax-theme` names no theme.
@@ -157,11 +157,10 @@ fn syntax_settings(
         syntax::helix_theme,
         &loader,
     ) {
-        Ok(Some(theme)) => theme,
-        Ok(None) => return Ok(None),
+        Ok(theme) => theme,
         Err(error) if config.syntax_theme.is_some() => return Err(error),
         // The default themes are missing if the built-in files are not written.
-        Err(_) => return Ok(None),
+        Err(_) => None,
     };
     Ok(Some(SyntaxSettings { runtime, theme, build_grammars }))
 }
