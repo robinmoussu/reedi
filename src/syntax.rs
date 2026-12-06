@@ -190,6 +190,11 @@ pub struct FileColors {
 }
 
 impl FileColors {
+    /// Whether none of its lines has colors.
+    pub fn is_empty(&self) -> bool {
+        self.before.iter().chain(&self.after).all(Vec::is_empty)
+    }
+
     /// The colors of the line `number` (starting at 1) of `version`, empty if it has none.
     pub fn line(&self, version: Version, number: usize) -> &[(Range<usize>, Color)] {
         let lines = match version {
@@ -233,7 +238,7 @@ impl Highlighting {
     }
 
     /// The languages of the versions of `file`, if they are detected.
-    pub fn languages(&self, file: &FileDiff) -> BTreeSet<Language> {
+    fn languages(&self, file: &FileDiff) -> BTreeSet<Language> {
         [
             (before_path(file), &file.texts.before),
             (&file.path, &file.texts.after),
@@ -241,11 +246,6 @@ impl Highlighting {
         .into_iter()
         .filter_map(|(path, text)| self.language(path, text.as_deref()?))
         .collect()
-    }
-
-    /// Compile the highlights of `language` now, instead of at their first use.
-    pub fn compile(&self, language: Language) {
-        self.loader.compile(language);
     }
 
     /// The language of `text`, the content of the file at `path` (relative to the root of the
@@ -257,7 +257,7 @@ impl Highlighting {
     }
 
     /// Parse the versions of `file`.
-    pub fn parse(&self, file: &FileDiff) -> ParsedFile {
+    fn parse(&self, file: &FileDiff) -> ParsedFile {
         let version = |path: &[u8], text: &Option<String>| {
             let text = text.as_deref()?;
             let language = self.language(path, text)?;
@@ -273,9 +273,10 @@ impl Highlighting {
         }
     }
 
-    /// The syntax colors of the lines of the hunks of `file`, whose versions are `parsed`: the
-    /// other lines have none.
-    pub fn hunk_colors(&self, file: &FileDiff, parsed: &ParsedFile) -> FileColors {
+    /// The syntax colors of the lines of the hunks of `file`, whose versions are parsed whole: the
+    /// other lines have none. The parsed versions are not kept.
+    pub fn hunk_colors(&self, file: &FileDiff) -> FileColors {
+        let parsed = self.parse(file);
         let colors = |version: Version| {
             let (parsed_version, text) = match version {
                 Version::Before => (&parsed.before, &file.texts.before),
@@ -348,7 +349,6 @@ impl Highlighting {
 }
 
 /// A version of a file, parsed.
-#[derive(Debug)]
 struct ParsedVersion {
     parsed: ParsedText,
     /// The byte offset of the start of each line of the version.
@@ -357,8 +357,7 @@ struct ParsedVersion {
 
 /// The versions of a file, parsed. A version is `None` if it doesn't exist, or if its language is
 /// unknown, its grammar isn't built, or it cannot be parsed.
-#[derive(Debug, Default)]
-pub struct ParsedFile {
+struct ParsedFile {
     before: Option<ParsedVersion>,
     after: Option<ParsedVersion>,
 }
@@ -371,8 +370,8 @@ fn before_path(file: &FileDiff) -> &BString {
     }
 }
 
-/// A value of each revision, computed while it is displayed: the value of a revision is replaced
-/// when it is computed again (after a grammar is built).
+/// A value of each revision, computed in the background: the value of a revision is replaced when
+/// it is computed again (after a grammar is built).
 #[derive(Debug)]
 pub struct PerRevision<T: ?Sized> {
     /// By revision, its value, once computed.
@@ -402,22 +401,10 @@ impl<T: ?Sized> PerRevision<T> {
             .lock()
             .expect("no thread panics while holding the lock") = Some(value);
     }
-
-    /// Forget the value of the revision `revision_index`. Return whether it had one.
-    pub fn remove(&self, revision_index: usize) -> bool {
-        self.revisions[revision_index]
-            .lock()
-            .expect("no thread panics while holding the lock")
-            .take()
-            .is_some()
-    }
 }
 
 /// The syntax colors of the lines of the hunks of the displayed files of each revision.
 pub type RevisionsColors = PerRevision<[FileColors]>;
-
-/// The parsed versions of the displayed files of each revision, parsed in the background.
-pub type RevisionsParses = PerRevision<[ParsedFile]>;
 
 /// What the syntax colors are computed with, from the settings.
 #[derive(Debug, Clone)]
@@ -824,7 +811,7 @@ mod tests {
 
     /// The syntax colors of the lines of the hunks of `file`, with `highlighting`.
     fn hunk_colors(highlighting: &Highlighting, file: &FileDiff) -> FileColors {
-        highlighting.hunk_colors(file, &highlighting.parse(file))
+        highlighting.hunk_colors(file)
     }
 
     #[test]

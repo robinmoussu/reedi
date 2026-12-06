@@ -655,6 +655,7 @@ Syntax highlighting:
   the copied line
 - Only the lines of the hunks get syntax colors, and only as a foreground color; the monochrome
   theme has none
+- The syntax colors may appear after the text
 - A file whose highlighting fails has no syntax colors
 - Grammars live in `$XDG_DATA_HOME/reedi/runtime` (if unset: `~/.local/share/reedi/runtime`), with
   the queries and themes reedi writes there (rewritten after an update of reedi)

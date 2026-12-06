@@ -57,7 +57,8 @@ changes, and with both staged and unstaged changes. On each of them:
   the keys of `scroll` and `half-page` are replayed once the whole content is parsed
   (`--send-keys-after-parse`), every key drawn (`--draw-every-key`). Measures: instructions, CPU
   time, wall time, peak memory (GNU `time`), times to the first full screen, to the first complete
-  screen (fully displayed: wrapped and colored) and until the whole content is parsed, and longest
+  screen (the rows of all the revisions, wrapped), to the first colored screen (also with the
+  syntax colors of the displayed revisions) and until the whole content is parsed, and longest
   refresh (`--timing`), the median of the 5 runs, except the longest refresh of `half-page`: for
   each refresh, the fastest of the 5 runs, then the longest of these;
 - the benchmarks, reading the repository from `$REEDI_PERFORMANCE_REPOSITORY`: the time of their
@@ -77,8 +78,8 @@ that identity, so that a revision is measured once per repository, and `just com
 parts of the identities that differ.
 
 `just compare` warns when a measure degrades by more than its threshold (instructions: 1 %; CPU
-time, wall time, peak memory, the times to the first full and complete screens and until the whole
-content is parsed, the longest refresh, the fastest time of a benchmark and the time of the test
+time, wall time, peak memory, the times to the first full, complete and colored screens and until
+the whole content is parsed, the longest refresh, the fastest time of a benchmark and the time of the test
 suite: 5 %) or exceeds a target of the README (500 MB, 200 ms to open and quit, 1 s to the first
 complete screen, 200 ms to the first full screen, 500 ms to refresh), and then exits with an error.
 Since times vary between runs of the same binary, a time that degrades by more than its threshold

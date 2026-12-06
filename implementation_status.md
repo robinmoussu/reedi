@@ -626,33 +626,39 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] `just compare` applies the 5 % threshold of the times, with their notes, to the times to the
    first full and complete screens and to the longest refresh
 
- - [ ] `--timing` also writes the time from start until the whole content is parsed (the files of
+ - [x] `--timing` also writes the time from start until the whole content is parsed (the files of
    all the revisions whose grammar is built at startup), which `just measure` saves as
    `whole_content_parsed_ms`, with the 5 % threshold of the times
 
- - [ ] the keys of `--send-keys` are pressed as soon as the first screen is drawn; quitting stops
+ - [x] the keys of `--send-keys` are pressed as soon as the first screen is drawn; quitting stops
    the work in the background at once
 
- - [ ] a hidden `--send-keys-after-parse <keys>` option, used instead of `--send-keys`, replays its
+ - [x] a hidden `--send-keys-after-parse <keys>` option, used instead of `--send-keys`, replays its
    keys once the whole content is parsed and the rows of all the revisions are built
 
- - [ ] `just measure` also runs, on both terminals:
+ - [x] `just measure` also runs, on both terminals:
    - `open`: opened, then `q` with `--send-keys`; its wall time has the README's 200 ms target
    - `half-page`: `d` until the last row is displayed, every key drawn, with
      `--send-keys-after-parse`; its longest refresh is the longest, over the refreshes, of the
      fastest of the 5 runs; the 500 ms target applies to it
 
- - [ ] the `scroll` scenario replays its keys with `--send-keys-after-parse`
+ - [x] the `scroll` scenario replays its keys with `--send-keys-after-parse`
 
- - [-] fake data update (new commits, displayed first):
-   - [ ] a commit for syntax highlighting:
-     - [ ] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain
+ - [x] the syntax colors appear after the text: the first complete screen is the first one
+   displaying the rows of all the revisions, wrapped, without waiting for the syntax colors;
+   `--timing` also writes the time to the first colored screen (the first complete screen whose
+   displayed revisions have their syntax colors), which `just measure` saves as
+   `first_colored_screen_ms`, with the 5 % threshold of the times and no target
+
+ - [x] fake data update (new commits, displayed first):
+   - [x] a commit for syntax highlighting:
+     - [x] a Rust, a C++, a Python and a Markdown file, a file with an unknown extension (plain
        text) and a `Makefile` (known file name without extension)
-     - [ ] in the C++ file, a multi-line comment (`/* … */`) with a very long text identical
+     - [x] in the C++ file, a multi-line comment (`/* … */`) with a very long text identical
        before and after, containing a change, with a hunk starting inside the comment
-     - [ ] in the C++ file, a `/*` line added above an unchanged line, so that this line is code
+     - [x] in the C++ file, a `/*` line added above an unchanged line, so that this line is code
        on the left and comment on the right
-     - [ ] a script without extension, starting with a `#!` line
+     - [x] a script without extension, starting with a `#!` line
    - [x] a commit for moved lines:
      - [x] the lines `abcd` become `acbd`, with `b` modified inside
      - [x] the same, with `c` modified inside
@@ -685,27 +691,28 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] the replacements of invisible characters keep their own style (their foreground color and
    modifiers, on the background of the emphasis)
 
- - [ ] `reedi-highlight` (MPL-2.0): the syntax highlighting internals of helix extracted into a
+ - [x] `reedi-highlight` (MPL-2.0): the syntax highlighting internals of helix extracted into a
    library, attributing helix's authors (an `AUTHORS` file and a notice in each derived file); its
    README says it is a fork of helix internals
 
- - [ ] per language syntax highlighting (both versions of each file are parsed whole in the
-   background; only the lines displayed on the screen are highlighted)
- - [ ] use only foreground color, not style, not background
- - [ ] only the lines of the hunks have syntax highlighting (all lines included unmodified)
- - [ ] the `monochrome` theme has no syntax colors
- - [ ] language detected like helix (file name, then `#!` line)
- - [ ] `syntax-theme` setting, then helix's `theme` (a single name only if its background brightness
+ - [x] per language syntax highlighting (both versions of each file are parsed whole in the
+   background, the revisions nearest to the screen first; only the lines of the hunks are
+   highlighted, and the parsed versions are not kept)
+ - [x] use only foreground color, not style, not background
+ - [x] only the lines of the hunks have syntax highlighting (all lines included unmodified)
+ - [x] the `monochrome` theme has no syntax colors
+ - [x] language detected like helix (file name, then `#!` line)
+ - [x] `syntax-theme` setting, then helix's `theme` (a single name only if its background brightness
    matches), then `monokai`/`github_light`
- - [ ] visible `--grammar fetch`/`--grammar build`; `network` cargo feature (on by default),
+ - [x] visible `--grammar fetch`/`--grammar build`; `network` cargo feature (on by default),
    without it fetch prints how to fill the runtime directory by hand
- - [ ] missing grammars of the files of the displayed revisions fetched and built in the background
+ - [x] missing grammars of the files of the displayed revisions fetched and built in the background
    (`build-grammars`, default `true`)
- - [ ] queries and themes built into the binary, written to the runtime directory, rewritten after
+ - [x] queries and themes built into the binary, written to the runtime directory, rewritten after
    an update
- - [ ] warning dialog for a missing compiler and for lasting failures (`n`: never again, state
+ - [x] warning dialog for a missing compiler and for lasting failures (`n`: never again, state
    file); unreachable network silent
- - [ ] user themes and queries like helix
+ - [x] user themes and queries like helix
 
  - [ ] use tree-sitter to find the doc comment and doctest prefixes ignored by the move detection,
    instead of the hardcoded list (`///`, `//!`, `#`, `>>>`, `...`), which stays for the files

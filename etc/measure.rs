@@ -483,6 +483,10 @@ fn run(
             timing["first_complete_screen_ms"].as_f64(),
         ),
         (
+            "first_colored_screen_ms",
+            timing["first_colored_screen_ms"].as_f64(),
+        ),
+        (
             "whole_content_parsed_ms",
             timing["whole_content_parsed_ms"].as_f64(),
         ),

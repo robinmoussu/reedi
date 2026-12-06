@@ -2247,7 +2247,7 @@ pub fn rows(
 /// indexes starting at 0, and its number of lines. Its last row is the separator with the next
 /// revision, which belongs to the next revision.
 #[allow(clippy::too_many_arguments)]
-fn revision_rows(
+pub fn revision_rows(
     revisions: &[Revision],
     revision_index: usize,
     pairs_cache: &PairsCache,
@@ -2266,47 +2266,26 @@ fn revision_rows(
     Ok((rows.rows, rows.lines_count))
 }
 
-/// Build again, in `rows` (the rows of all the `revisions`, see [`rows()`]), the rows of the revision
-/// `revision_index`, with the syntax colors of `colors`. Fails if a text area outside of the hunks
-/// is too narrow to display a grapheme cluster of its line.
-#[allow(clippy::too_many_arguments)]
-pub fn rewrap_revision(
+/// Replace, in `rows` (the rows of all the `revisions_count` revisions, see [`rows()`]), the rows
+/// of the revision `revision_index` by `revision_rows`, its rows built again (see
+/// [`revision_rows()`]) for the same widths, displaying its `lines_count` lines.
+pub fn replace_revision_rows(
     rows: &mut Vec<Row>,
-    revisions: &[Revision],
     revision_index: usize,
-    pairs_cache: &PairsCache,
-    width: u16,
-    left_width: u16,
-    theme: &Theme,
-    colors: Option<&RevisionsColors>,
-    dates: &DateDisplay,
-) -> Result<(), TooNarrow> {
-    let not_cancelled = AtomicBool::new(false);
-    let (revision_rows, lines_count) = match revision_rows(
-        revisions,
-        revision_index,
-        pairs_cache,
-        width,
-        left_width,
-        theme,
-        colors,
-        dates,
-        &not_cancelled,
-    ) {
-        Ok(result) => result,
-        Err(RowsError::TooNarrow(error)) => return Err(error),
-        Err(RowsError::Cancelled) => unreachable!("the rows are never cancelled"),
-    };
+    revision_rows: Vec<Row>,
+    lines_count: usize,
+    revisions_count: usize,
+) {
     // The rows of a revision follow the separator with the previous one.
     let start = match revision_index {
         0 => 0,
         _ => rows.partition_point(|row| row.revision_index < revision_index) + 1,
     };
     let Some(first_line_index) = rows.get(start).map(|row| row.line_index) else {
-        return Ok(());
+        return;
     };
     let end = rows.partition_point(|row| row.line_index < first_line_index + lines_count);
-    let last_revision_index = revisions.len() - 1;
+    let last_revision_index = revisions_count - 1;
     rows.splice(
         start..end,
         revision_rows.into_iter().map(|row| Row {
@@ -2315,7 +2294,6 @@ pub fn rewrap_revision(
             ..row
         }),
     );
-    Ok(())
 }
 
 /// What a sticky file name is built from (see [`sticky_file_name()`]).
@@ -7258,7 +7236,7 @@ mod tests {
     }
 
     #[test]
-    fn revision_rewrapped_with_its_colors_is_like_all_the_revisions_rewrapped() {
+    fn revision_rows_replaced_with_its_colors_are_like_all_the_rows_built_with_them() {
         // Several revisions, so that the rewrapped one has neighbors, or is the last one.
         let commits = [
             commit_of_a_modified_line(),
@@ -7295,8 +7273,7 @@ mod tests {
             let mut rows = all_rows(None);
             // The colors change the rows.
             assert_ne!(rows, all_rows(Some(&colors)));
-            rewrap_revision(
-                &mut rows,
+            let (revision_rows, lines_count) = super::revision_rows(
                 &revisions,
                 revision_index,
                 &pairs_cache,
@@ -7305,8 +7282,16 @@ mod tests {
                 &theme,
                 Some(&colors),
                 &dates,
+                &NOT_CANCELLED,
             )
             .unwrap();
+            replace_revision_rows(
+                &mut rows,
+                revision_index,
+                revision_rows,
+                lines_count,
+                revisions.len(),
+            );
             assert_eq!(rows, all_rows(Some(&colors)), "{revision_index}");
         }
     }

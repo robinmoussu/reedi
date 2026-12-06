@@ -1,5 +1,6 @@
 //! Terminal handling and event loop.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -10,7 +11,9 @@ use std::ops::Range;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -42,8 +45,6 @@ use ratatui::crossterm::terminal;
 use ratatui::crossterm::terminal::EnterAlternateScreen;
 use reedi_crossterm_compat::PointerShape;
 use reedi_crossterm_compat::SetPointerShape;
-use reedi_highlight::syntax::Language;
-use reediif::model::FileDiff;
 
 use crate::config::UnknownSetting;
 use crate::date::DateDisplay;
@@ -56,10 +57,9 @@ use crate::state::State;
 use crate::state::Warning;
 use crate::syntax;
 use crate::syntax::BuildEvent;
+use crate::syntax::FileColors;
 use crate::syntax::Highlighting;
-use crate::syntax::ParsedFile;
 use crate::syntax::RevisionsColors;
-use crate::syntax::RevisionsParses;
 use crate::syntax::SyntaxSettings;
 use crate::theme::Theme;
 use crate::view;
@@ -267,9 +267,12 @@ fn navigate(
 pub struct Timing {
     /// From the start of `reedi` until the first frame displaying rows is drawn.
     pub first_full_screen: Option<Duration>,
-    /// From the start of `reedi` until the first frame fully displaying its rows (wrapped, with the
-    /// syntax colors of the files whose grammar is built at startup) is drawn.
+    /// From the start of `reedi` until the first frame displaying the rows of all the revisions,
+    /// wrapped for the screen, is drawn.
     pub first_complete_screen: Option<Duration>,
+    /// From the start of `reedi` until the first complete frame whose rows also have the syntax
+    /// colors of their revisions (computed in the background) is drawn.
+    pub first_colored_screen: Option<Duration>,
     /// From the start of `reedi` until the displayed files of all the revisions whose grammar is
     /// built at startup are parsed.
     pub whole_content_parsed: Option<Duration>,
@@ -279,8 +282,8 @@ pub struct Timing {
 
 impl Timing {
     /// The durations in milliseconds, as JSON: `{"first_full_screen_ms": …,
-    /// "first_complete_screen_ms": …, "whole_content_parsed_ms": …, "refresh_ms": […]}` (`null`
-    /// for what doesn't happen).
+    /// "first_complete_screen_ms": …, "first_colored_screen_ms": …, "whole_content_parsed_ms": …,
+    /// "refresh_ms": […]}` (`null` for what doesn't happen).
     pub fn to_json(&self) -> String {
         let milliseconds = |duration: &Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
         let first_full_screen = self
@@ -289,6 +292,10 @@ impl Timing {
             .map_or("null".to_string(), milliseconds);
         let first_complete_screen = self
             .first_complete_screen
+            .as_ref()
+            .map_or("null".to_string(), milliseconds);
+        let first_colored_screen = self
+            .first_colored_screen
             .as_ref()
             .map_or("null".to_string(), milliseconds);
         let whole_content_parsed = self
@@ -304,6 +311,7 @@ impl Timing {
         format!(
             "{{\"first_full_screen_ms\": {first_full_screen}, \
              \"first_complete_screen_ms\": {first_complete_screen}, \
+             \"first_colored_screen_ms\": {first_colored_screen}, \
              \"whole_content_parsed_ms\": {whole_content_parsed}, \"refresh_ms\": [{refreshes}]}}\n"
         )
     }
@@ -329,8 +337,9 @@ pub enum Drawing {
 ///
 /// Like `less`, the alternate screen is used, and the screen is redrawn when its size changes.
 /// The rows are rewrapped in the background, the previous ones being displayed meanwhile. The
-/// files are parsed in the background, and the syntax colors of a revision are computed when it is
-/// displayed. The mouse events are captured while running.
+/// syntax colors are computed in the background, those of the revisions nearest to the screen
+/// first, and the rows displayed on and around the screen are built again with them in the
+/// background: they appear after the text. The mouse events are captured while running.
 ///
 /// When quitting, the terminal is restored, then `quit` is called with how fast the screen was
 /// displayed since `start`, and refreshed, without waiting for the work in the background. Fails
@@ -405,16 +414,14 @@ pub fn run(
         } else {
             None
         };
-        let parses = settings
-            .syntax
-            .as_ref()
-            .map(|_| RevisionsParses::new(revisions.len()));
         let colors = settings
             .syntax
             .as_ref()
             .map(|_| RevisionsColors::new(revisions.len()));
-        // Whether the displayed rows of each revision have its syntax colors.
-        let mut colored_rows = vec![false; revisions.len()];
+        // The syntax colors the displayed rows of each revision are known to be built with.
+        let mut rows_colors: Vec<Option<Arc<[FileColors]>>> = vec![None; revisions.len()];
+        // Whether the rows of each revision are being built with its syntax colors.
+        let mut pending_rows = vec![false; revisions.len()];
         let mut state = state::read();
         // The warnings waiting for the displayed modal to be closed.
         let mut pending_modals = VecDeque::new();
@@ -428,27 +435,19 @@ pub fn run(
                 colors.as_ref(),
                 &settings.dates,
             );
-            let mut colorizer = match (&settings.syntax, &parses, &colors) {
-                (Some(syntax), Some(parses), Some(colors)) => {
-                    Colorizer::start(scope, revisions, syntax, parses, colors, &state)
+            let rows_inputs = RowsInputs {
+                revisions,
+                pairs_cache: &pairs_cache,
+                theme: &settings.theme,
+                dates: &settings.dates,
+            };
+            let mut colorizer = match (&settings.syntax, &colors) {
+                (Some(syntax), Some(colors)) => {
+                    Colorizer::start(scope, rows_inputs, syntax, colors, &state)
                 }
                 _ => None,
             };
             loop {
-                if let Some(colorizer) = &mut colorizer {
-                    let was_parsing = colorizer.is_parsing();
-                    let (uncolored, warnings) = colorizer.poll(&mut state);
-                    for revision_index in uncolored {
-                        colored_rows[revision_index] = false;
-                    }
-                    if was_parsing
-                        && colorizer.whole_content_parsed
-                        && timing.whole_content_parsed.is_none()
-                    {
-                        timing.whole_content_parsed = Some(start.elapsed());
-                    }
-                    pending_modals.extend(warnings);
-                }
                 if error_modal.is_none() {
                     error_modal = pending_modals.pop_front();
                 }
@@ -466,41 +465,92 @@ pub fn run(
                     replace_rows(&mut rows, new_rows, &mut viewport, mouse.drag_anchor);
                     rows_widths = Some(widths);
                     rows_display_all_revisions = true;
-                    colored_rows.fill(false);
+                    // Their colors are unknown: those displayed are built again.
+                    rows_colors.fill(None);
                 }
                 if !rewrapper.is_running() {
                     mouse.forget_released_drag();
                 }
-                if rows_replaced || size != Some(screen) {
+                let mut rows_spliced = false;
+                if let Some(colorizer) = &mut colorizer {
+                    let was_parsed = colorizer.whole_content_parsed;
+                    let (built_rows, warnings) = colorizer.poll(&mut state);
+                    if !was_parsed
+                        && colorizer.whole_content_parsed
+                        && timing.whole_content_parsed.is_none()
+                    {
+                        timing.whole_content_parsed = Some(start.elapsed());
+                    }
+                    pending_modals.extend(warnings);
+                    for built in built_rows {
+                        rows_spliced = true;
+                        pending_rows[built.revision_index] = false;
+                        // Rows built for other widths are dropped, and built again if needed.
+                        if rows_display_all_revisions && rows_widths == Some(built.widths) {
+                            let (revision_rows, lines_count) = match built.rows {
+                                Ok(result) => result,
+                                Err(RowsError::TooNarrow(error)) => {
+                                    return Err(io::Error::other(error));
+                                }
+                                Err(RowsError::Cancelled) => {
+                                    unreachable!("the rows of a revision are never cancelled")
+                                }
+                            };
+                            view::replace_revision_rows(
+                                &mut rows,
+                                built.revision_index,
+                                revision_rows,
+                                lines_count,
+                                revisions.len(),
+                            );
+                            rows_colors[built.revision_index] = built.colors;
+                        }
+                    }
+                }
+                if rows_replaced || rows_spliced || size != Some(screen) {
                     viewport.resize(rows.len(), height);
                     size = Some(screen);
                 }
-                // The rows displayed on the screen get the syntax colors of their revisions.
                 viewport.fit(rows.len(), height);
                 let displayed_revision_indexes =
                     displayed_revision_indexes(&rows, viewport, height);
-                if let Some(colorizer) = &colorizer
-                    && rows_widths == Some(widths)
+                // While the rows of all the revisions are being built, only the colors of the
+                // revisions displayed around the screen are computed, so that both are fast.
+                if let Some(colorizer) = &colorizer {
+                    let rows_building = !rows_display_all_revisions || rewrapper.is_running();
+                    colorizer.set_focus(displayed_revision_indexes.start);
+                    let restriction = if rows_building {
+                        Some(displayed_revision_indexes_between(
+                            &rows,
+                            viewport.top.saturating_sub(height),
+                            viewport.top + 2 * height,
+                        ))
+                    } else {
+                        None
+                    };
+                    colorizer.restrict_to(restriction);
+                }
+                // The rows displayed on the screen, then those of the screens above and below, are
+                // built again with the syntax colors of their revisions.
+                if let (Some(colorizer), Some(colors), Some(rows_widths)) =
+                    (&colorizer, &colors, rows_widths)
+                    && rows_display_all_revisions
                 {
-                    for revision_index in displayed_revision_indexes.clone() {
-                        if colorizer.color(revision_index) {
-                            colored_rows[revision_index] = false;
-                        }
-                        if !colored_rows[revision_index] && colorizer.is_colored(revision_index) {
-                            view::rewrap_revision(
-                                &mut rows,
-                                revisions,
-                                revision_index,
-                                &pairs_cache,
-                                widths.width,
-                                widths.left_width,
-                                &settings.theme,
-                                colors.as_ref(),
-                                &settings.dates,
+                    colorizer.set_widths(rows_widths);
+                    let around = displayed_revision_indexes_between(
+                        &rows,
+                        viewport.top.saturating_sub(height),
+                        viewport.top + 2 * height,
+                    );
+                    for revision_index in displayed_revision_indexes.clone().chain(around) {
+                        if !pending_rows[revision_index]
+                            && needs_colored_rows(
+                                colors.get(revision_index),
+                                &rows_colors[revision_index],
                             )
-                            .map_err(io::Error::other)?;
-                            colored_rows[revision_index] = true;
-                            viewport.resize(rows.len(), height);
+                        {
+                            colorizer.request_rows(revision_index);
+                            pending_rows[revision_index] = true;
                         }
                     }
                 }
@@ -509,6 +559,7 @@ pub fn run(
                     && colorizer
                         .as_ref()
                         .is_none_or(|colorizer| colorizer.whole_content_parsed)
+                    && !pending_rows.contains(&true)
                 {
                     Parsing::Done
                 } else {
@@ -536,27 +587,39 @@ pub fn run(
                     if timing.first_full_screen.is_none() && !rows.is_empty() {
                         timing.first_full_screen = Some(drawn - start);
                     }
-                    if timing.first_complete_screen.is_none()
-                        && !rows.is_empty()
-                        && colorizer.as_ref().is_none_or(|colorizer| {
-                            rows_widths == Some(widths)
-                                && displayed_revision_indexes.clone().all(|revision_index| {
-                                    colorizer.is_colored(revision_index)
-                                        && colored_rows[revision_index]
+                    let complete = !rows.is_empty()
+                        && rows_display_all_revisions
+                        && rows_widths == Some(widths);
+                    if timing.first_complete_screen.is_none() && complete {
+                        timing.first_complete_screen = Some(drawn - start);
+                    }
+                    if timing.first_colored_screen.is_none()
+                        && complete
+                        && colors.as_ref().is_none_or(|colors| {
+                            displayed_revision_indexes.clone().all(|revision_index| {
+                                colors.get(revision_index).is_some_and(|revision_colors| {
+                                    !needs_colored_rows(
+                                        Some(revision_colors),
+                                        &rows_colors[revision_index],
+                                    )
                                 })
+                            })
                         })
                     {
-                        timing.first_complete_screen = Some(drawn - start);
+                        timing.first_colored_screen = Some(drawn - start);
                     }
                     if let Some(read) = key_read.take() {
                         timing.refreshes.push(drawn - read);
                     }
                 }
                 let poll_interval = if rewrapper.is_running()
-                    || colorizer.as_ref().is_some_and(Colorizer::is_parsing)
+                    || pending_rows.contains(&true)
+                    || colorizer
+                        .as_ref()
+                        .is_some_and(|colorizer| !colorizer.whole_content_parsed)
                 {
                     Some(REWRAP_POLL_INTERVAL)
-                } else if colorizer.as_ref().is_some_and(Colorizer::is_running) {
+                } else if colorizer.as_ref().is_some_and(Colorizer::is_building) {
                     Some(BACKGROUND_POLL_INTERVAL)
                 } else {
                     None
@@ -610,13 +673,31 @@ pub fn run(
 /// The indexes of the revisions whose rows are displayed on a screen `height` rows tall (without
 /// the status bar), from the row `viewport.top` of `rows`.
 fn displayed_revision_indexes(rows: &[Row], viewport: Viewport, height: usize) -> Range<usize> {
-    let displayed = rows
-        .get(viewport.top..rows.len().min(viewport.top + height))
-        .unwrap_or_default();
+    displayed_revision_indexes_between(rows, viewport.top, viewport.top + height)
+}
+
+/// The indexes of the revisions whose rows are among the rows `top..bottom` of `rows`.
+fn displayed_revision_indexes_between(rows: &[Row], top: usize, bottom: usize) -> Range<usize> {
+    let displayed = rows.get(top..rows.len().min(bottom)).unwrap_or_default();
     match (displayed.first(), displayed.last()) {
         (Some(first), Some(last)) => first.revision_index..last.revision_index + 1,
         _ => 0..0,
     }
+}
+
+/// Whether the rows of a revision whose syntax colors are `colors`, if computed, are to be built
+/// again with them, being built with `rows_colors`, if known: unless they are built with the same
+/// colors, or the revision has none.
+fn needs_colored_rows(
+    colors: Option<Arc<[FileColors]>>,
+    rows_colors: &Option<Arc<[FileColors]>>,
+) -> bool {
+    colors.is_some_and(|colors| {
+        rows_colors
+            .as_ref()
+            .is_none_or(|rows_colors| !Arc::ptr_eq(rows_colors, &colors))
+            && !colors.iter().all(FileColors::is_empty)
+    })
 }
 
 /// Run `f` on the terminal, set up like [`ratatui::run()`] does and capturing the mouse events,
@@ -686,7 +767,8 @@ impl SentKeys {
 /// Whether the keys of `--send-keys-after-parse` can be pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Parsing {
-    /// The whole content is parsed, and the rows of all the revisions are built.
+    /// The whole content is parsed, and the rows of all the revisions are built, with the syntax
+    /// colors of those displayed around the screen.
     Done,
     InProgress,
 }
@@ -885,177 +967,324 @@ fn receive_revisions(
     })
 }
 
-/// The displayed files of the revisions being parsed in the background. Dropping it cancels it.
-struct ParseJob {
-    cancellation: Arc<AtomicBool>,
-    /// Receives the index of each revision whose files are parsed.
-    parsed: Receiver<usize>,
+/// What the rows of a revision are built from, but their widths and syntax colors.
+#[derive(Clone, Copy)]
+struct RowsInputs<'env> {
+    revisions: &'env [Revision],
+    pairs_cache: &'env PairsCache,
+    theme: &'env Theme,
+    dates: &'env DateDisplay,
 }
 
-impl ParseJob {
-    /// Start parsing, in threads of `scope`, the displayed files of each of `revisions` with
-    /// `highlighting`, in the order they are displayed, setting them in `parses` (made for
-    /// `revisions`).
-    fn spawn<'scope, 'env>(
-        scope: &'scope Scope<'scope, 'env>,
-        revisions: &'env [Revision],
-        highlighting: Arc<Highlighting>,
-        parses: &'env RevisionsParses,
-    ) -> Self {
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let (sender, parsed) = mpsc::channel();
-        let thread_cancellation = Arc::clone(&cancellation);
-        scope.spawn(move || {
-            // Each language is compiled before the first file that needs it, as a task of its
-            // own: the files of the same language don't wait for the first one, and the languages
-            // are compiled in parallel.
-            let mut compiled = BTreeSet::new();
-            let tasks: Vec<_> = revisions
-                .iter()
-                .enumerate()
-                .flat_map(|(revision_index, revision)| {
-                    let files = view::displayed_files(revision);
-                    let languages: BTreeSet<_> = files
-                        .iter()
-                        .flat_map(|file| highlighting.languages(file))
-                        .filter(|language| compiled.insert(*language))
-                        .collect();
-                    languages
-                        .into_iter()
-                        .map(ParseTask::Compile)
-                        .chain(files.iter().enumerate().map(move |(file_index, file)| {
-                            ParseTask::File { revision_index, file_index, file }
-                        }))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            let revisions_parses: Vec<_> = revisions
-                .iter()
-                .map(|revision| {
-                    Mutex::new(RevisionParses::new(view::displayed_files(revision).len()))
-                })
-                .collect();
-            // The revisions without displayed files are parsed at once.
-            for (revision_index, revision_parses) in revisions_parses.iter().enumerate() {
-                let mut revision_parses = revision_parses
-                    .lock()
-                    .expect("no thread panics while holding the lock");
-                if let Some(files) = revision_parses.take_files() {
-                    parses.set(revision_index, files);
-                    let _ = sender.send(revision_index);
-                }
-            }
-            let next_task_index = AtomicUsize::new(0);
-            let run_next_tasks = || {
-                while let Some(task) = tasks.get(next_task_index.fetch_add(1, Ordering::Relaxed)) {
-                    if thread_cancellation.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let (revision_index, file_index, file) = match *task {
-                        ParseTask::Compile(language) => {
-                            highlighting.compile(language);
-                            continue;
-                        }
-                        ParseTask::File { revision_index, file_index, file } => {
-                            (revision_index, file_index, file)
-                        }
-                    };
-                    let parsed_file = highlighting.parse(file);
-                    let mut revision_parses = revisions_parses[revision_index]
-                        .lock()
-                        .expect("no thread panics while holding the lock");
-                    revision_parses.files[file_index] = Some(parsed_file);
-                    if let Some(files) = revision_parses.take_files() {
-                        parses.set(revision_index, files);
-                        // The job may have been dropped.
-                        let _ = sender.send(revision_index);
-                    }
-                }
-            };
-            let threads_count = log::threads_count().min(tasks.len()).max(1);
-            thread::scope(|scope| {
-                for _ in 0..threads_count {
-                    scope.spawn(run_next_tasks);
-                }
-            });
-        });
-        Self { cancellation, parsed }
-    }
+/// The syntax colors of the displayed files of the revisions, computed in the background, those of
+/// the revisions nearest to the screen first, and the rows of the revisions built again with them.
+/// Dropping it cancels it.
+struct ColorJob {
+    queue: Arc<ColorQueue>,
+    /// Receives what the threads computed.
+    events: Receiver<ColorEvent>,
 }
 
-/// A task of the threads parsing the files.
-enum ParseTask<'a> {
-    /// Compile the highlights of a language.
-    Compile(Language),
-    /// Parse the displayed file `file_index` of the revision `revision_index`.
+/// What the threads of a [`ColorJob`] computed.
+enum ColorEvent {
+    /// The displayed files of all the revisions are parsed (and their colors computed).
+    WholeContentParsed,
+    Rows(BuiltRows),
+}
+
+/// The rows of a revision, built in the background.
+struct BuiltRows {
+    revision_index: usize,
+    widths: Widths,
+    /// The syntax colors of the revision they are built with, if it had some.
+    colors: Option<Arc<[FileColors]>>,
+    /// The rows, their line indexes starting at 0, and the number of lines of the revision (see
+    /// [`view::revision_rows()`]).
+    rows: Result<(Vec<Row>, usize), RowsError>,
+}
+
+/// The work shared by the threads of a [`ColorJob`].
+struct ColorQueue {
+    tasks: Mutex<ColorTasks>,
+    /// Notified when a task can start, and when the job is dropped.
+    changed: Condvar,
+    cancellation: AtomicBool,
+    /// The index of the first revision displayed on the screen.
+    focus: AtomicUsize,
+}
+
+/// The work of a [`ColorJob`] not started yet.
+struct ColorTasks {
+    /// By revision whose displayed files are not all started, the index of the next one.
+    next_file_indexes: BTreeMap<usize, usize>,
+    /// By revision, the colors of its displayed files computed so far, until they all are.
+    files_colors: Vec<Vec<Option<FileColors>>>,
+    /// The number of displayed files whose colors are not computed yet.
+    remaining_files_count: usize,
+    /// The revisions whose rows are to be built, in the order they are requested.
+    rows_requests: VecDeque<usize>,
+    /// The widths the rows are built for, once known.
+    widths: Option<Widths>,
+    /// The only revisions whose colors are computed, if they are restricted (see
+    /// [`ColorJob::restrict_to()`]).
+    restriction: Option<Range<usize>>,
+}
+
+/// A task of the threads of a [`ColorJob`].
+enum ColorTask {
+    /// Compute the syntax colors of the displayed file `file_index` of the revision
+    /// `revision_index`.
     File {
         revision_index: usize,
         file_index: usize,
-        file: &'a FileDiff,
+    },
+    /// Build the rows of the revision `revision_index` for `widths`.
+    Rows {
+        revision_index: usize,
+        widths: Widths,
     },
 }
 
-/// The displayed files of a revision, being parsed.
-struct RevisionParses {
-    /// Each file, once parsed.
-    files: Vec<Option<ParsedFile>>,
+impl ColorTasks {
+    /// Take the next task: the rows requested first, else the next displayed file of the revision
+    /// nearest to the revision `focus_index` (the one below it on a tie), among those of the
+    /// restriction, if any.
+    fn take_next(&mut self, focus_index: usize) -> Option<ColorTask> {
+        if let Some(widths) = self.widths
+            && let Some(revision_index) = self.rows_requests.pop_front()
+        {
+            return Some(ColorTask::Rows { revision_index, widths });
+        }
+        let allowed = self.restriction.clone().unwrap_or(0..usize::MAX);
+        let middle = focus_index.clamp(allowed.start, allowed.end);
+        let below = self.next_file_indexes.range(middle..allowed.end).next();
+        let above = self
+            .next_file_indexes
+            .range(allowed.start..middle)
+            .next_back();
+        let revision_index = match (above, below) {
+            (Some((&above, _)), Some((&below, _))) if focus_index - above < below - focus_index => {
+                above
+            }
+            (_, Some((&below, _))) => below,
+            (above, None) => *above?.0,
+        };
+        let next_file_index = self
+            .next_file_indexes
+            .get_mut(&revision_index)
+            .expect("the revision has files not started");
+        let file_index = *next_file_index;
+        *next_file_index += 1;
+        if *next_file_index == self.files_colors[revision_index].len() {
+            self.next_file_indexes.remove(&revision_index);
+        }
+        Some(ColorTask::File { revision_index, file_index })
+    }
 }
 
-impl RevisionParses {
-    /// No file parsed yet among `files_count` files.
-    fn new(files_count: usize) -> Self {
-        Self {
-            files: iter::repeat_with(|| None).take(files_count).collect(),
+impl ColorJob {
+    /// Start computing, in threads of `scope`, the syntax colors of the displayed files of each
+    /// revision of `inputs` with `highlighting`, those of the revisions nearest to the focus (see
+    /// [`Self::set_focus()`]) first, setting them in `colors` (made for these revisions), and
+    /// building the rows requested with [`Self::request_rows()`].
+    fn spawn<'scope, 'env>(
+        scope: &'scope Scope<'scope, 'env>,
+        inputs: RowsInputs<'env>,
+        highlighting: Arc<Highlighting>,
+        colors: &'env RevisionsColors,
+    ) -> Self {
+        let revisions = inputs.revisions;
+        let files_colors: Vec<Vec<Option<FileColors>>> = revisions
+            .iter()
+            .map(|revision| {
+                iter::repeat_with(|| None)
+                    .take(view::displayed_files(revision).len())
+                    .collect()
+            })
+            .collect();
+        // The revisions without displayed files are colored at once.
+        for (revision_index, revision_files_colors) in files_colors.iter().enumerate() {
+            if revision_files_colors.is_empty() {
+                colors.set(revision_index, Arc::new([]));
+            }
+        }
+        let next_file_indexes = files_colors
+            .iter()
+            .enumerate()
+            .filter(|(_, revision_files_colors)| !revision_files_colors.is_empty())
+            .map(|(revision_index, _)| (revision_index, 0))
+            .collect();
+        let remaining_files_count = files_colors.iter().map(Vec::len).sum();
+        let queue = Arc::new(ColorQueue {
+            tasks: Mutex::new(ColorTasks {
+                next_file_indexes,
+                files_colors,
+                remaining_files_count,
+                rows_requests: VecDeque::new(),
+                widths: None,
+                restriction: None,
+            }),
+            changed: Condvar::new(),
+            cancellation: AtomicBool::new(false),
+            focus: AtomicUsize::new(0),
+        });
+        let (sender, events) = mpsc::channel();
+        if remaining_files_count == 0 {
+            let _ = sender.send(ColorEvent::WholeContentParsed);
+        }
+        for _ in 0..log::threads_count() {
+            let queue = Arc::clone(&queue);
+            let highlighting = Arc::clone(&highlighting);
+            let sender = sender.clone();
+            scope.spawn(move || {
+                while let Some(task) = queue.wait_for_task() {
+                    let event = match task {
+                        ColorTask::File { revision_index, file_index } => {
+                            let file =
+                                &view::displayed_files(&revisions[revision_index])[file_index];
+                            let file_colors = highlighting.hunk_colors(file);
+                            let mut tasks = queue.lock_tasks();
+                            let revision_files_colors = &mut tasks.files_colors[revision_index];
+                            revision_files_colors[file_index] = Some(file_colors);
+                            if revision_files_colors.iter().all(Option::is_some) {
+                                colors.set(
+                                    revision_index,
+                                    revision_files_colors.drain(..).flatten().collect(),
+                                );
+                            }
+                            tasks.remaining_files_count -= 1;
+                            if tasks.remaining_files_count > 0 {
+                                continue;
+                            }
+                            ColorEvent::WholeContentParsed
+                        }
+                        ColorTask::Rows { revision_index, widths } => {
+                            let revision_colors = colors.get(revision_index);
+                            let rows = view::revision_rows(
+                                revisions,
+                                revision_index,
+                                inputs.pairs_cache,
+                                widths.width,
+                                widths.left_width,
+                                inputs.theme,
+                                Some(colors),
+                                inputs.dates,
+                                &queue.cancellation,
+                            );
+                            ColorEvent::Rows(BuiltRows {
+                                revision_index,
+                                widths,
+                                colors: revision_colors,
+                                rows,
+                            })
+                        }
+                    };
+                    // The job may have been dropped.
+                    let _ = sender.send(event);
+                }
+            });
+        }
+        Self { queue, events }
+    }
+
+    /// Build the rows of the revision `revision_index` with its syntax colors, before computing
+    /// other colors, once the widths are set (see [`Self::set_widths()`]).
+    fn request_rows(&self, revision_index: usize) {
+        self.queue
+            .lock_tasks()
+            .rows_requests
+            .push_back(revision_index);
+        self.queue.changed.notify_one();
+    }
+
+    /// Build the rows for `widths` from now on.
+    fn set_widths(&self, widths: Widths) {
+        let mut tasks = self.queue.lock_tasks();
+        if tasks.widths != Some(widths) {
+            tasks.widths = Some(widths);
+            self.queue.changed.notify_all();
         }
     }
 
-    /// Take all the parsed files, if they are all parsed.
-    fn take_files(&mut self) -> Option<Arc<[ParsedFile]>> {
-        if self.files.iter().all(Option::is_some) {
-            Some(self.files.drain(..).flatten().collect())
-        } else {
-            None
+    /// Compute first the colors of the revisions nearest to the revision `revision_index`.
+    fn set_focus(&self, revision_index: usize) {
+        self.queue.focus.store(revision_index, Ordering::Relaxed);
+    }
+
+    /// Compute only the colors of the revisions `revision_indexes`, if any, otherwise of all of
+    /// them.
+    fn restrict_to(&self, revision_indexes: Option<Range<usize>>) {
+        let mut tasks = self.queue.lock_tasks();
+        if tasks.restriction != revision_indexes {
+            tasks.restriction = revision_indexes;
+            self.queue.changed.notify_all();
         }
     }
 }
 
-impl Drop for ParseJob {
+impl ColorQueue {
+    fn lock_tasks(&self) -> MutexGuard<'_, ColorTasks> {
+        self.tasks
+            .lock()
+            .expect("no thread panics while holding the lock")
+    }
+
+    /// Wait for the next task and take it. `None` once the job is dropped.
+    fn wait_for_task(&self) -> Option<ColorTask> {
+        let mut tasks = self.lock_tasks();
+        loop {
+            if self.cancellation.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(task) = tasks.take_next(self.focus.load(Ordering::Relaxed)) {
+                return Some(task);
+            }
+            tasks = self
+                .changed
+                .wait(tasks)
+                .expect("no thread panics while holding the lock");
+        }
+    }
+}
+
+impl Drop for ColorJob {
     fn drop(&mut self) {
-        self.cancellation.store(true, Ordering::Relaxed);
+        self.queue.cancellation.store(true, Ordering::Relaxed);
+        // Under the lock, so that no thread is between its check and its wait.
+        let _tasks = self.queue.lock_tasks();
+        self.queue.changed.notify_all();
     }
 }
 
-/// Parses the displayed files of the revisions in the background, again each time grammars are
-/// built in the background (with `build-grammars`), and computes the syntax colors of a revision
-/// once it is displayed.
+/// Computes the syntax colors of the displayed files of the revisions in the background, again
+/// each time grammars are built in the background (with `build-grammars`), and the rows requested
+/// with them.
 struct Colorizer<'scope, 'env> {
     scope: &'scope Scope<'scope, 'env>,
-    revisions: &'env [Revision],
+    inputs: RowsInputs<'env>,
     settings: &'env SyntaxSettings,
-    parses: &'env RevisionsParses,
     colors: &'env RevisionsColors,
-    highlighting: Arc<Highlighting>,
-    job: Option<ParseJob>,
+    job: ColorJob,
     /// The events of the grammars built in the background, until they are all processed.
     builds: Option<Receiver<BuildEvent>>,
     /// The error of the compiler, if it cannot be run.
     missing_compiler: Option<String>,
     /// The grammars that cannot be fetched or built, with their error.
     failures: Vec<(String, String)>,
-    /// Whether the files whose grammar is built at startup are parsed: a parse job has finished.
+    /// Whether the files whose grammar is built at startup are parsed: a color job has parsed all
+    /// the displayed files.
     whole_content_parsed: bool,
 }
 
 impl<'scope, 'env> Colorizer<'scope, 'env> {
-    /// Start parsing, in threads of `scope`, the displayed files of `revisions` with `settings`,
-    /// setting them in `parses`, and building their missing grammars in the background (but those
-    /// that failed with this version according to `state`), if `settings` say so. The colors are
-    /// set in `colors`. `None` if the languages cannot be read.
+    /// Start computing, in threads of `scope`, the syntax colors of the displayed files of the
+    /// revisions of `inputs` with `settings`, setting them in `colors`, and building their missing
+    /// grammars in the background (but those that failed with this version according to `state`),
+    /// if `settings` say so. `None` if the languages cannot be read.
     fn start(
         scope: &'scope Scope<'scope, 'env>,
-        revisions: &'env [Revision],
+        inputs: RowsInputs<'env>,
         settings: &'env SyntaxSettings,
-        parses: &'env RevisionsParses,
         colors: &'env RevisionsColors,
         state: &State,
     ) -> Option<Self> {
@@ -1065,7 +1294,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         )?);
         let builds = if settings.build_grammars {
             let missing_grammars: BTreeSet<_> = highlighting
-                .missing_grammars(revisions.iter().flat_map(view::displayed_files))
+                .missing_grammars(inputs.revisions.iter().flat_map(view::displayed_files))
                 .into_iter()
                 .filter(|grammar| !state.has_failed(grammar))
                 .collect();
@@ -1082,17 +1311,10 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         };
         Some(Self {
             scope,
-            revisions,
+            inputs,
             settings,
-            parses,
             colors,
-            job: Some(ParseJob::spawn(
-                scope,
-                revisions,
-                Arc::clone(&highlighting),
-                parses,
-            )),
-            highlighting,
+            job: ColorJob::spawn(scope, inputs, highlighting, colors),
             builds,
             missing_compiler: None,
             failures: Vec::new(),
@@ -1100,62 +1322,46 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         })
     }
 
-    /// Whether files are being parsed.
-    fn is_parsing(&self) -> bool {
-        self.job.is_some()
+    /// Whether grammars are being built.
+    fn is_building(&self) -> bool {
+        self.builds.is_some()
     }
 
-    /// Whether files are being parsed, or grammars built.
-    fn is_running(&self) -> bool {
-        self.job.is_some() || self.builds.is_some()
+    /// See [`ColorJob::request_rows()`].
+    fn request_rows(&self, revision_index: usize) {
+        self.job.request_rows(revision_index);
     }
 
-    /// Compute the syntax colors of the revision `revision_index`, unless they are computed or its
-    /// files are not parsed yet. Return whether they are computed now.
-    fn color(&self, revision_index: usize) -> bool {
-        if self.colors.get(revision_index).is_some() {
-            return false;
-        }
-        let Some(parsed_files) = self.parses.get(revision_index) else {
-            return false;
-        };
-        let files = view::displayed_files(&self.revisions[revision_index]);
-        let files_colors: Arc<[_]> = files
-            .iter()
-            .zip(parsed_files.iter())
-            .map(|(file, parsed_file)| self.highlighting.hunk_colors(file, parsed_file))
-            .collect();
-        self.colors.set(revision_index, files_colors);
-        true
+    /// See [`ColorJob::set_widths()`].
+    fn set_widths(&self, widths: Widths) {
+        self.job.set_widths(widths);
     }
 
-    /// Whether the syntax colors of the revision `revision_index` are computed.
-    fn is_colored(&self, revision_index: usize) -> bool {
-        self.colors.get(revision_index).is_some()
+    /// See [`ColorJob::set_focus()`].
+    fn set_focus(&self, revision_index: usize) {
+        self.job.set_focus(revision_index);
     }
 
-    /// The revisions whose syntax colors are dropped since the previous poll, because their files
-    /// are parsed again, and the warnings to display. Once all the grammars are built, the
-    /// failures are remembered in `state` (and its file), and warned about, like a missing
-    /// compiler, unless the warning is silenced in `state`.
+    /// See [`ColorJob::restrict_to()`].
+    fn restrict_to(&self, revision_indexes: Option<Range<usize>>) {
+        self.job.restrict_to(revision_indexes);
+    }
+
+    /// The rows built since the previous poll, and the warnings to display. Once all the grammars
+    /// are built, the failures are remembered in `state` (and its file), and warned about, like a
+    /// missing compiler, unless the warning is silenced in `state`.
     ///
-    /// The files are parsed again when grammars are built.
-    fn poll(&mut self, state: &mut State) -> (Vec<usize>, Vec<ErrorModal>) {
-        let mut uncolored = Vec::new();
-        if let Some(job) = &self.job {
-            let messages = drain(&job.parsed);
-            for revision_index in messages.messages {
-                if self.colors.remove(revision_index) {
-                    uncolored.push(revision_index);
-                }
-            }
-            if messages.disconnected {
-                self.job = None;
-                self.whole_content_parsed = true;
+    /// The colors are computed again when grammars are built.
+    fn poll(&mut self, state: &mut State) -> (Vec<BuiltRows>, Vec<ErrorModal>) {
+        let mut built_rows = Vec::new();
+        for event in drain(&self.job.events).messages {
+            match event {
+                ColorEvent::WholeContentParsed => self.whole_content_parsed = true,
+                ColorEvent::Rows(rows) => built_rows.push(rows),
             }
         }
         let Some(builds) = &self.builds else {
-            return (uncolored, Vec::new());
+            return (built_rows, Vec::new());
         };
         let events = drain(builds);
         let mut built = false;
@@ -1172,17 +1378,12 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
             && let Some(highlighting) =
                 Highlighting::new(self.settings.runtime.clone(), self.settings.theme.clone())
         {
-            self.highlighting = Arc::new(highlighting);
             // Replaces (and cancels) the running job.
-            self.job = Some(ParseJob::spawn(
-                self.scope,
-                self.revisions,
-                Arc::clone(&self.highlighting),
-                self.parses,
-            ));
+            self.job =
+                ColorJob::spawn(self.scope, self.inputs, Arc::new(highlighting), self.colors);
         }
         if !finished {
-            return (uncolored, Vec::new());
+            return (built_rows, Vec::new());
         }
         self.builds = None;
         let mut warnings = Vec::new();
@@ -1204,7 +1405,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
                 warnings.push(ErrorModal::GrammarFailures(failures));
             }
         }
-        (uncolored, warnings)
+        (built_rows, warnings)
     }
 }
 
@@ -3463,18 +3664,79 @@ mod tests {
             .collect()
     }
 
+    /// The tasks of revisions of one displayed file each but the revision 3 (two files), the rows
+    /// of `rows_requests` being requested, and the colors restricted to `restriction`.
+    fn color_tasks(rows_requests: &[usize], restriction: Option<Range<usize>>) -> ColorTasks {
+        let files_colors = vec![
+            vec![None],
+            vec![None],
+            vec![None],
+            vec![None, None],
+            vec![None],
+        ];
+        ColorTasks {
+            next_file_indexes: (0..files_colors.len()).map(|index| (index, 0)).collect(),
+            remaining_files_count: files_colors.iter().map(Vec::len).sum(),
+            files_colors,
+            rows_requests: rows_requests.iter().copied().collect(),
+            widths: Some(Widths { width: 80, left_width: 40 }),
+            restriction,
+        }
+    }
+
+    /// The tasks taken from `tasks` until there is none, each as its revision and, for a file,
+    /// the index of the file.
+    fn taken_tasks(mut tasks: ColorTasks, focus_index: usize) -> Vec<(usize, Option<usize>)> {
+        iter::from_fn(|| tasks.take_next(focus_index))
+            .map(|task| match task {
+                ColorTask::Rows { revision_index, .. } => (revision_index, None),
+                ColorTask::File { revision_index, file_index } => {
+                    (revision_index, Some(file_index))
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn requested_rows_then_files_nearest_to_the_focus_are_taken_first() {
+        assert_eq!(
+            taken_tasks(color_tasks(&[4], None), /* focus_index */ 2),
+            [
+                (4, None),
+                (2, Some(0)),
+                // Below the focus on a tie.
+                (3, Some(0)),
+                (3, Some(1)),
+                (1, Some(0)),
+                (4, Some(0)),
+                (0, Some(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_files_of_the_restriction_are_taken() {
+        // The nearest revision to the focus, 1, is outside of the restriction.
+        assert_eq!(
+            taken_tasks(color_tasks(&[], Some(2..4)), /* focus_index */ 1),
+            [(2, Some(0)), (3, Some(0)), (3, Some(1))]
+        );
+    }
+
     #[test]
     fn timing_is_written_in_milliseconds() {
         let timing = Timing {
             first_full_screen: Some(Duration::from_micros(123_456)),
             first_complete_screen: Some(Duration::from_micros(234_567)),
+            first_colored_screen: Some(Duration::from_micros(300_000)),
             whole_content_parsed: Some(Duration::from_micros(345_678)),
             refreshes: vec![Duration::from_micros(1_500), Duration::from_millis(2)],
         };
         assert_eq!(
             timing.to_json(),
             "{\"first_full_screen_ms\": 123.456, \"first_complete_screen_ms\": 234.567, \
-             \"whole_content_parsed_ms\": 345.678, \"refresh_ms\": [1.500, 2.000]}\n"
+             \"first_colored_screen_ms\": 300.000, \"whole_content_parsed_ms\": 345.678, \
+             \"refresh_ms\": [1.500, 2.000]}\n"
         );
     }
 
@@ -3483,7 +3745,8 @@ mod tests {
         assert_eq!(
             Timing::default().to_json(),
             "{\"first_full_screen_ms\": null, \"first_complete_screen_ms\": null, \
-             \"whole_content_parsed_ms\": null, \"refresh_ms\": []}\n"
+             \"first_colored_screen_ms\": null, \"whole_content_parsed_ms\": null, \
+             \"refresh_ms\": []}\n"
         );
     }
 
