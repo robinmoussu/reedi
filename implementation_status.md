@@ -644,6 +644,8 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
 
  - [x] the `scroll` scenario replays its keys with `--send-keys-after-parse`
 
+ - [x] remove `${number}g`/`${number}G`: a number before `g`/`G` is ignored
+
  - [x] the syntax colors appear after the text: the first complete screen is the first one
    displaying the rows of all the revisions, wrapped, without waiting for the syntax colors;
    `--timing` also writes the time to the first colored screen (the first complete screen whose

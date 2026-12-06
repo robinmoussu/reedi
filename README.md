@@ -207,8 +207,6 @@ Review mode:
   hidden behind the sticky file name
 
 - numbers before a move repeat that move by this amount
-- `${number}g` or `${number}G` move the cursor to the `number`th row from the top (like
-  `${number}G` in vim)
 - `${number}H` or `${number}L` move the cursor to the `number`th row from the top/bottom of the
   screen, outside the scrolloff margins
 

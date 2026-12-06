@@ -227,13 +227,9 @@ fn navigate(
             viewport.scroll_down(page_len(height).saturating_mul(repeat_count), len, height);
         }
         Action::PageUp => viewport.scroll_up(page_len(height).saturating_mul(repeat_count)),
-        Action::First => viewport.jump(repeat_count.saturating_sub(1), len, height),
-        Action::Last => {
-            let row_index = count.map_or(len.saturating_sub(1), |row_number| {
-                row_number.saturating_sub(1)
-            });
-            viewport.jump(row_index, len, height);
-        }
+        // A count doesn't change the first and last rows.
+        Action::First => viewport.jump(0, len, height),
+        Action::Last => viewport.jump(len.saturating_sub(1), len, height),
         Action::ScreenTop => viewport.move_to_screen_row_from_top(repeat_count, len, height),
         Action::ScreenMiddle => viewport.move_to_screen_middle(len, height),
         Action::ScreenBottom => viewport.move_to_screen_row_from_bottom(repeat_count, len, height),
@@ -3188,62 +3184,6 @@ mod tests {
     }
 
     #[test]
-    fn navigate_first_with_a_number_goes_to_that_row_counted_from_the_top() {
-        let rows = rows_of_a_long_commit();
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::First,
-                /* count */ Some(1),
-                Viewport { cursor: 50, top: 40 }
-            ),
-            Viewport { cursor: 0, top: 0 }
-        );
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::First,
-                /* count */ Some(5),
-                Viewport { cursor: 50, top: 40 }
-            ),
-            Viewport { cursor: 4, top: 0 }
-        );
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::First,
-                /* count */ Some(30),
-                Viewport { cursor: 0, top: 0 }
-            ),
-            Viewport { cursor: 29, top: 15 }
-        );
-    }
-
-    #[test]
-    fn navigate_first_with_a_too_large_number_goes_to_the_last_row() {
-        let rows = rows_of_a_long_commit();
-        let len = rows.len();
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::First,
-                Some(len + 1),
-                Viewport { cursor: 0, top: 0 }
-            ),
-            Viewport { cursor: len - 1, top: len - HEIGHT }
-        );
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::First,
-                Some(usize::MAX),
-                Viewport { cursor: 0, top: 0 }
-            ),
-            Viewport { cursor: len - 1, top: len - HEIGHT }
-        );
-    }
-
-    #[test]
     fn navigate_last_goes_to_the_last_row_and_scrolls_just_enough_to_display_it() {
         let rows = rows_of_a_long_commit();
         let len = rows.len();
@@ -3260,41 +3200,16 @@ mod tests {
     }
 
     #[test]
-    fn navigate_last_with_a_number_goes_to_that_row_counted_from_the_top() {
+    fn navigate_first_and_last_ignore_the_count() {
         let rows = rows_of_a_long_commit();
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::Last,
-                /* count */ Some(1),
-                Viewport { cursor: 50, top: 40 }
-            ),
-            Viewport { cursor: 0, top: 0 }
-        );
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::Last,
-                /* count */ Some(5),
-                Viewport { cursor: 50, top: 40 }
-            ),
-            Viewport { cursor: 4, top: 0 }
-        );
-        // Like `g`.
-        assert_eq!(
-            navigated(
-                &rows,
-                Action::Last,
-                /* count */ Some(30),
-                Viewport { cursor: 0, top: 0 }
-            ),
-            navigated(
-                &rows,
-                Action::First,
-                /* count */ Some(30),
-                Viewport { cursor: 0, top: 0 }
-            )
-        );
+        let start = Viewport { cursor: 50, top: 40 };
+        for action in [Action::First, Action::Last] {
+            assert_eq!(
+                navigated(&rows, action, /* count */ Some(5), start),
+                navigated(&rows, action, /* count */ None, start),
+                "{action:?}"
+            );
+        }
     }
 
     #[test]
