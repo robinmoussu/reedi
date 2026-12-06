@@ -35,6 +35,7 @@ use reediif::model::FileContentType;
 use reediif::model::FileDiff;
 use reediif::model::Hunk;
 use reediif::model::LineKind;
+use reediif::model::LineNumbers;
 use reediif::moves;
 use reediif::moves::LineId;
 use reediif::moves::Moves;
@@ -1262,6 +1263,7 @@ impl<'a> Rows<'a> {
                 Some(HunkMoves {
                     moves: &layout.moves,
                     emphasis: &layout.moves_emphasis,
+                    line_numbers: &layout.line_numbers,
                     colors: files_colors,
                     files: self.files,
                     file_index,
@@ -1625,6 +1627,9 @@ struct RevisionLayout {
     emphasis: Vec<Vec<Vec<Vec<Range<usize>>>>>,
     moves: Moves,
     moves_emphasis: MovesEmphasis,
+    /// The line numbers of each hunk, by file and by hunk (see [`Hunk::line_numbers()`]), computed
+    /// at their first use.
+    line_numbers: Vec<Vec<OnceLock<Vec<LineNumbers>>>>,
 }
 
 impl RevisionLayout {
@@ -1651,7 +1656,17 @@ impl RevisionLayout {
             .collect();
         let moves = moves::moves(files, &pairs, MAX_MOVE_DISTANCE, TAB_WIDTH);
         let moves_emphasis = MovesEmphasis::new(files, &moves);
-        Self { pairs, emphasis, moves, moves_emphasis }
+        let line_numbers = files
+            .iter()
+            .map(|file| file.hunks.iter().map(|_| OnceLock::new()).collect())
+            .collect();
+        Self {
+            pairs,
+            emphasis,
+            moves,
+            moves_emphasis,
+            line_numbers,
+        }
     }
 }
 
@@ -1707,6 +1722,8 @@ impl MovesEmphasis {
 struct HunkMoves<'a> {
     moves: &'a Moves,
     emphasis: &'a MovesEmphasis,
+    /// The line numbers of the hunks of the revision (see [`RevisionLayout::line_numbers`]).
+    line_numbers: &'a [Vec<OnceLock<Vec<LineNumbers>>>],
     /// The syntax colors of the files of the revision, empty if they have none.
     colors: &'a [FileColors],
     /// The files of the revision of the hunk.
@@ -2046,8 +2063,9 @@ impl HunkMoves<'_> {
 
     /// The number of `line` in the version of the file it is in.
     fn number(&self, line: LineId) -> usize {
-        let numbers =
-            &self.files[line.file_index].hunks[line.hunk_index].line_numbers()[line.line_index];
+        let numbers = &self.line_numbers[line.file_index][line.hunk_index]
+            .get_or_init(|| self.files[line.file_index].hunks[line.hunk_index].line_numbers())
+            [line.line_index];
         match self.kind(line) {
             LineKind::Removed => numbers.before,
             LineKind::Unchanged | LineKind::Added => numbers.after,
@@ -6940,6 +6958,7 @@ mod tests {
         HunkMoves {
             moves: &layout.moves,
             emphasis: &layout.moves_emphasis,
+            line_numbers: &layout.line_numbers,
             colors: &[],
             files: &commit.files,
             file_index,
