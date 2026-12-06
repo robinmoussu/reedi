@@ -20,10 +20,9 @@ use crate::pairing::tokens_distance;
 /// like git.
 pub const MIN_BLOCK_ALPHANUMERICS_COUNT: usize = 20;
 
-/// The prefixes of doc comment and doctest lines, ignored like the whitespace at both ends of the
-/// lines, so that a block moved from documentation to code (or back) is matched. The longest ones
+/// The prefixes of doc comment and doctest lines (see [`doc_prefix_len()`]). The longest ones
 /// first, since a prefix can start with another one.
-const IGNORED_PREFIXES: [&str; 5] = ["///", "//!", ">>>", "...", "#"];
+const DOC_PREFIXES: [&str; 5] = ["///", "//!", ">>>", "...", "#"];
 
 /// The largest number of removed lines, and of added lines, a text or a word can be found in to be
 /// rare: identical lines whose text is more frequent don't make their neighbors considered, and a
@@ -61,7 +60,9 @@ impl Moves {
 /// then by hunk).
 ///
 /// A removed line and an added line that aren't displayed side by side are compared ignoring the
-/// whitespace at both ends of each one, and the prefixes of [`IGNORED_PREFIXES`]. They are similar
+/// whitespace at both ends of each one, and the start of each line given by `ignored_lens` (by
+/// file, hunk and line, its length in bytes), like the prefix of a doc comment, so that a block
+/// moved from documentation to code (or back) is matched. They are similar
 /// if they are at most `max_distance` apart (see [`crate::pairing::pairs()`]), and matched if:
 /// - they are identical, and their text is rare (see [`MAX_RARE_LINES_COUNT`]),
 /// - or they are similar and in the same file (identical lines with a frequent text excepted),
@@ -74,7 +75,7 @@ impl Moves {
 /// (nearer), and a match only found in a run if one of its lines has one.
 ///
 /// A line without alphanumeric character is only matched through its neighbors, and a blank line
-/// (empty once compared, see [`compared()`]) only through [`blank_pairs()`]. The consecutive pairs
+/// (empty once compared, see [`RevisionLines::compared()`]) only through [`blank_pairs()`]. The consecutive pairs
 /// of matched non-blank lines, whose lines are consecutive on both sides (ignoring the blank
 /// lines), form a block. A block whose lines on the left side have fewer than
 /// [`MIN_BLOCK_ALPHANUMERICS_COUNT`] alphanumeric characters isn't moved. A line matched with
@@ -82,17 +83,19 @@ impl Moves {
 pub fn moves(
     files: &[FileDiff],
     pairs: &[Vec<Vec<Pair>>],
+    ignored_lens: &[Vec<Vec<usize>>],
     max_distance: f64,
     tab_width: usize,
 ) -> Moves {
-    let candidates = Candidates::new(files, pairs);
+    let revision_lines = RevisionLines { files, ignored_lens };
+    let candidates = Candidates::new(revision_lines, pairs);
     if candidates.removed.is_empty() || candidates.added.is_empty() {
         return Moves::default();
     }
     let texts = |lines: &[LineId]| {
         lines
             .iter()
-            .map(|line| prepared(compared(text(files, *line)), tab_width))
+            .map(|line| prepared(revision_lines.compared(*line), tab_width))
             .collect::<Vec<_>>()
     };
     let (removed_texts, added_texts) = (texts(&candidates.removed), texts(&candidates.added));
@@ -205,13 +208,13 @@ pub fn moves(
                 blank_pairs(
                     files,
                     &blank_candidates_between(
-                        files,
+                        revision_lines,
                         &candidates.removed,
                         candidates.removed[*removed_upper],
                         candidates.removed[*removed_lower],
                     ),
                     &blank_candidates_between(
-                        files,
+                        revision_lines,
                         &candidates.added,
                         candidates.added[*added_upper],
                         candidates.added[*added_lower],
@@ -388,14 +391,14 @@ fn blocks(matched: &BTreeSet<(usize, usize)>, candidates: &Candidates) -> Vec<Ve
 /// The blank lines of `candidates` (sorted) strictly between the lines `upper` and `lower` of the
 /// same hunk.
 fn blank_candidates_between(
-    files: &[FileDiff],
+    revision_lines: RevisionLines,
     candidates: &[LineId],
     upper: LineId,
     lower: LineId,
 ) -> Vec<LineId> {
     (upper.line_index + 1..lower.line_index)
         .map(|line_index| LineId { line_index, ..upper })
-        .filter(|line| is_blank(text(files, *line)) && candidates.binary_search(line).is_ok())
+        .filter(|line| revision_lines.is_blank(*line) && candidates.binary_search(line).is_ok())
         .collect()
 }
 
@@ -442,7 +445,8 @@ struct Candidates {
 }
 
 impl Candidates {
-    fn new(files: &[FileDiff], pairs: &[Vec<Vec<Pair>>]) -> Self {
+    fn new(revision_lines: RevisionLines, pairs: &[Vec<Vec<Pair>>]) -> Self {
+        let files = revision_lines.files;
         let unpaired = |kind: LineKind| {
             files
                 .iter()
@@ -482,8 +486,9 @@ impl Candidates {
                 loop {
                     line_index = line_index.checked_add_signed(step)?;
                     let neighbor = hunk_lines.get(line_index)?;
-                    if neighbor.kind != other_kind && !is_blank(&neighbor.text) {
-                        return positions.get(&LineId { line_index, ..*line }).copied();
+                    let neighbor_id = LineId { line_index, ..*line };
+                    if neighbor.kind != other_kind && !revision_lines.is_blank(neighbor_id) {
+                        return positions.get(&neighbor_id).copied();
                     }
                 }
             };
@@ -514,20 +519,42 @@ impl Candidates {
     }
 }
 
-/// `text` as moved lines are compared: without the whitespace at both ends, nor a prefix of
-/// [`IGNORED_PREFIXES`] (and the whitespace after it).
-fn compared(text: &str) -> &str {
-    let trimmed = text.trim();
-    IGNORED_PREFIXES
+/// Length, in bytes, of the start of `text` up to the end of the prefix of a doc comment or doctest
+/// line (`///`, `//!`, `#`, `>>>`, `...`) it starts with after its indentation, if any (0
+/// otherwise).
+pub fn doc_prefix_len(text: &str) -> usize {
+    let indentation_len = text.len() - text.trim_start().len();
+    DOC_PREFIXES
         .iter()
-        .find_map(|prefix| trimmed.strip_prefix(prefix))
-        .map_or(trimmed, str::trim_start)
+        .find(|prefix| text[indentation_len..].starts_with(*prefix))
+        .map_or(0, |prefix| indentation_len + prefix.len())
 }
 
-/// Whether `text` is blank once compared (see [`compared()`]), like a line of whitespace or an
-/// empty doc comment line.
-fn is_blank(text: &str) -> bool {
-    compared(text).is_empty()
+/// The lines of a revision, with the start of each one ignored when they are compared (see
+/// [`moves()`]).
+#[derive(Clone, Copy)]
+struct RevisionLines<'a> {
+    files: &'a [FileDiff],
+    /// By file, hunk and line, the length of its ignored start, in bytes.
+    ignored_lens: &'a [Vec<Vec<usize>>],
+}
+
+impl<'a> RevisionLines<'a> {
+    /// `line` as moved lines are compared: without its ignored start, nor the whitespace at both
+    /// ends of the rest.
+    fn compared(self, line: LineId) -> &'a str {
+        let ignored_len = self.ignored_lens[line.file_index][line.hunk_index][line.line_index];
+        text(self.files, line)
+            .get(ignored_len..)
+            .unwrap_or_default()
+            .trim()
+    }
+
+    /// Whether `line` is blank once compared (see [`Self::compared()`]), like a line of whitespace
+    /// or an empty doc comment line.
+    fn is_blank(self, line: LineId) -> bool {
+        self.compared(line).is_empty()
+    }
 }
 
 /// The text of `line` in `files`.
@@ -577,7 +604,21 @@ mod tests {
                     .collect()
             })
             .collect();
-        moves(files, &pairs, MAX_MOVE_DISTANCE, TAB_WIDTH)
+        let ignored_lens: Vec<Vec<Vec<usize>>> = files
+            .iter()
+            .map(|file| {
+                file.hunks
+                    .iter()
+                    .map(|hunk| {
+                        hunk.lines
+                            .iter()
+                            .map(|line| doc_prefix_len(&line.text))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        moves(files, &pairs, &ignored_lens, MAX_MOVE_DISTANCE, TAB_WIDTH)
     }
 
     /// The line `line_index` of the single hunk of the file `file_index`.
@@ -773,10 +814,10 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_are_ignored_only_at_the_start_of_a_line() {
-        assert_eq!(compared("  /// let a = 1;  "), "let a = 1;");
-        assert_eq!(compared("#[test]"), "[test]");
-        assert_eq!(compared("let a = 1; // ///"), "let a = 1; // ///");
+    fn doc_prefixes_are_found_only_at_the_start_of_a_line() {
+        assert_eq!(doc_prefix_len("  /// let a = 1;  "), 5);
+        assert_eq!(doc_prefix_len("#[test]"), 1);
+        assert_eq!(doc_prefix_len("let a = 1; // ///"), 0);
     }
 
     #[test]

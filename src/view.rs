@@ -1855,7 +1855,21 @@ impl RevisionLayout {
                     .collect()
             })
             .collect();
-        let moves = moves::moves(files, &pairs, MAX_MOVE_DISTANCE, TAB_WIDTH);
+        let ignored_lens: Vec<Vec<Vec<usize>>> = files
+            .iter()
+            .map(|file| {
+                file.hunks
+                    .iter()
+                    .map(|hunk| {
+                        hunk.lines
+                            .iter()
+                            .map(|line| moves::doc_prefix_len(&line.text))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let moves = moves::moves(files, &pairs, &ignored_lens, MAX_MOVE_DISTANCE, TAB_WIDTH);
         let moves_emphasis = MovesEmphasis::new(files, &moves);
         let line_numbers = files
             .iter()
