@@ -1,5 +1,5 @@
 [workspace]
-members = ["reedi-crossterm-compat", "reedi-gix-compat", "reediif"]
+members = ["reedi-crossterm-compat", "reedi-gix-compat", "reedi-highlight", "reediif"]
 # A workspace of its own (see `etc/modalkit-compatibility.md`).
 exclude = ["modalkit"]
 

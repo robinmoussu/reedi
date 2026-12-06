@@ -1,0 +1,600 @@
+// Derived from helix helix-core/src/syntax.rs (commit ffcec2ede), by the helix contributors,
+// MPL-2.0.
+
+//! The languages, and the syntax colors of a text.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::LazyLock;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use regex::Regex;
+use ropey::Rope;
+use tree_house::InjectionLanguageMarker;
+pub use tree_house::Language;
+use tree_house::LanguageConfig as SyntaxConfig;
+use tree_house::LanguageLoader;
+use tree_house::highlighter::Highlight;
+use tree_house::highlighter::HighlightEvent;
+use tree_house::highlighter::Highlighter;
+use tree_house::tree_sitter::Grammar;
+
+use crate::config::Configuration;
+use crate::config::FileType;
+use crate::config::LanguageConfiguration;
+use crate::grammar::LoadError;
+use crate::grammar::get_language;
+use crate::grammar::load_runtime_file;
+use crate::runtime::Runtime;
+use crate::theme::Color;
+use crate::theme::Theme;
+
+/// A parse whose duration is not limited: tree-house requires a timeout, this one never expires.
+const PARSE_TIMEOUT: Duration = Duration::from_secs(u32::MAX as u64);
+
+#[derive(Debug)]
+pub struct LanguageData {
+    config: LanguageConfiguration,
+    syntax: OnceLock<Option<SyntaxConfig>>,
+}
+
+/// The highlights of a language cannot be compiled.
+#[derive(Debug)]
+pub enum CompileError {
+    /// The library of the grammar cannot be loaded.
+    Grammar(String),
+    /// A query is invalid.
+    Query(String),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            CompileError::Grammar(error) | CompileError::Query(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl LanguageData {
+    fn new(config: LanguageConfiguration) -> Self {
+        Self { config, syntax: OnceLock::new() }
+    }
+
+    pub fn config(&self) -> &LanguageConfiguration {
+        &self.config
+    }
+
+    /// The name of the grammar of the language.
+    pub fn grammar_name(&self) -> &str {
+        self.config
+            .grammar
+            .as_deref()
+            .unwrap_or(&self.config.language_id)
+    }
+
+    /// Loads the grammar and compiles the highlights, injections and locals for the language.
+    pub fn compile_syntax_config(
+        &self,
+        loader: &Loader,
+    ) -> Result<Option<SyntaxConfig>, CompileError> {
+        let name = &self.config.language_id;
+        let Some(grammar) = loader
+            .grammar(self.grammar_name())
+            .map_err(|error| CompileError::Grammar(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let highlight_query_text = loader.read_query(name, "highlights.scm");
+        let injection_query_text = loader.read_query(name, "injections.scm");
+        let local_query_text = loader.read_query(name, "locals.scm");
+        let config = SyntaxConfig::new(
+            grammar,
+            &highlight_query_text,
+            &injection_query_text,
+            &local_query_text,
+        )
+        .map_err(|error| {
+            CompileError::Query(format!(
+                "Failed to compile highlights for '{name}': {error}"
+            ))
+        })?;
+
+        reconfigure_highlights(&config, &loader.scopes);
+
+        Ok(Some(config))
+    }
+
+    /// The compiled highlights of the language, `None` if its grammar isn't built or they
+    /// cannot be compiled.
+    fn syntax_config(&self, loader: &Loader) -> Option<&SyntaxConfig> {
+        self.syntax
+            .get_or_init(|| self.compile_syntax_config(loader).ok().flatten())
+            .as_ref()
+    }
+}
+
+fn reconfigure_highlights(config: &SyntaxConfig, recognized_names: &[String]) {
+    config.configure(move |capture_name| {
+        let capture_parts: Vec<_> = capture_name.split('.').collect();
+
+        let mut best_index = None;
+        let mut best_match_len = 0;
+        for (i, recognized_name) in recognized_names.iter().enumerate() {
+            let mut len = 0;
+            let mut matches = true;
+            for (i, part) in recognized_name.split('.').enumerate() {
+                match capture_parts.get(i) {
+                    Some(capture_part) if *capture_part == part => len += 1,
+                    _ => {
+                        matches = false;
+                        break;
+                    }
+                }
+            }
+            if matches && len > best_match_len {
+                best_index = Some(i);
+                best_match_len = len;
+            }
+        }
+        best_index.map(|idx| Highlight::new(idx as u32))
+    });
+}
+
+#[derive(Debug)]
+pub struct Loader {
+    runtime: Runtime,
+    languages: Vec<LanguageData>,
+    languages_by_extension: HashMap<String, Language>,
+    languages_by_shebang: HashMap<String, Language>,
+    languages_glob_matcher: FileTypeGlobMatcher,
+    /// The highlight names, `Highlight::idx()` is an index in it.
+    scopes: Vec<String>,
+    /// The grammars set by the tests, by name, used instead of those of the runtime.
+    #[cfg(feature = "test-support")]
+    test_grammars: HashMap<String, Grammar>,
+}
+
+impl Loader {
+    /// A loader of the built-in languages, whose highlights are the `scopes` of a theme.
+    pub fn new(runtime: Runtime, scopes: Vec<String>) -> Result<Self, globset::Error> {
+        let config = Configuration::built_in();
+        let mut languages = Vec::with_capacity(config.language.len());
+        let mut languages_by_extension = HashMap::new();
+        let mut languages_by_shebang = HashMap::new();
+        let mut file_type_globs = Vec::new();
+
+        for config in config.language {
+            let language = Language::new(languages.len() as u32);
+
+            for file_type in &config.file_types {
+                match file_type {
+                    FileType::Extension(extension) => {
+                        languages_by_extension.insert(extension.clone(), language);
+                    }
+                    FileType::Glob(glob) => {
+                        file_type_globs.push(FileTypeGlob::new(glob.to_owned(), language));
+                    }
+                };
+            }
+            for shebang in &config.shebangs {
+                languages_by_shebang.insert(shebang.clone(), language);
+            }
+
+            languages.push(LanguageData::new(config));
+        }
+
+        Ok(Self {
+            runtime,
+            languages,
+            languages_by_extension,
+            languages_by_shebang,
+            languages_glob_matcher: FileTypeGlobMatcher::new(file_type_globs)?,
+            scopes,
+            #[cfg(feature = "test-support")]
+            test_grammars: HashMap::new(),
+        })
+    }
+
+    /// Use `grammar` as the grammar `name`, instead of the one of the runtime.
+    #[cfg(feature = "test-support")]
+    pub fn set_grammar(&mut self, name: &str, grammar: Grammar) {
+        self.test_grammars.insert(name.to_string(), grammar);
+    }
+
+    /// Compile the highlights of `language` (loading its grammar) now, instead of at their first
+    /// use.
+    pub fn compile(&self, language: Language) {
+        self.language(language).syntax_config(self);
+    }
+
+    /// The grammar `name`, `None` if it isn't built.
+    fn grammar(&self, name: &str) -> Result<Option<Grammar>, LoadError> {
+        #[cfg(feature = "test-support")]
+        if let Some(&grammar) = self.test_grammars.get(name) {
+            return Ok(Some(grammar));
+        }
+        get_language(&self.runtime, name)
+    }
+
+    pub fn language(&self, lang: Language) -> &LanguageData {
+        &self.languages[lang.idx()]
+    }
+
+    pub fn language_for_name(&self, name: &str) -> Option<Language> {
+        self.languages
+            .iter()
+            .position(|data| data.config.language_id == name)
+            .map(|idx| Language::new(idx as u32))
+    }
+
+    pub fn language_for_match(&self, text: &str) -> Option<Language> {
+        // PERF: If the name matches up with the id, then this saves the need to do expensive regex.
+        let shortcircuit = self.language_for_name(text);
+        if shortcircuit.is_some() {
+            return shortcircuit;
+        }
+
+        // If the name did not match up with a known id, then match on injection regex.
+
+        let mut best_match_length = 0;
+        let mut best_match_position = None;
+        for (idx, data) in self.languages.iter().enumerate() {
+            if let Some(injection_regex) = &data.config.injection_regex
+                && let Some(mat) = injection_regex.find(text)
+            {
+                let length = mat.end() - mat.start();
+                if length > best_match_length {
+                    best_match_position = Some(idx);
+                    best_match_length = length;
+                }
+            }
+        }
+
+        best_match_position.map(|i| Language::new(i as u32))
+    }
+
+    /// The language of the file at the absolute `path`, whose content is `text`: from its name,
+    /// otherwise from its `#!` line.
+    pub fn language_for_file(&self, path: &Path, text: &str) -> Option<Language> {
+        self.language_for_filename(path)
+            .or_else(|| self.language_for_shebang(text))
+    }
+
+    pub fn language_for_filename(&self, path: &Path) -> Option<Language> {
+        // Find all the language configurations that match this file name
+        // or a suffix of the file name.
+
+        // TODO: content_regex handling conflict resolution
+        self.languages_glob_matcher
+            .language_for_path(path)
+            .or_else(|| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .and_then(|extension| self.languages_by_extension.get(extension).copied())
+            })
+    }
+
+    pub fn language_for_shebang(&self, text: &str) -> Option<Language> {
+        // NOTE: this is slightly different than the one for injection markers in tree-house. It
+        // is anchored at the beginning.
+        const SHEBANG: &str = r"^#!\s*(?:\S*[/\\](?:env\s+(?:\-\S+\s+)*)?)?([^\s\.\d]+)";
+        static SHEBANG_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(SHEBANG).unwrap());
+
+        let marker = SHEBANG_REGEX.captures(text)?.get(1)?.as_str();
+        self.language_for_shebang_marker(marker)
+    }
+
+    fn language_for_shebang_marker(&self, marker: &str) -> Option<Language> {
+        self.languages_by_shebang.get(marker).copied()
+    }
+
+    /// The text of the query `query_filename` of `lang`, with the queries it inherits.
+    fn read_query(&self, lang: &str, query_filename: &str) -> String {
+        tree_house::read_query(lang, |language| {
+            load_runtime_file(&self.runtime, language, query_filename).unwrap_or_default()
+        })
+    }
+}
+
+impl LanguageLoader for Loader {
+    fn language_for_marker(&self, marker: InjectionLanguageMarker) -> Option<Language> {
+        match marker {
+            InjectionLanguageMarker::Name(name) => self.language_for_name(name),
+            InjectionLanguageMarker::Match(text) => self.language_for_match(&String::from(text)),
+            InjectionLanguageMarker::Filename(text) => {
+                self.language_for_filename(Path::new(&String::from(text)))
+            }
+            InjectionLanguageMarker::Shebang(text) => {
+                self.language_for_shebang_marker(&String::from(text))
+            }
+        }
+    }
+
+    fn get_config(&self, lang: Language) -> Option<&SyntaxConfig> {
+        self.languages[lang.idx()].syntax_config(self)
+    }
+}
+
+#[derive(Debug)]
+struct FileTypeGlob {
+    glob: globset::Glob,
+    language: Language,
+}
+
+impl FileTypeGlob {
+    pub fn new(glob: globset::Glob, language: Language) -> Self {
+        Self { glob, language }
+    }
+}
+
+#[derive(Debug)]
+struct FileTypeGlobMatcher {
+    matcher: globset::GlobSet,
+    file_types: Vec<FileTypeGlob>,
+}
+
+impl FileTypeGlobMatcher {
+    fn new(file_types: Vec<FileTypeGlob>) -> Result<Self, globset::Error> {
+        let mut builder = globset::GlobSetBuilder::new();
+        for file_type in &file_types {
+            builder.add(file_type.glob.clone());
+        }
+
+        Ok(Self { matcher: builder.build()?, file_types })
+    }
+
+    fn language_for_path(&self, path: &Path) -> Option<Language> {
+        self.matcher
+            .matches(path)
+            .iter()
+            .filter_map(|idx| self.file_types.get(*idx))
+            .max_by_key(|file_type| file_type.glob.glob().len())
+            .map(|file_type| file_type.language)
+    }
+}
+
+/// The text cannot be highlighted.
+#[derive(Debug)]
+pub enum HighlightError {
+    /// The grammar of the language isn't built, or its highlights cannot be compiled.
+    NoGrammar,
+    /// The text cannot be parsed.
+    Parse(String),
+}
+
+impl fmt::Display for HighlightError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            HighlightError::NoGrammar => write!(f, "no grammar"),
+            HighlightError::Parse(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// A part of a text with a foreground color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundSpan {
+    /// The bytes of the part in the text.
+    pub range: Range<usize>,
+    pub color: Color,
+}
+
+/// A text parsed as a language.
+#[derive(Debug)]
+pub struct ParsedText {
+    syntax: tree_house::Syntax,
+}
+
+/// Parses `text` as `language`, whose grammar must be built.
+pub fn parse(
+    text: &str,
+    language: Language,
+    loader: &Loader,
+) -> Result<ParsedText, HighlightError> {
+    if loader.get_config(language).is_none() {
+        return Err(HighlightError::NoGrammar);
+    }
+    let rope = Rope::from_str(text);
+    let syntax = tree_house::Syntax::new(rope.slice(..), language, PARSE_TIMEOUT, loader)
+        .map_err(|error| HighlightError::Parse(error.to_string()))?;
+    Ok(ParsedText { syntax })
+}
+
+impl ParsedText {
+    /// The parts of the bytes `range` of `text`, the text that was parsed, that have a foreground
+    /// color in `theme`, in order. The scopes of the loader must be those of `theme`.
+    pub fn foreground_spans(
+        &self,
+        text: &str,
+        range: Range<usize>,
+        loader: &Loader,
+        theme: &Theme,
+    ) -> Vec<ForegroundSpan> {
+        let range = range.start.min(text.len())..range.end.min(text.len());
+        let rope = Rope::from_str(text);
+        let source = rope.slice(..);
+        let mut highlighter = Highlighter::new(
+            &self.syntax,
+            source,
+            loader,
+            range.start as u32..range.end as u32,
+        );
+        // The highlights covering the current position, innermost last.
+        let mut active_highlights = Vec::new();
+        let mut spans: Vec<ForegroundSpan> = Vec::new();
+        let mut position = range.start;
+        loop {
+            let next_position =
+                (highlighter.next_event_offset() as usize).clamp(position, range.end);
+            let color = active_highlights
+                .iter()
+                .rev()
+                .find_map(|&highlight| theme.foreground(highlight));
+            if let Some(color) = color
+                && position < next_position
+            {
+                match spans.last_mut() {
+                    Some(last) if last.range.end == position && last.color == color => {
+                        last.range.end = next_position;
+                    }
+                    _ => spans.push(ForegroundSpan { range: position..next_position, color }),
+                }
+            }
+            if next_position == range.end {
+                break;
+            }
+            position = next_position;
+            let (event, highlights) = highlighter.advance();
+            if let HighlightEvent::Refresh = event {
+                active_highlights.clear();
+            }
+            active_highlights.extend(highlights);
+        }
+        spans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// The theme coloring only the keywords (red) and the comments (gray).
+    const TEST_THEME: &str = "test";
+    use crate::test_support::runtime_in;
+    use crate::test_support::rust_grammar;
+    use crate::theme;
+
+    /// A line of Rust with a keyword (bytes 0 to 2) and a comment (bytes 13 to 19).
+    const RUST_LINE: &str = "fn main() {} // end";
+
+    /// The theme coloring only the keywords (red) and the comments (gray).
+    fn keywords_and_comments_theme(directory: &Path) -> Theme {
+        let themes = directory.join("themes");
+        fs::create_dir_all(&themes).unwrap();
+        fs::write(
+            themes.join(format!("{TEST_THEME}.toml")),
+            "keyword = \"red\"\ncomment = \"gray\"",
+        )
+        .unwrap();
+        theme::Loader::new(&[directory.to_path_buf()])
+            .load(TEST_THEME)
+            .unwrap()
+    }
+
+    /// The id of the language of the file at `path` containing `text`, if it is detected.
+    fn language_id(path: &str, text: &str) -> Option<String> {
+        let directory = tempfile::tempdir().unwrap();
+        let loader = Loader::new(runtime_in(directory.path()), Vec::new()).unwrap();
+        let language = loader.language_for_file(Path::new(path), text)?;
+        Some(loader.language(language).config().language_id.clone())
+    }
+
+    #[test]
+    fn language_is_detected_from_the_file_name() {
+        assert_eq!(language_id("/src/main.rs", ""), Some("rust".to_string()));
+        assert_eq!(language_id("/Makefile", ""), Some("make".to_string()));
+    }
+
+    #[test]
+    fn language_is_detected_from_the_shebang_without_known_file_name() {
+        let script = "#!/usr/bin/env python3\nprint()\n";
+        assert_eq!(
+            language_id("/scripts/release", script),
+            Some("python".to_string())
+        );
+        // The file name comes first.
+        assert_eq!(
+            language_id("/notes.md", script),
+            Some("markdown".to_string())
+        );
+    }
+
+    #[test]
+    fn unknown_language_is_not_detected() {
+        assert_eq!(language_id("/data/palette.xyz", "red green\n"), None);
+    }
+
+    /// The foreground spans of the Rust code `text`, with `runtime` (whose built-in files are
+    /// written) and the Rust grammar of the tests.
+    fn rust_spans(runtime: Runtime, theme: &Theme, text: &str) -> Vec<ForegroundSpan> {
+        runtime.write_built_in_files().unwrap();
+        let mut loader = Loader::new(runtime, theme.scopes().to_vec()).unwrap();
+        loader.set_grammar("rust", rust_grammar());
+        let language = loader.language_for_name("rust").unwrap();
+        parse(text, language, &loader).unwrap().foreground_spans(
+            text,
+            0..text.len(),
+            &loader,
+            theme,
+        )
+    }
+
+    #[test]
+    fn spans_have_the_foreground_of_their_highlight() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = keywords_and_comments_theme(directory.path());
+        let spans = rust_spans(runtime_in(directory.path()), &theme, RUST_LINE);
+        assert_eq!(
+            spans,
+            [
+                ForegroundSpan { range: 0..2, color: Color::Red },
+                ForegroundSpan { range: 13..19, color: Color::Gray },
+            ]
+        );
+    }
+
+    #[test]
+    fn user_queries_replace_the_built_in_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = keywords_and_comments_theme(directory.path());
+        let runtime = runtime_in(directory.path());
+        let queries = runtime.user_directory.join("queries").join("rust");
+        fs::create_dir_all(&queries).unwrap();
+        fs::write(queries.join("highlights.scm"), "(line_comment) @comment").unwrap();
+        let spans = rust_spans(runtime, &theme, RUST_LINE);
+        assert_eq!(
+            spans,
+            [ForegroundSpan { range: 13..19, color: Color::Gray }]
+        );
+    }
+
+    #[test]
+    fn spans_of_a_range_include_the_highlights_starting_before_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = keywords_and_comments_theme(directory.path());
+        let runtime = runtime_in(directory.path());
+        runtime.write_built_in_files().unwrap();
+        let mut loader = Loader::new(runtime, theme.scopes().to_vec()).unwrap();
+        loader.set_grammar("rust", rust_grammar());
+        let language = loader.language_for_name("rust").unwrap();
+        // A comment from byte 0 to 9, then a keyword from 11 to 13.
+        let text = "/* a\nb */\n\nfn c() {}\n";
+        let parsed = parse(text, language, &loader).unwrap();
+        assert_eq!(
+            parsed.foreground_spans(text, 5..15, &loader, &theme),
+            [
+                ForegroundSpan { range: 5..9, color: Color::Gray },
+                ForegroundSpan { range: 11..13, color: Color::Red },
+            ]
+        );
+    }
+
+    #[test]
+    fn language_without_grammar_cannot_be_highlighted() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = keywords_and_comments_theme(directory.path());
+        let runtime = runtime_in(directory.path());
+        runtime.write_built_in_files().unwrap();
+        let loader = Loader::new(runtime, theme.scopes().to_vec()).unwrap();
+        let language = loader.language_for_name("rust").unwrap();
+        assert!(matches!(
+            parse(RUST_LINE, language, &loader),
+            Err(HighlightError::NoGrammar)
+        ));
+    }
+}
