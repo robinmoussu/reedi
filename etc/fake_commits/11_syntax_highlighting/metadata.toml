@@ -1,0 +1,25 @@
+# Files in several languages, for syntax highlighting: Rust, C++, Python, Markdown (with a code
+# block), a file with an unknown extension (plain text), a `Makefile` (a known file name without
+# extension), and a Bash script without extension, detected from its `#!` line.
+#
+# In the C++ file:
+# - the first hunk starts inside a long multi-line comment (`/* … */`), identical before and
+#   after but for one word
+# - a `/*` line and a `*/` line are added around an unchanged line, which is then code on the
+#   left and comment on the right
+hash = "6c0e3b9a7d214f58e1b06a9c3d7f2e48b5a1c903"
+parents = ["2b7d5e9c1a4f08b36d2e7c9a5f1b3d8e0c6a4f27"]
+author = "Hugo Marchand"
+email = "hugo.marchand@example.org"
+date = "2026-09-12 16:40:12 +0200"
+subject = "Reset only the foreground color, and strip the release binary"
+body = """
+- paint() resets only the foreground color, and is_keyword() knows `if` and `else`
+  (src/render.rs)
+- a word of the long comment of src/highlight.cpp changes, and the computation of `last_index` is
+  commented out
+- total_lines() gets a docstring (scripts/stats.py)
+- the documentation lists Python and Bash scripts (docs/highlighting.md)
+- the cursor color changes (data/palette.xyz)
+- `make test` tests all the targets (Makefile)
+- scripts/release strips the binary before printing its size"""

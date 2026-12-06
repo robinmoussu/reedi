@@ -183,6 +183,7 @@ fn rows(revisions: &[Revision], pairs_cache: &PairsCache, width: u16, left_width
         width,
         left_width,
         &Theme::dark(),
+        /* colors */ None,
         &DateDisplay::for_snapshots(),
         &NOT_CANCELLED,
     )

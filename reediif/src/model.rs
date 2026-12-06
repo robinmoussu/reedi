@@ -26,6 +26,15 @@ pub enum FileContentType {
     Unmerged,
 }
 
+/// The texts of the versions of a file, before and after the commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Texts {
+    /// `None` if the file doesn't exist before the commit.
+    pub before: Option<String>,
+    /// `None` if the file doesn't exist after the commit.
+    pub after: Option<String>,
+}
+
 /// The modifications of a single file.
 #[derive(Debug, Clone)]
 pub struct FileDiff {
@@ -35,6 +44,9 @@ pub struct FileDiff {
     pub change: FileChange,
     pub content: FileContentType,
     pub hunks: Vec<Hunk>,
+    /// The whole versions of the file, if its content is [`FileContentType::Text`] (otherwise
+    /// both are `None`).
+    pub texts: Texts,
 }
 
 impl FileDiff {
@@ -161,6 +173,7 @@ mod tests {
             change: FileChange::Modified,
             content: FileContentType::Text,
             hunks: vec![hunk(before, after)],
+            texts: Texts::default(),
         }
     }
 

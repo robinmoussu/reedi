@@ -49,11 +49,17 @@ would reuse the artifacts of the last build. It runs on 2 generated repositories
 working tree's generator (so that any revision runs on the same input): without uncommitted
 changes, and with both staged and unstaged changes. On each of them:
 
-- `reedi`, on 200×50 and 48×24 terminals, opened, then `j` down the screen and 2.5 screens further
-  (every key drawn, `--draw-every-key`), then `q`, 5 runs, of which the median is kept:
-  instructions, CPU time, wall time, peak memory (GNU `time`), time to the first full screen, time
-  to the first complete screen (drawn with the rows of all the revisions) and longest refresh
-  (`--timing`);
+- `reedi`, on 200×50 and 48×24 terminals, 5 runs of each scenario:
+  - `open`: opened, then `q` as soon as the first screen is drawn;
+  - `scroll`: `j` down the screen and 2.5 screens further, then `q`;
+  - `half-page`: `d` until the last row is displayed, then `q`;
+
+  the keys of `scroll` and `half-page` are replayed once the whole content is parsed
+  (`--send-keys-after-parse`), every key drawn (`--draw-every-key`). Measures: instructions, CPU
+  time, wall time, peak memory (GNU `time`), times to the first full screen, to the first complete
+  screen (fully displayed: wrapped and colored) and until the whole content is parsed, and longest
+  refresh (`--timing`), the median of the 5 runs, except the longest refresh of `half-page`: for
+  each refresh, the fastest of the 5 runs, then the longest of these;
 - the benchmarks, reading the repository from `$REEDI_PERFORMANCE_REPOSITORY`: the time of their
   fastest sample, which varies less than their median, their median allocations, and the fewest
   instructions executed by one of their calls, with those of the threads it starts.
@@ -71,16 +77,16 @@ that identity, so that a revision is measured once per repository, and `just com
 parts of the identities that differ.
 
 `just compare` warns when a measure degrades by more than its threshold (instructions: 1 %; CPU
-time, wall time, peak memory, the times to the first full and complete screens, the longest refresh,
-the fastest time of a benchmark and the time of the test suite: 5 %) or exceeds a target of the
-README (500 MB, 1 s to the first complete screen, 200 ms to the first full screen, 500 ms to
-refresh), and then exits with an error. Since times vary between runs of the same binary, a time
-that degrades by more than its threshold only gets a note, without the error, if it degrades by at
-most 5 ms, or if the instructions of its scenario, benchmark or test suite degrade by at most 1 %.
-On a terminal, the lines of the warnings are red, and those of the measures that improve by more
-than their threshold green. The lines of the notes are yellow, with their difference red, and a time
-that improves by as little as a degradation that would only get a note only has its difference
-green.
+time, wall time, peak memory, the times to the first full and complete screens and until the whole
+content is parsed, the longest refresh, the fastest time of a benchmark and the time of the test
+suite: 5 %) or exceeds a target of the README (500 MB, 200 ms to open and quit, 1 s to the first
+complete screen, 200 ms to the first full screen, 500 ms to refresh), and then exits with an error.
+Since times vary between runs of the same binary, a time that degrades by more than its threshold
+only gets a note, without the error, if it degrades by at most 5 ms, or if the instructions of its
+scenario, benchmark or test suite degrade by at most 1 %. On a terminal, the lines of the warnings
+are red, and those of the measures that improve by more than their threshold green. The lines of the
+notes are yellow, with their difference red, and a time that improves by as little as a degradation
+that would only get a note only has its difference green.
 
 `just measure` and `just compare` run the cargo scripts `etc/measure.rs` and `etc/compare.rs`, which
 need a nightly toolchain (`-Zscript`), and build them in `target/scripts`. Their tests run with

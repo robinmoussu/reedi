@@ -13,6 +13,8 @@ pub mod invisible;
 pub mod log;
 pub mod model;
 pub mod settings;
+pub mod state;
+pub mod syntax;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_git;
 #[cfg(any(test, feature = "test-support"))]
@@ -23,5 +25,6 @@ pub mod viewport;
 pub mod wrap;
 
 pub use app::Drawing;
+pub use app::SentKeys;
 pub use app::Timing;
 pub use app::run;

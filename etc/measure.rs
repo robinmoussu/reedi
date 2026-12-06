@@ -45,11 +45,39 @@ const TESTS_TARGET_DIRECTORY: &str = "target/performance/tests";
 const MEASURED_REPOSITORIES: [Uncommitted; 2] = [Uncommitted::None, Uncommitted::Both];
 /// The width and height of the terminals.
 const TERMINALS: [(u16, u16); 2] = [(200, 50), (48, 24)];
-/// The number of runs of each measure, of which the median is kept.
+/// The number of runs of each scenario, of which the median of each measure is kept.
 const RUNS_COUNT: usize = 5;
 /// The number of half screens the screen scrolls after the cursor went down the whole screen, one
 /// `j` per row, each of them drawn: 2.5 screens.
 const SCROLLED_HALF_SCREENS_COUNT: usize = 5;
+/// The option replaying keys once the whole content is parsed, which the revisions measured before
+/// it don't have: they replay the keys with `--send-keys` instead.
+const SEND_KEYS_AFTER_PARSE: &str = "--send-keys-after-parse";
+
+/// What `reedi` does in a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    /// Open, then quit as soon as the first screen is drawn.
+    Open,
+    /// Move the cursor down the screen, scroll [`SCROLLED_HALF_SCREENS_COUNT`] half screens, then
+    /// quit, once the whole content is parsed.
+    Scroll,
+    /// Move half a screen down until the last row is displayed, then quit, once the whole content
+    /// is parsed.
+    HalfPage,
+}
+
+const SCENARIOS: [Scenario; 3] = [Scenario::Open, Scenario::Scroll, Scenario::HalfPage];
+
+impl Scenario {
+    fn name(self) -> &'static str {
+        match self {
+            Scenario::Open => "open",
+            Scenario::Scroll => "scroll",
+            Scenario::HalfPage => "half-page",
+        }
+    }
+}
 /// The file whose hash is part of the identity of the results.
 const MEASUREMENT_SOURCE: &str = "etc/measure.rs";
 
@@ -104,12 +132,33 @@ fn main() {
         let repository = repository_path(&performance, uncommitted);
         let identity = identity(&tree, &repository);
         let mut groups = Map::new();
+        let after_parse = supports(&binary, SEND_KEYS_AFTER_PARSE);
         for (width, height) in TERMINALS {
-            eprintln!("measuring {}, {width}x{height}", uncommitted.name());
-            let runs = (0..RUNS_COUNT)
-                .map(|_| run(&binary, &repository, &config, (width, height)))
-                .collect::<Vec<_>>();
-            groups.insert(format!("{width}x{height} scroll"), medians(&runs));
+            for scenario in SCENARIOS {
+                eprintln!(
+                    "measuring {}, {width}x{height} {}",
+                    uncommitted.name(),
+                    scenario.name()
+                );
+                let keys = keys(scenario, &repository, (width, height));
+                let runs = (0..RUNS_COUNT)
+                    .map(|_| {
+                        run(
+                            &binary,
+                            &repository,
+                            &config,
+                            (width, height),
+                            &keys,
+                            after_parse,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut measures = medians(&runs);
+                if scenario == Scenario::HalfPage {
+                    measures["longest_refresh_ms"] = json!(longest_fastest_refresh(&runs));
+                }
+                groups.insert(format!("{width}x{height} {}", scenario.name()), measures);
+            }
         }
         eprintln!("benchmarking {}", uncommitted.name());
         groups.extend(benches(&sources, &repository));
@@ -321,24 +370,66 @@ fn binary(performance: &Path, tree: &str, sources: &Path) -> PathBuf {
     binary.canonicalize().unwrap()
 }
 
-/// The measures of a run of `binary` in `repository`, on a terminal of size `(width, height)`,
-/// moving the cursor down the screen, scrolling [`SCROLLED_HALF_SCREENS_COUNT`] half screens, then
-/// quitting.
+/// Whether `binary` has the hidden option `option`.
+fn supports(binary: &Path, option: &str) -> bool {
+    let help = output(Command::new(binary).arg("--help-hidden"));
+    help.contains(option)
+}
+
+/// The keys replayed in `scenario`, in `repository`, on a terminal of size `(width, height)`, and
+/// whether they wait for the whole content to be parsed.
+fn keys(scenario: Scenario, repository: &Path, (width, height): (u16, u16)) -> (String, bool) {
+    let height = usize::from(height);
+    match scenario {
+        Scenario::Open => ("q".to_string(), false),
+        Scenario::Scroll => (
+            format!(
+                "{}q",
+                "j".repeat(height + height * SCROLLED_HALF_SCREENS_COUNT / 2)
+            ),
+            true,
+        ),
+        Scenario::HalfPage => {
+            let revisions = reedi::log::displayed_revisions(
+                &reedi::cli::Cli::parse_from(["reedi"]),
+                repository,
+            )
+            .unwrap();
+            let rows_count = reedi::test_support::rows_of_revisions(&revisions, width).len();
+            // `d` moves half of the rows above the status bar; one more reaches the last row of
+            // the revision measured, whose rows may differ a bit.
+            let half_page = (height - 1) / 2;
+            ("d".repeat(rows_count.div_ceil(half_page) + 1) + "q", true)
+        }
+    }
+}
+
+/// A run of `reedi`: its measures, and the durations of its refreshes in milliseconds.
+struct Run {
+    measures: BTreeMap<&'static str, Option<f64>>,
+    refreshes: Vec<f64>,
+}
+
+/// The run of `binary` in `repository`, on a terminal of size `(width, height)`, replaying `keys`
+/// (and whether they wait for the whole content to be parsed), with `--send-keys-after-parse` if
+/// `binary` has it (`after_parse`), every key drawn.
 fn run(
     binary: &Path,
     repository: &Path,
     config: &Path,
     (width, height): (u16, u16),
-) -> BTreeMap<&'static str, Option<f64>> {
+    (keys, waiting_for_parse): &(String, bool),
+    after_parse: bool,
+) -> Run {
     let [stat, memory, timing] = [(); 3].map(|()| tempfile::NamedTempFile::new().unwrap());
-    let height = usize::from(height);
-    let keys = format!(
-        "{}q",
-        "j".repeat(height + height * SCROLLED_HALF_SCREENS_COUNT / 2)
-    );
+    let send_keys = if *waiting_for_parse && after_parse {
+        SEND_KEYS_AFTER_PARSE
+    } else {
+        "--send-keys"
+    };
     let command = format!(
         "stty cols {width} rows {height}; perf stat -x, -e instructions:u,task-clock -o {} -- \
-         /usr/bin/time -f %M -o {} {} --send-keys {keys} --draw-every-key --timing {}",
+         /usr/bin/time -f %M -o {} {} {send_keys} {keys} --draw-every-key --timing {}",
         stat.path().display(),
         memory.path().display(),
         binary.display(),
@@ -364,10 +455,12 @@ fn run(
     let counter = |event: &str| counter(&stat, event);
     let memory = fs::read_to_string(memory.path()).unwrap();
     let timing: Value = serde_json::from_str(&fs::read_to_string(timing.path()).unwrap()).unwrap();
-    let longest_refresh = timing["refresh_ms"]
+    let refreshes: Vec<_> = timing["refresh_ms"]
         .as_array()
-        .and_then(|refreshes| refreshes.iter().filter_map(Value::as_f64).reduce(f64::max));
-    BTreeMap::from([
+        .map(|refreshes| refreshes.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    let longest_refresh = refreshes.iter().copied().reduce(f64::max);
+    let measures = BTreeMap::from([
         ("instructions", counter("instructions")),
         (
             "cpu_time_s",
@@ -389,8 +482,26 @@ fn run(
             "first_complete_screen_ms",
             timing["first_complete_screen_ms"].as_f64(),
         ),
+        (
+            "whole_content_parsed_ms",
+            timing["whole_content_parsed_ms"].as_f64(),
+        ),
         ("longest_refresh_ms", longest_refresh),
-    ])
+    ]);
+    Run { measures, refreshes }
+}
+
+/// The longest, over the refreshes of `runs` (the same keys replayed), of the fastest of each
+/// refresh, so that the slowest refresh is not one slowed down by chance.
+fn longest_fastest_refresh(runs: &[Run]) -> Option<f64> {
+    let refreshes_count = runs.iter().map(|run| run.refreshes.len()).min()?;
+    (0..refreshes_count)
+        .map(|index| {
+            runs.iter()
+                .map(|run| run.refreshes[index])
+                .fold(f64::INFINITY, f64::min)
+        })
+        .reduce(f64::max)
 }
 
 /// The value of the counter of `event` in the `stat` written by `perf stat -x,`.
@@ -407,13 +518,14 @@ fn counter(stat: &str, event: &str) -> Option<f64> {
 }
 
 /// The median of each measure of `runs`, ignoring the runs without it.
-fn medians(runs: &[BTreeMap<&'static str, Option<f64>>]) -> Value {
+fn medians(runs: &[Run]) -> Value {
     let medians = runs[0]
+        .measures
         .keys()
         .map(|measure| {
             let mut values = runs
                 .iter()
-                .filter_map(|run| run[measure])
+                .filter_map(|run| run.measures[measure])
                 .collect::<Vec<_>>();
             values.sort_by(f64::total_cmp);
             let median = values.get(values.len().saturating_sub(1) / 2).copied();
@@ -642,6 +754,17 @@ performance             fastest       │ slowest       │ median        │ me
                           4952692     │ 4952692       │ 4952692       │ 4952692       │         │
                           847.4 MB    │ 847.4 MB      │ 847.4 MB      │ 847.4 MB      │         │
 ";
+
+    #[test]
+    fn longest_refresh_is_the_slowest_of_the_fastest_of_each_refresh() {
+        let run = |refreshes: &[f64]| Run {
+            measures: BTreeMap::new(),
+            refreshes: refreshes.to_vec(),
+        };
+        // The second refresh is slowed down by chance in the first run only.
+        let runs = [run(&[1.0, 9.0, 3.0]), run(&[2.0, 2.0, 4.0])];
+        assert_eq!(longest_fastest_refresh(&runs), Some(3.0));
+    }
 
     #[test]
     fn bench_times_are_the_fastest_and_allocations_the_median() {

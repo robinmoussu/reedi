@@ -3352,6 +3352,7 @@ dependencies = [
  "reedi",
  "reedi-crossterm-compat",
  "reedi-gix-compat",
+ "reedi-highlight",
  "reediif",
  "serde",
  "tempfile",

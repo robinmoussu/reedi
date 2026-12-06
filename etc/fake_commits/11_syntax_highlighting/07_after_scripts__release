@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Builds the release binary, strips it, then prints its size.
+set -euo pipefail
+
+cargo build --release
+strip target/release/reedi
+du -h target/release/reedi

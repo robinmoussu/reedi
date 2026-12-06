@@ -34,6 +34,7 @@ rand_chacha = { version = "0.10.0", optional = true }
 ratatui = "0.30.2"
 reedi-crossterm-compat = { path = "reedi-crossterm-compat" }
 reedi-gix-compat = { path = "reedi-gix-compat" }
+reedi-highlight = { path = "reedi-highlight", default-features = false }
 reediif = { path = "reediif" }
 serde = { version = "1.0.229", features = ["derive"] }
 # Only for `test-support`.
@@ -44,6 +45,9 @@ unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 
 [features]
+default = ["network"]
+# Fetches the sources of the grammars.
+network = ["reedi-highlight/network"]
 # The items that only the tests use, so that the integration tests can use them too.
 test-support = ["dep:rand", "dep:rand_chacha", "dep:tempfile"]
 
@@ -62,6 +66,8 @@ insta = "1.49.0"
 reedi = { path = ".", features = ["test-support"] }
 # Enables `test-support` for the tests of `reedi`.
 reediif = { path = "reediif", features = ["test-support"] }
+# Enables `test-support` for the tests of `reedi`.
+reedi-highlight = { path = "reedi-highlight", default-features = false, features = ["test-support"] }
 tempfile = "3.27.0"
 unicode-bidi = "0.3.18"
 

@@ -25,10 +25,24 @@ pub enum Colorscheme {
     Monochrome,
 }
 
+/// The helix theme of the syntax colors set in the config file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SyntaxTheme {
+    /// Whatever the background of the terminal.
+    Single(String),
+    /// One for each background of the terminal.
+    Pair { dark: String, light: String },
+}
+
 /// The settings of the config file. Unset settings are `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct Config {
     pub colorscheme: Option<Colorscheme>,
+    pub syntax_theme: Option<SyntaxTheme>,
+    /// Whether the missing grammars are fetched and built in the background.
+    pub build_grammars: Option<bool>,
 }
 
 /// A setting of the config file that reedi does not know, with its value.
@@ -132,16 +146,33 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// The name of the directory of reedi in the XDG base directories.
+pub const APPLICATION_DIRECTORY: &str = "reedi";
+
+/// The XDG base directory set by the environment variable `variable`, or if it is unset,
+/// `fallback` relative to the home directory, if it can be located.
+///
+/// Like the XDG base directory specification, an empty variable is unset.
+pub fn base_directory(variable: &str, fallback: &str) -> Option<PathBuf> {
+    match env::var_os(variable) {
+        Some(directory) if !directory.is_empty() => Some(PathBuf::from(directory)),
+        _ => Some(env::home_dir()?.join(fallback)),
+    }
+}
+
+/// The directory of the configuration files, `$XDG_CONFIG_HOME`, if it can be located.
+pub fn config_home() -> Option<PathBuf> {
+    base_directory("XDG_CONFIG_HOME", ".config")
+}
+
 /// The path of the config file, from `$XDG_CONFIG_HOME` and the home directory, if it can be
 /// located.
-///
-/// Like the XDG base directory specification, an empty `$XDG_CONFIG_HOME` is unset.
 pub fn file_path() -> Option<PathBuf> {
-    let config_home = match env::var_os("XDG_CONFIG_HOME") {
-        Some(xdg_config_home) if !xdg_config_home.is_empty() => PathBuf::from(xdg_config_home),
-        _ => env::home_dir()?.join(".config"),
-    };
-    Some(config_home.join("reedi").join("config.toml"))
+    Some(
+        config_home()?
+            .join(APPLICATION_DIRECTORY)
+            .join("config.toml"),
+    )
 }
 
 /// The content of a config file whose text is `text`, or why it is invalid.
@@ -203,6 +234,37 @@ mod tests {
     fn invalid_colorscheme_is_an_error() {
         assert!(parse("colorscheme = \"blue\"").is_err());
         assert!(parse("colorscheme = 1").is_err());
+    }
+
+    #[test]
+    fn syntax_theme_is_a_name_or_a_pair() {
+        let syntax_theme = |text| parse(text).unwrap().config.syntax_theme;
+        assert_eq!(
+            syntax_theme("syntax-theme = \"nord\""),
+            Some(SyntaxTheme::Single("nord".to_string()))
+        );
+        assert_eq!(
+            syntax_theme("syntax-theme = { dark = \"nord\", light = \"github_light\" }"),
+            Some(SyntaxTheme::Pair {
+                dark: "nord".to_string(),
+                light: "github_light".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_syntax_theme_is_an_error() {
+        assert!(parse("syntax-theme = 1").is_err());
+        assert!(parse("syntax-theme = { dark = \"nord\" }").is_err());
+        assert!(parse("syntax-theme = { dark = \"a\", light = \"b\", other = \"c\" }").is_err());
+    }
+
+    #[test]
+    fn build_grammars_is_read() {
+        let build_grammars = |text| parse(text).unwrap().config.build_grammars;
+        assert_eq!(build_grammars("build-grammars = false"), Some(false));
+        assert_eq!(build_grammars(""), None);
+        assert!(parse("build-grammars = \"no\"").is_err());
     }
 
     #[test]

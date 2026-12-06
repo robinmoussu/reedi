@@ -1,6 +1,7 @@
 //! The settings of `reedi`, read once at startup.
 
 use crate::date::DateDisplay;
+use crate::syntax::SyntaxSettings;
 use crate::theme::Theme;
 
 /// Number of columns between two tab stops.
@@ -26,5 +27,7 @@ pub const SCROLLOFF: usize = 5;
 #[derive(Debug)]
 pub struct Settings {
     pub theme: Theme,
+    /// What the syntax colors are computed with, `None` without syntax colors.
+    pub syntax: Option<SyntaxSettings>,
     pub dates: DateDisplay,
 }

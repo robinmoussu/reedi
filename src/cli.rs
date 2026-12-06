@@ -52,10 +52,14 @@ pub struct Cli {
     /// When to use colors.
     #[arg(long = "color", value_name = "WHEN", default_value_t, value_enum)]
     pub color_mode: ColorChoice,
-    /// Keys pressed once the rows are displayed, before those of the terminal, in Vim's key
+    /// Keys pressed once the first screen is drawn, before those of the terminal, in Vim's key
     /// notation (`3jG<C-d>q`).
     #[arg(long, hide = true)]
     pub send_keys: Option<Keys>,
+    /// Keys pressed after those of `--send-keys`, once the whole content is parsed and the rows of
+    /// all the revisions are built, before those of the terminal, in Vim's key notation.
+    #[arg(long, hide = true)]
+    pub send_keys_after_parse: Option<Keys>,
     /// Print the help of the hidden options.
     #[arg(long, hide = true)]
     pub help_hidden: bool,
@@ -67,6 +71,18 @@ pub struct Cli {
     /// measures every refresh.
     #[arg(long, hide = true)]
     pub draw_every_key: bool,
+    /// Fetch or build the grammars of all the languages, then exit.
+    #[arg(long, value_name = "ACTION", value_enum)]
+    pub grammar: Option<GrammarAction>,
+}
+
+/// What `--grammar` does to the grammars of all the languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum GrammarAction {
+    /// Fetch the sources of the grammars.
+    Fetch,
+    /// Build the grammars from their sources.
+    Build,
 }
 
 /// The help of the hidden options only.
@@ -192,8 +208,10 @@ mod tests {
         assert!(!cli.fake_small);
         assert_eq!(cli.date_format, None);
         assert_eq!(cli.send_keys, None);
+        assert_eq!(cli.send_keys_after_parse, None);
         assert_eq!(cli.timing, None);
         assert!(!cli.draw_every_key);
+        assert_eq!(cli.grammar, None);
     }
 
     #[test]
@@ -212,6 +230,15 @@ mod tests {
     #[test]
     fn invalid_color_is_an_error() {
         let error = parse(&["--color", "sometimes"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn grammar_is_fetch_or_build() {
+        let grammar = |value| parse(&["--grammar", value]).unwrap().grammar;
+        assert_eq!(grammar("fetch"), Some(GrammarAction::Fetch));
+        assert_eq!(grammar("build"), Some(GrammarAction::Build));
+        let error = parse(&["--grammar", "clean"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidValue);
     }
 

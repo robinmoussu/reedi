@@ -47,13 +47,14 @@ const INSTRUCTIONS_THRESHOLD: f64 = 0.01;
 
 /// The degradation of a measure above which a remark is printed, as a fraction of its base value,
 /// and what the measure is.
-const THRESHOLDS: [(&str, f64, Kind); 9] = [
+const THRESHOLDS: [(&str, f64, Kind); 10] = [
     ("instructions", INSTRUCTIONS_THRESHOLD, Kind::Stable),
     ("cpu_time_s", 0.05, Kind::Seconds),
     ("wall_time_s", 0.05, Kind::Seconds),
     ("peak_memory_kb", 0.05, Kind::Stable),
     ("first_full_screen_ms", 0.05, Kind::Milliseconds),
     ("first_complete_screen_ms", 0.05, Kind::Milliseconds),
+    ("whole_content_parsed_ms", 0.05, Kind::Milliseconds),
     ("longest_refresh_ms", 0.05, Kind::Milliseconds),
     // The fastest time of a bench, a wall time.
     ("fastest_s", 0.05, Kind::Seconds),
@@ -113,14 +114,27 @@ impl Remark {
     }
 }
 
-/// The targets of the README: the measure and its maximal value.
-const TARGETS: [(&str, f64); 4] = [
-    ("peak_memory_kb", 500.0 * 1024.0),
+/// The scenario that opens `reedi` then quits right away, whose wall time is the time to open and
+/// quit.
+const OPEN_SCENARIO: &str = "open";
+
+/// The targets of the README: the measure, the maximal value, and the scenarios it applies to.
+const TARGETS: [(&str, f64, Scenarios); 5] = [
+    ("peak_memory_kb", 500.0 * 1024.0, Scenarios::All),
+    ("wall_time_s", 0.2, Scenarios::Open),
     // The time to open.
-    ("first_complete_screen_ms", 1000.0),
-    ("first_full_screen_ms", 200.0),
-    ("longest_refresh_ms", 500.0),
+    ("first_complete_screen_ms", 1000.0, Scenarios::All),
+    ("first_full_screen_ms", 200.0, Scenarios::All),
+    ("longest_refresh_ms", 500.0, Scenarios::All),
 ];
+
+/// The scenarios a target applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenarios {
+    All,
+    /// Only [`OPEN_SCENARIO`].
+    Open,
+}
 
 #[derive(Debug, Parser)]
 struct Arguments {
@@ -249,7 +263,13 @@ fn print_comparison(base: &Value, new: &Value) -> bool {
         for (measure, new_value) in new_measures.as_object().unwrap_or(&empty) {
             let base_value = base_value_of(measure);
             let new_value = new_value.as_f64();
-            let remarks = remarks(measure, base_value, new_value, instructions_difference);
+            let remarks = remarks(
+                group,
+                measure,
+                base_value,
+                new_value,
+                instructions_difference,
+            );
             broken |= remarks.iter().any(Remark::blocks);
             let colors = if is_colored {
                 colors(
@@ -339,20 +359,25 @@ fn difference(base: Option<f64>, new: Option<f64>) -> Option<f64> {
     }
 }
 
-/// The remarks on `measure` going from `base` to `new`: its threshold broken, and the target it
-/// exceeds. `instructions_difference` is the relative difference of the instructions of its
-/// scenario, bench or test suite, if it counts them.
+/// The remarks on `measure` of `group` going from `base` to `new`: its threshold broken, and the
+/// target it exceeds. `instructions_difference` is the relative difference of the instructions of
+/// `group`, if it counts them.
 fn remarks(
+    group: &str,
     measure: &str,
     base: Option<f64>,
     new: Option<f64>,
     instructions_difference: Option<f64>,
 ) -> Vec<Remark> {
     let degradation = degradation(measure, base, new, instructions_difference);
+    let is_open = group.split(' ').any(|word| word == OPEN_SCENARIO);
     let exceeded = TARGETS
         .iter()
-        .find(|(name, target)| *name == measure && new.is_some_and(|new| new > *target))
-        .map(|(_, target)| {
+        .filter(|(name, _, scenarios)| {
+            *name == measure && (*scenarios == Scenarios::All || is_open)
+        })
+        .find(|(_, target, _)| new.is_some_and(|new| new > *target))
+        .map(|(_, target, _)| {
             Remark::Warning(format!(
                 "WARNING: above the target of the README ({target})"
             ))
@@ -509,6 +534,9 @@ mod tests {
 
     use super::*;
 
+    /// A scenario that counts instructions, which no target is specific to.
+    const TEST_GROUP: &str = "200x50 scroll";
+
     fn warning(text: &str) -> Remark {
         Remark::Warning(text.to_string())
     }
@@ -519,9 +547,9 @@ mod tests {
 
     #[test]
     fn instructions_warn_above_1_percent() {
-        assert!(remarks("instructions", Some(100.0), Some(100.5), None).is_empty());
+        assert!(remarks(TEST_GROUP, "instructions", Some(100.0), Some(100.5), None).is_empty());
         assert_eq!(
-            remarks("instructions", Some(100.0), Some(102.0), None).len(),
+            remarks(TEST_GROUP, "instructions", Some(100.0), Some(102.0), None).len(),
             1
         );
     }
@@ -530,7 +558,7 @@ mod tests {
     fn times_warn_above_5_percent() {
         // A bench, which doesn't count instructions, with differences above
         // `MIN_TIME_DIFFERENCE_S`.
-        let remarks = |new| remarks("fastest_s", Some(1.0), Some(new), None);
+        let remarks = |new| remarks(TEST_GROUP, "fastest_s", Some(1.0), Some(new), None);
         assert!(remarks(1.04).is_empty());
         assert_eq!(
             remarks(1.06),
@@ -542,11 +570,11 @@ mod tests {
     fn times_only_get_a_note_if_they_degrade_by_at_most_5_ms() {
         // A bench, which doesn't count instructions, degraded by 100 %.
         assert_eq!(
-            remarks("fastest_s", Some(0.0004), Some(0.0008), None),
+            remarks(TEST_GROUP, "fastest_s", Some(0.0004), Some(0.0008), None),
             [note("note: degraded by more than 5 % (less than 5 ms)")]
         );
         assert_eq!(
-            remarks("fastest_s", Some(0.010), Some(0.020), None),
+            remarks(TEST_GROUP, "fastest_s", Some(0.010), Some(0.020), None),
             [warning("WARNING: degraded by more than 5 %")]
         );
     }
@@ -556,6 +584,7 @@ mod tests {
         // 60 ms more, above `MIN_TIME_DIFFERENCE_S`.
         let remarks = |instructions_difference| {
             remarks(
+                TEST_GROUP,
                 "cpu_time_s",
                 Some(1.0),
                 Some(1.06),
@@ -578,7 +607,13 @@ mod tests {
     fn times_degraded_by_at_most_5_ms_only_get_a_note_even_if_the_instructions_degrade() {
         // 10 % and 0.5 ms more, with instructions degraded by 2 %.
         assert_eq!(
-            remarks("wall_time_s", Some(0.005), Some(0.0055), Some(0.02)),
+            remarks(
+                TEST_GROUP,
+                "wall_time_s",
+                Some(0.005),
+                Some(0.0055),
+                Some(0.02)
+            ),
             [note("note: degraded by more than 5 % (less than 5 ms)")]
         );
     }
@@ -586,7 +621,13 @@ mod tests {
     #[test]
     fn measures_that_are_not_times_warn_even_if_the_instructions_dont_degrade() {
         assert_eq!(
-            remarks("peak_memory_kb", Some(100.0), Some(110.0), Some(0.0)),
+            remarks(
+                TEST_GROUP,
+                "peak_memory_kb",
+                Some(100.0),
+                Some(110.0),
+                Some(0.0)
+            ),
             [warning("WARNING: degraded by more than 5 %")]
         );
     }
@@ -643,7 +684,15 @@ mod tests {
     #[test]
     fn times_in_milliseconds_only_get_a_note_if_they_degrade_by_at_most_5_ms() {
         // Without instructions, so that only the difference of the times decides.
-        let remarks = |new| remarks("longest_refresh_ms", Some(10.0), Some(new), None);
+        let remarks = |new| {
+            remarks(
+                TEST_GROUP,
+                "longest_refresh_ms",
+                Some(10.0),
+                Some(new),
+                None,
+            )
+        };
         assert_eq!(
             remarks(14.0),
             [note("note: degraded by more than 5 % (less than 5 ms)")]
@@ -697,32 +746,57 @@ mod tests {
 
     #[test]
     fn improvements_dont_warn() {
-        assert!(remarks("instructions", Some(100.0), Some(50.0), None).is_empty());
+        assert!(remarks(TEST_GROUP, "instructions", Some(100.0), Some(50.0), None).is_empty());
     }
 
     #[test]
     fn missing_measures_dont_warn() {
-        assert!(remarks("instructions", None, Some(100.0), None).is_empty());
+        assert!(remarks(TEST_GROUP, "instructions", None, Some(100.0), None).is_empty());
         assert_eq!(difference(None, Some(1.0)), None);
     }
 
     #[test]
     fn zero_base_has_no_difference() {
         assert_eq!(difference(Some(0.0), Some(1.0)), None);
-        assert!(remarks("instructions", Some(0.0), Some(1.0), None).is_empty());
+        assert!(remarks(TEST_GROUP, "instructions", Some(0.0), Some(1.0), None).is_empty());
     }
 
     #[test]
     fn targets_warn_even_without_base() {
-        let remarks = remarks("first_full_screen_ms", None, Some(250.0), None);
+        let remarks = remarks(TEST_GROUP, "first_full_screen_ms", None, Some(250.0), None);
         assert_eq!(remarks.len(), 1);
     }
 
     #[test]
-    fn time_to_open_warns_above_1_second() {
-        assert!(remarks("first_complete_screen_ms", None, Some(900.0), None).is_empty());
+    fn time_to_open_and_quit_is_only_the_wall_time_of_opening() {
         assert_eq!(
-            remarks("first_complete_screen_ms", None, Some(1100.0), None).len(),
+            remarks("200x50 open", "wall_time_s", None, Some(0.3), None).len(),
+            1
+        );
+        assert!(remarks(TEST_GROUP, "wall_time_s", None, Some(0.3), None).is_empty());
+    }
+
+    #[test]
+    fn time_to_open_warns_above_1_second() {
+        assert!(
+            remarks(
+                TEST_GROUP,
+                "first_complete_screen_ms",
+                None,
+                Some(900.0),
+                None
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            remarks(
+                TEST_GROUP,
+                "first_complete_screen_ms",
+                None,
+                Some(1100.0),
+                None
+            )
+            .len(),
             1
         );
     }

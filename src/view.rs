@@ -6,6 +6,7 @@ use std::iter;
 use std::ops::Range;
 use std::panic;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -34,7 +35,6 @@ use reediif::model::FileContentType;
 use reediif::model::FileDiff;
 use reediif::model::Hunk;
 use reediif::model::LineKind;
-use reediif::model::LineNumbers;
 use reediif::moves;
 use reediif::moves::LineId;
 use reediif::moves::Moves;
@@ -58,6 +58,10 @@ use crate::model::WorkingDirectory;
 use crate::settings::MAX_MOVE_DISTANCE;
 use crate::settings::MAX_PAIRING_DISTANCE;
 use crate::settings::TAB_WIDTH;
+use crate::state::Warning;
+use crate::syntax::FileColors;
+use crate::syntax::RevisionsColors;
+use crate::syntax::Version;
 use crate::theme::LineMarkers;
 use crate::theme::MoveStyle;
 use crate::theme::Shade;
@@ -689,11 +693,14 @@ fn half_rows(
 }
 
 /// The parts of the line `text` of a diff, with the style `background`, its `emphasized` byte
-/// ranges (sorted, not overlapping) patched with `emphasis`. The replacements of the invisible
-/// characters of an emphasized range only take the background of `emphasis`.
+/// ranges (sorted, not overlapping) patched with `emphasis`, and the foreground color of its
+/// `syntax_colors` byte ranges (sorted, not overlapping), even when emphasized. The replacements
+/// of the invisible characters of an emphasized range only take the background of `emphasis`, and
+/// never a syntax color.
 fn emphasized_parts(
     text: &str,
     emphasized: &[Range<usize>],
+    syntax_colors: &[(Range<usize>, Color)],
     background: Style,
     emphasis: Style,
 ) -> Vec<Part> {
@@ -702,23 +709,36 @@ fn emphasized_parts(
         Some(bg) => background.bg(bg),
         None => background,
     };
-    let boundaries: Vec<_> = iter::once(0)
+    let mut boundaries: Vec<_> = iter::once(0)
         .chain(emphasized.iter().flat_map(|range| [range.start, range.end]))
+        .chain(
+            syntax_colors
+                .iter()
+                .flat_map(|(range, _)| [range.start, range.end]),
+        )
         .chain(iter::once(text.len()))
+        .filter(|&boundary| boundary <= text.len())
         .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
     let mut parts: Vec<_> = boundaries
         .windows(2)
-        .enumerate()
-        .filter(|(_, bounds)| bounds[0] < bounds[1])
-        .map(|(i, bounds)| {
-            // The emphasized ranges are between the boundaries of odd indexes.
-            let (style, replacements) = if i % 2 == 1 {
+        .map(|bounds| {
+            let start = bounds[0];
+            let (style, replacements) = if emphasized.iter().any(|range| range.contains(&start)) {
                 (emphasized_style, emphasized_replacements)
             } else {
                 (background, background)
             };
+            let style = match syntax_colors
+                .iter()
+                .find(|(range, _)| range.contains(&start))
+            {
+                Some((_, color)) => style.fg(*color),
+                None => style,
+            };
             Part {
-                text: text[bounds[0]..bounds[1]].to_string(),
+                text: text[start..bounds[1]].to_string(),
                 style,
                 replacements,
                 kind: SegmentKind::DataContinued,
@@ -839,7 +859,7 @@ pub fn min_half_width(revisions: &[Revision]) -> u16 {
 }
 
 /// The files whose diff is displayed for `revision`.
-fn displayed_files(revision: &Revision) -> &[FileDiff] {
+pub fn displayed_files(revision: &Revision) -> &[FileDiff] {
     match revision {
         // Like `git log -p`, merge commits have no diff.
         Revision::Commit(commit) if commit.is_merge() => &[],
@@ -1148,6 +1168,10 @@ struct Rows<'a> {
     /// The pairs and the moved lines of the revision being added, if they are kept in
     /// [`Self::pairs_cache`].
     layout: Option<&'a RevisionLayout>,
+    /// The syntax colors of the revisions, if they have some.
+    colors: Option<&'a RevisionsColors>,
+    /// The syntax colors of [`Self::files`], if they are computed.
+    files_colors: Option<Arc<[FileColors]>>,
 }
 
 impl<'a> Rows<'a> {
@@ -1171,6 +1195,8 @@ impl<'a> Rows<'a> {
             pairs_cache: None,
             files: &[],
             layout: None,
+            colors: None,
+            files_colors: None,
         }
     }
 
@@ -1227,26 +1253,30 @@ impl<'a> Rows<'a> {
         let file_index = self
             .file_index
             .map(|file_index| usize::try_from(file_index.get()).expect("u32 fits in usize"));
-        let (pairs, emphasis, moves) = match (self.layout, file_index) {
+        let files_colors = self.files_colors.clone();
+        let files_colors = files_colors.as_deref().unwrap_or_default();
+        let (pairs, emphasis, moves, colors) = match (self.layout, file_index) {
             (Some(layout), Some(file_index)) => (
                 layout.pairs[file_index][hunk_index].clone(),
                 Cow::Borrowed(layout.emphasis[file_index][hunk_index].as_slice()),
                 Some(HunkMoves {
                     moves: &layout.moves,
                     emphasis: &layout.moves_emphasis,
+                    colors: files_colors,
                     files: self.files,
                     file_index,
                     hunk_index,
                 }),
+                files_colors.get(file_index),
             ),
             _ => {
                 let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
                 let emphasis = hunk_emphasis(hunk, &pairs);
-                (pairs, Cow::Owned(emphasis), None)
+                (pairs, Cow::Owned(emphasis), None, None)
             }
         };
         let len = pairs.len() + usize::from(missing_newline_kind(hunk).is_some());
-        match self.paired_hunk_rows(hunk, pairs, &emphasis, moves, final_cr) {
+        match self.paired_hunk_rows(hunk, pairs, &emphasis, moves, colors, final_cr) {
             Ok(rows) => {
                 self.rows.extend(rows);
                 self.lines_count += len;
@@ -1269,7 +1299,9 @@ impl<'a> Rows<'a> {
     fn hunk_rows(&self, hunk: &Hunk, final_cr: FinalCr) -> Result<Vec<Row>, TooNarrow> {
         let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
         let emphasis = hunk_emphasis(hunk, &pairs);
-        self.paired_hunk_rows(hunk, pairs, &emphasis, /* moves */ None, final_cr)
+        self.paired_hunk_rows(
+            hunk, pairs, &emphasis, /* moves */ None, /* colors */ None, final_cr,
+        )
     }
 
     /// The rows displaying the lines of `hunk`, paired as `pairs` says, with the byte ranges
@@ -1283,6 +1315,8 @@ impl<'a> Rows<'a> {
     /// beside the path rows above its first copy, with its background. Its emphasized byte ranges
     /// are those of [`HunkMoves::emphasis()`] instead of `emphasis`.
     ///
+    /// Each half has the syntax colors of its line in its version of the file, from `colors`.
+    ///
     /// If a version of the file doesn't end with a newline, but the other one does, they are
     /// followed by `MISSING_NEWLINE`, in the half of this version.
     fn paired_hunk_rows(
@@ -1291,6 +1325,7 @@ impl<'a> Rows<'a> {
         pairs: Vec<Pair>,
         emphasis: &[Vec<Range<usize>>],
         moves: Option<HunkMoves>,
+        colors: Option<&FileColors>,
         final_cr: FinalCr,
     ) -> Result<Vec<Row>, TooNarrow> {
         let number_width = line_number_width(hunk).max(
@@ -1304,6 +1339,12 @@ impl<'a> Rows<'a> {
         let half = |index: Option<usize>, side: Side, width| {
             index.map_or(Ok(Vec::new()), |index| {
                 let line = &hunk.lines[index];
+                let (version, number) = match side {
+                    Side::Left => (Version::Before, numbers[index].before),
+                    Side::Right => (Version::After, numbers[index].after),
+                };
+                let number = number.expect("the line is in this version");
+                let syntax_colors = colors.map_or(&[][..], |colors| colors.line(version, number));
                 let moved = moves.as_ref().and_then(|moves| {
                     moves.matches(index)?;
                     let style = match moves.other_hunk_matches(index).next() {
@@ -1317,7 +1358,13 @@ impl<'a> Rows<'a> {
                         HalfRowKind::Moved,
                         style.line,
                         style.number,
-                        emphasized_parts(&line.text, emphasized, style.line, self.theme.moved_word),
+                        emphasized_parts(
+                            &line.text,
+                            emphasized,
+                            syntax_colors,
+                            style.line,
+                            self.theme.moved_word,
+                        ),
                     ),
                     None => {
                         let background = line_style(line.kind, self.theme);
@@ -1328,17 +1375,13 @@ impl<'a> Rows<'a> {
                             emphasized_parts(
                                 &line.text,
                                 &emphasis[index],
+                                syntax_colors,
                                 background,
                                 word_style(line.kind, self.theme),
                             ),
                         )
                     }
                 };
-                let number = match side {
-                    Side::Left => |numbers: &LineNumbers| numbers.before,
-                    Side::Right => |numbers: &LineNumbers| numbers.after,
-                };
-                let number = number(&numbers[index]).expect("the line is in this version");
                 Ok(half_rows(
                     &parts,
                     Some((number.to_string(), number_style)),
@@ -1485,6 +1528,7 @@ impl<'a> Rows<'a> {
         self.layout = self
             .pairs_cache
             .map(|cache| cache.0[revision_index].get_or_init(|| RevisionLayout::new(files)));
+        self.files_colors = self.colors.and_then(|colors| colors.get(revision_index));
         if files.is_empty() {
             self.blank();
             self.text(
@@ -1663,6 +1707,8 @@ impl MovesEmphasis {
 struct HunkMoves<'a> {
     moves: &'a Moves,
     emphasis: &'a MovesEmphasis,
+    /// The syntax colors of the files of the revision, empty if they have none.
+    colors: &'a [FileColors],
     /// The files of the revision of the hunk.
     files: &'a [FileDiff],
     file_index: usize,
@@ -1826,7 +1872,13 @@ impl HunkMoves<'_> {
                 let copy_text = self.text(copy[0]);
                 let emphasized = self.copy_emphasis(line_index, copy[0]);
                 let copy_rows = half_rows(
-                    &emphasized_parts(copy_text, emphasized, style.line, theme.moved_word),
+                    &emphasized_parts(
+                        copy_text,
+                        emphasized,
+                        self.syntax_colors(copy[0]),
+                        style.line,
+                        theme.moved_word,
+                    ),
                     Some((number.to_string(), style.number)),
                     closing_border(HalfRowKind::Copy, theme),
                     style.line,
@@ -2003,6 +2055,17 @@ impl HunkMoves<'_> {
         .expect("the line is in this version")
     }
 
+    /// The syntax colors of `line`, in the version of the file it is in.
+    fn syntax_colors(&self, line: LineId) -> &[(Range<usize>, Color)] {
+        let version = match self.kind(line) {
+            LineKind::Removed => Version::Before,
+            LineKind::Unchanged | LineKind::Added => Version::After,
+        };
+        self.colors
+            .get(line.file_index)
+            .map_or(&[], |colors| colors.line(version, self.number(line)))
+    }
+
     fn kind(&self, line: LineId) -> LineKind {
         self.files[line.file_index].hunks[line.hunk_index].lines[line.line_index].kind
     }
@@ -2094,27 +2157,35 @@ fn with_starts(rows: Vec<(usize, Line<'static>)>) -> Vec<(Option<usize>, Line<'s
 /// Fails if a text area is too narrow to display a grapheme cluster of its line, unless it is in
 /// a hunk, which is then replaced by an error message (the error is the one of the first revision
 /// that fails). Fails before the next hunk once `cancellation` is set.
+#[allow(clippy::too_many_arguments)]
 pub fn rows(
     revisions: &[Revision],
     pairs_cache: &PairsCache,
     width: u16,
     left_width: u16,
     theme: &Theme,
+    colors: Option<&RevisionsColors>,
     dates: &DateDisplay,
     cancellation: &AtomicBool,
 ) -> Result<Vec<Row>, RowsError> {
     let next_revision_index = AtomicUsize::new(0);
-    // The rows of each revision, with their number of lines, their line indexes starting at 0.
     let wrap_next_revisions = || {
         iter::from_fn(|| {
             let revision_index = next_revision_index.fetch_add(1, Ordering::Relaxed);
-            let revision = revisions.get(revision_index)?;
-            let mut rows = Rows::new(width, left_width, theme, dates, cancellation);
-            rows.pairs_cache = Some(pairs_cache);
-            rows.revision_index = revision_index;
-            let result = rows
-                .revision(revision)
-                .map(|()| (rows.rows, rows.lines_count));
+            if revision_index >= revisions.len() {
+                return None;
+            }
+            let result = revision_rows(
+                revisions,
+                revision_index,
+                pairs_cache,
+                width,
+                left_width,
+                theme,
+                colors,
+                dates,
+                cancellation,
+            );
             Some((revision_index, result))
         })
         .collect::<Vec<_>>()
@@ -2152,6 +2223,81 @@ pub fn rows(
         last.revision_index = revisions.len() - 1;
     }
     Ok(rows)
+}
+
+/// The rows displaying the revision `revision_index` of `revisions` (see [`rows()`]), their line
+/// indexes starting at 0, and its number of lines. Its last row is the separator with the next
+/// revision, which belongs to the next revision.
+#[allow(clippy::too_many_arguments)]
+fn revision_rows(
+    revisions: &[Revision],
+    revision_index: usize,
+    pairs_cache: &PairsCache,
+    width: u16,
+    left_width: u16,
+    theme: &Theme,
+    colors: Option<&RevisionsColors>,
+    dates: &DateDisplay,
+    cancellation: &AtomicBool,
+) -> Result<(Vec<Row>, usize), RowsError> {
+    let mut rows = Rows::new(width, left_width, theme, dates, cancellation);
+    rows.pairs_cache = Some(pairs_cache);
+    rows.colors = colors;
+    rows.revision_index = revision_index;
+    rows.revision(&revisions[revision_index])?;
+    Ok((rows.rows, rows.lines_count))
+}
+
+/// Build again, in `rows` (the rows of all the `revisions`, see [`rows()`]), the rows of the revision
+/// `revision_index`, with the syntax colors of `colors`. Fails if a text area outside of the hunks
+/// is too narrow to display a grapheme cluster of its line.
+#[allow(clippy::too_many_arguments)]
+pub fn rewrap_revision(
+    rows: &mut Vec<Row>,
+    revisions: &[Revision],
+    revision_index: usize,
+    pairs_cache: &PairsCache,
+    width: u16,
+    left_width: u16,
+    theme: &Theme,
+    colors: Option<&RevisionsColors>,
+    dates: &DateDisplay,
+) -> Result<(), TooNarrow> {
+    let not_cancelled = AtomicBool::new(false);
+    let (revision_rows, lines_count) = match revision_rows(
+        revisions,
+        revision_index,
+        pairs_cache,
+        width,
+        left_width,
+        theme,
+        colors,
+        dates,
+        &not_cancelled,
+    ) {
+        Ok(result) => result,
+        Err(RowsError::TooNarrow(error)) => return Err(error),
+        Err(RowsError::Cancelled) => unreachable!("the rows are never cancelled"),
+    };
+    // The rows of a revision follow the separator with the previous one.
+    let start = match revision_index {
+        0 => 0,
+        _ => rows.partition_point(|row| row.revision_index < revision_index) + 1,
+    };
+    let Some(first_line_index) = rows.get(start).map(|row| row.line_index) else {
+        return Ok(());
+    };
+    let end = rows.partition_point(|row| row.line_index < first_line_index + lines_count);
+    let last_revision_index = revisions.len() - 1;
+    rows.splice(
+        start..end,
+        revision_rows.into_iter().map(|row| Row {
+            line_index: first_line_index + row.line_index,
+            revision_index: row.revision_index.min(last_revision_index),
+            ..row
+        }),
+    );
+    Ok(())
 }
 
 /// What a sticky file name is built from (see [`sticky_file_name()`]).
@@ -2424,6 +2570,10 @@ pub enum ErrorModal {
         path: PathBuf,
         unknown_settings: Vec<UnknownSetting>,
     },
+    /// The C/C++ compiler cannot be run, so the grammars cannot be built: `error` says why.
+    MissingCompiler { error: String },
+    /// The grammars that cannot be fetched or built, with their error.
+    GrammarFailures(Vec<(String, String)>),
 }
 
 impl ErrorModal {
@@ -2432,6 +2582,25 @@ impl ErrorModal {
             ErrorModal::UnknownSettings { path, .. } => {
                 format!("Unknown key in config file: {}", path.display())
             }
+            ErrorModal::MissingCompiler { .. } => "No syntax colors: no C/C++ compiler".to_string(),
+            ErrorModal::GrammarFailures(_) => "Grammars cannot be fetched or built".to_string(),
+        }
+    }
+
+    /// The warning `n` silences, if it can be silenced.
+    pub fn warning(&self) -> Option<Warning> {
+        match self {
+            ErrorModal::UnknownSettings { .. } => None,
+            ErrorModal::MissingCompiler { .. } => Some(Warning::MissingCompiler),
+            ErrorModal::GrammarFailures(_) => Some(Warning::GrammarFailures),
+        }
+    }
+
+    /// What closes the modal, displayed in its bottom border.
+    fn close_text(&self) -> &'static str {
+        match self.warning() {
+            Some(_) => CLOSE_OR_SILENCE_MODAL,
+            None => CLOSE_MODAL,
         }
     }
 
@@ -2443,12 +2612,30 @@ impl ErrorModal {
                     format!("line {}: {unknown_setting}", unknown_setting.line_number)
                 })
                 .collect(),
+            ErrorModal::MissingCompiler { error } => vec![
+                format!("The grammars of the languages cannot be built: {error}"),
+                "They are built again at each start of reedi.".to_string(),
+            ],
+            ErrorModal::GrammarFailures(failures) => iter::once(
+                "They are tried again after an update of reedi, or by `reedi --grammar fetch` and \
+                 `reedi --grammar build`:"
+                    .to_string(),
+            )
+            .chain(failures.iter().map(|(grammar_id, error)| {
+                // The output of the compiler can be long.
+                let first_line = error.lines().next().unwrap_or_default();
+                format!("{grammar_id}: {first_line}")
+            }))
+            .collect(),
         }
     }
 }
 
 /// Displayed centered in the bottom border of the modals.
 const CLOSE_MODAL: &str = "Press any key to close";
+
+/// Displayed centered in the bottom border of the modals of the warnings that can be silenced.
+const CLOSE_OR_SILENCE_MODAL: &str = "Press n to never show this again, any other key to close";
 
 /// The blank columns and rows between the border of the error modal and its content.
 const ERROR_MODAL_PADDING: u16 = 1;
@@ -2469,7 +2656,7 @@ struct ErrorModalView<'a> {
 impl Widget for ErrorModalView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let title = format!(" {} ", self.error_modal.title());
-        let close = format!(" {CLOSE_MODAL} ");
+        let close = format!(" {} ", self.error_modal.close_text());
         let max_width = usize::from(area.width).saturating_sub(ERROR_MODAL_FRAME_SIZE);
         // Like the hunks, the content is not displayed if it is too narrow to be wrapped.
         let rows: Vec<_> = self
@@ -2750,6 +2937,7 @@ mod tests {
     use ratatui::style::Modifier;
     use reediif::diff::unmerged;
     use reediif::model::DiffLine;
+    use reediif::model::Texts;
     use reediif::test_support::line;
     use reediif::test_support::modified;
     use reediif::test_support::unchanged;
@@ -2782,6 +2970,7 @@ mod tests {
             width,
             fifty_fifty_left_width(width),
             theme,
+            /* colors */ None,
             &DateDisplay::for_snapshots(),
             &NOT_CANCELLED,
         )
@@ -2971,6 +3160,7 @@ mod tests {
             width,
             fifty_fifty_left_width(width),
             theme,
+            /* colors */ None,
             &DateDisplay::for_snapshots(),
             &NOT_CANCELLED,
         )
@@ -4030,6 +4220,7 @@ mod tests {
             change: FileChange::Modified,
             content: FileContentType::InvalidUtf8,
             hunks: Vec::new(),
+            texts: Texts::default(),
         };
         for theme in &themes() {
             let Content::Text(name) = &file_rows(&file, /* width */ 110, theme)[1].content else {
@@ -4048,6 +4239,7 @@ mod tests {
                 change,
                 content,
                 hunks: Vec::new(),
+                texts: Texts::default(),
             };
             text_of_row(&file_rows(&file, /* width */ 110, &Theme::monochrome())[1]).0
         };
@@ -4076,6 +4268,7 @@ mod tests {
             change: FileChange::Renamed { from: b"\xff.txt".into() },
             content: FileContentType::Text,
             hunks: Vec::new(),
+            texts: Texts::default(),
         };
         let name = text_of_row(&file_rows(&file, /* width */ 110, &Theme::monochrome())[1]).0;
         assert_eq!(name, "renamed: \u{fffd}.txt ⟶ caf\u{fffd}.txt");
@@ -4163,6 +4356,7 @@ mod tests {
             change: FileChange::Renamed { from: "a b/c".into() },
             content: FileContentType::Text,
             hunks: Vec::new(),
+            texts: Texts::default(),
         };
         // Neither between words nor at `/`, and the space before the break is replaced.
         assert_eq!(
@@ -4178,6 +4372,7 @@ mod tests {
             change: FileChange::Renamed { from: " old/ name".into() },
             content: FileContentType::Text,
             hunks: Vec::new(),
+            texts: Texts::default(),
         };
         for theme in &themes() {
             let Content::Text(name) = &file_rows(&file, /* width */ 110, theme)[1].content else {
@@ -5222,6 +5417,42 @@ mod tests {
         }
     }
 
+    /// The rows of the screen displaying a short commit and `error_modal`, 110 columns wide.
+    fn screen_rows_with_error_modal(error_modal: &ErrorModal) -> Vec<String> {
+        let backend = render_with_error_modal(
+            &[short_commit()],
+            /* width */ 110,
+            /* height */ 26,
+            Viewport::default(),
+            Some(error_modal),
+            &Theme::dark(),
+        );
+        let buffer = backend.buffer();
+        (0..26)
+            .map(|y| (0..110).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn bottom_border_of_a_warning_tells_how_to_silence_it() {
+        let rows = screen_rows_with_error_modal(&ErrorModal::MissingCompiler {
+            error: "cc not found".to_string(),
+        });
+        assert!(rows.iter().any(|row| {
+            row.contains(" Press n to never show this again, any other key to close ")
+        }));
+    }
+
+    #[test]
+    fn grammar_failures_display_the_first_line_of_each_error() {
+        let rows = screen_rows_with_error_modal(&ErrorModal::GrammarFailures(vec![(
+            "rust".to_string(),
+            "parser.c: error\nscanner.c: error".to_string(),
+        )]));
+        assert!(rows.iter().any(|row| row.contains("rust: parser.c: error")));
+        assert!(!rows.iter().any(|row| row.contains("scanner.c")));
+    }
+
     #[test]
     fn inside_of_the_error_modal_has_the_default_background() {
         let error_modal = unknown_settings_error_modal();
@@ -6035,6 +6266,7 @@ mod tests {
                 width,
                 fifty_fifty_left_width(width),
                 &theme,
+                /* colors */ None,
                 &DateDisplay::for_snapshots(),
                 &NOT_CANCELLED,
             )
@@ -6090,6 +6322,7 @@ mod tests {
             /* width */ 1,
             /* left_width */ 1,
             &Theme::monochrome(),
+            /* colors */ None,
             &DateDisplay::for_snapshots(),
             &NOT_CANCELLED,
         );
@@ -6109,6 +6342,7 @@ mod tests {
             /* width */ 110,
             /* left_width */ 55,
             &Theme::monochrome(),
+            /* colors */ None,
             &DateDisplay::for_snapshots(),
             &cancellation,
         );
@@ -6343,6 +6577,7 @@ mod tests {
             change: FileChange::Renamed { from: "a/b.rs".into() },
             content: FileContentType::InvalidUtf8,
             hunks: Vec::new(),
+            texts: Texts::default(),
         };
         let candidates = file_name_candidates(&file, &Theme::monochrome());
         assert_eq!(
@@ -6705,6 +6940,7 @@ mod tests {
         HunkMoves {
             moves: &layout.moves,
             emphasis: &layout.moves_emphasis,
+            colors: &[],
             files: &commit.files,
             file_index,
             hunk_index: 0,
@@ -6819,6 +7055,241 @@ mod tests {
     /// A line number column and a text, as compared to the ones of a half.
     fn number_and_text(number: &str, text: &str) -> (String, String) {
         (number.to_string(), text.to_string())
+    }
+
+    /// The syntax colors of the tests: a line whose first 3 bytes have `color`.
+    fn first_word_colored(color: Color) -> Vec<(Range<usize>, Color)> {
+        vec![(0..3, color)]
+    }
+
+    /// The syntax colors of `files_colors`, those of the files of a single revision.
+    fn revision_colors(files_colors: Vec<FileColors>) -> RevisionsColors {
+        let colors = RevisionsColors::new(1);
+        colors.set(0, files_colors.into());
+        colors
+    }
+
+    /// The split rows of the hunks of `commit`, with its syntax `colors` and `theme`, on a screen
+    /// `width` columns wide.
+    fn colored_hunk_rows(
+        commit: &Commit,
+        colors: &RevisionsColors,
+        width: u16,
+        theme: &Theme,
+    ) -> Vec<Row> {
+        let revisions = revisions_of(std::slice::from_ref(commit));
+        rows(
+            &revisions,
+            &PairsCache::new(&revisions),
+            width,
+            fifty_fifty_left_width(width),
+            theme,
+            Some(colors),
+            &DateDisplay::for_snapshots(),
+            &NOT_CANCELLED,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|row| matches!(row.content, Content::Split { .. }))
+        .collect()
+    }
+
+    /// A commit modifying a single file: an unchanged line, then a removed line paired with an
+    /// added one, each starting with a 3-letter word.
+    fn commit_of_a_modified_line() -> Commit {
+        commit_of_files(&[(
+            "a.rs",
+            &[
+                (LineKind::Unchanged, "let a = 1;"),
+                (LineKind::Removed, "let b = 2;"),
+                (LineKind::Added, "let c = 3;"),
+            ],
+        )])
+    }
+
+    /// The syntax colors of [`commit_of_a_modified_line()`]: the first word of its unchanged line
+    /// is blue, of its removed line magenta, of its added line yellow.
+    fn colors_of_a_modified_line() -> RevisionsColors {
+        revision_colors(vec![FileColors {
+            before: vec![
+                first_word_colored(Color::Blue),
+                first_word_colored(Color::Magenta),
+            ],
+            after: vec![
+                first_word_colored(Color::Blue),
+                first_word_colored(Color::Yellow),
+            ],
+        }])
+    }
+
+    #[test]
+    fn lines_of_the_hunks_have_the_syntax_foreground_of_their_version() {
+        let commit = commit_of_a_modified_line();
+        for theme in &themes() {
+            let rows = colored_hunk_rows(
+                &commit,
+                &colors_of_a_modified_line(),
+                /* width */ 200,
+                theme,
+            );
+            let halves: Vec<_> = rows
+                .iter()
+                .map(|row| match &row.content {
+                    Content::Split { left, right } => {
+                        (style_in(left, "let"), style_in(right, "let"))
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+            let [(unchanged_left, unchanged_right), (removed, added)] = halves[..] else {
+                panic!("{halves:?}");
+            };
+            assert_eq!(unchanged_left.fg, Some(Color::Blue));
+            assert_eq!(unchanged_right.fg, Some(Color::Blue));
+            assert_eq!(removed.fg, Some(Color::Magenta));
+            assert_eq!(added.fg, Some(Color::Yellow));
+            // Only the foreground changes.
+            assert_eq!(removed.bg, theme.removed_line.bg);
+            assert_eq!(added.bg, theme.added_line.bg);
+        }
+    }
+
+    #[test]
+    fn cursor_row_keeps_the_syntax_foreground() {
+        let commit = commit_of_a_modified_line();
+        for theme in &themes() {
+            // Each half is 20 columns wide, its text starting after 6 columns.
+            let rows = colored_hunk_rows(
+                &commit,
+                &colors_of_a_modified_line(),
+                /* width */ 40,
+                theme,
+            );
+            let buf = render_cursor_on_the_first_of(&rows[1..], /* width */ 40, theme);
+            assert!((6..9).all(|x| buf[(x, 0)].fg == Color::Magenta));
+            assert!((26..29).all(|x| buf[(x, 0)].fg == Color::Yellow));
+        }
+    }
+
+    #[test]
+    fn emphasized_words_keep_their_syntax_foreground() {
+        let background = Style::new().bg(Color::Red);
+        let emphasis = Style::new().bg(Color::LightRed).bold();
+        let parts = emphasized_parts(
+            "ab cd",
+            std::slice::from_ref(&(3..5)),
+            &[(3..5, Color::Blue)],
+            background,
+            emphasis,
+        );
+        let emphasized = parts.iter().find(|part| part.text == "cd").unwrap();
+        assert_eq!(emphasized.style, background.patch(emphasis).fg(Color::Blue));
+    }
+
+    #[test]
+    fn replacements_of_invisible_characters_have_no_syntax_foreground() {
+        let background = Style::new().bg(Color::Red);
+        let emphasis = Style::new().bg(Color::LightRed).bold();
+        let parts = emphasized_parts(
+            "a\tb",
+            std::slice::from_ref(&(0..3)),
+            &[(0..3, Color::Blue)],
+            background,
+            emphasis,
+        );
+        assert!(
+            parts
+                .iter()
+                .all(|part| part.replacements == Style::new().bg(Color::LightRed))
+        );
+    }
+
+    #[test]
+    fn copy_of_a_moved_line_has_the_syntax_colors_of_its_match() {
+        let commit = commit_of_files(&[
+            ("a.rs", &[(LineKind::Removed, MOVED_LINE)]),
+            ("b.rs", &[(LineKind::Added, MOVED_LINE)]),
+        ]);
+        let colors = revision_colors(vec![
+            FileColors {
+                before: vec![first_word_colored(Color::Blue)],
+                after: Vec::new(),
+            },
+            FileColors {
+                before: Vec::new(),
+                after: vec![first_word_colored(Color::Yellow)],
+            },
+        ]);
+        for theme in &themes() {
+            let halves: Vec<_> = colored_hunk_rows(&commit, &colors, /* width */ 200, theme)
+                .into_iter()
+                .filter_map(|row| match row.content {
+                    Content::Split { left, right } => Some((left, right)),
+                    _ => None,
+                })
+                .collect();
+            let [_, (removed, removed_copy), _, (added_copy, added)] = &halves[..] else {
+                panic!("{halves:?}");
+            };
+            assert_eq!(style_in(removed, "let").fg, Some(Color::Blue));
+            assert_eq!(style_in(removed_copy, "let").fg, Some(Color::Yellow));
+            assert_eq!(style_in(added, "let").fg, Some(Color::Yellow));
+            assert_eq!(style_in(added_copy, "let").fg, Some(Color::Blue));
+        }
+    }
+
+    #[test]
+    fn revision_rewrapped_with_its_colors_is_like_all_the_revisions_rewrapped() {
+        // Several revisions, so that the rewrapped one has neighbors, or is the last one.
+        let commits = [
+            commit_of_a_modified_line(),
+            commit_of_a_modified_line(),
+            commit_of_a_modified_line(),
+        ];
+        let revisions = revisions_of(&commits);
+        let pairs_cache = PairsCache::new(&revisions);
+        let theme = Theme::dark();
+        let dates = DateDisplay::for_snapshots();
+        let all_rows = |colors: Option<&RevisionsColors>| {
+            rows(
+                &revisions,
+                &pairs_cache,
+                /* width */ 80,
+                fifty_fifty_left_width(80),
+                &theme,
+                colors,
+                &dates,
+                &NOT_CANCELLED,
+            )
+            .unwrap()
+        };
+        for revision_index in [1, 2] {
+            let colors = RevisionsColors::new(revisions.len());
+            colors.set(
+                revision_index,
+                vec![FileColors {
+                    before: vec![first_word_colored(Color::Blue); 2],
+                    after: vec![first_word_colored(Color::Yellow); 2],
+                }]
+                .into(),
+            );
+            let mut rows = all_rows(None);
+            // The colors change the rows.
+            assert_ne!(rows, all_rows(Some(&colors)));
+            rewrap_revision(
+                &mut rows,
+                &revisions,
+                revision_index,
+                &pairs_cache,
+                /* width */ 80,
+                fifty_fifty_left_width(80),
+                &theme,
+                Some(&colors),
+                &dates,
+            )
+            .unwrap();
+            assert_eq!(rows, all_rows(Some(&colors)), "{revision_index}");
+        }
     }
 
     #[test]

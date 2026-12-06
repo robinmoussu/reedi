@@ -17,6 +17,7 @@ use crate::model::FileContentType;
 use crate::model::FileDiff;
 use crate::model::Hunk;
 use crate::model::LineKind;
+use crate::model::Texts;
 
 /// The path and content of a file, before or after a commit.
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +59,7 @@ pub fn unmerged(path: impl Into<BString>) -> FileDiff {
         change: FileChange::Modified,
         content: FileContentType::Unmerged,
         hunks: Vec::new(),
+        texts: Texts::default(),
     }
 }
 
@@ -70,9 +72,9 @@ pub fn unmerged(path: impl Into<BString>) -> FileDiff {
 /// # Panics
 ///
 /// If the file exists in none of the versions.
-pub fn file(
-    before: Option<FileState>,
-    after: Option<FileState>,
+pub fn file<'a>(
+    before: Option<FileState<'a>>,
+    after: Option<FileState<'a>>,
     diff_as: DiffAs,
     context: usize,
 ) -> FileDiff {
@@ -88,24 +90,36 @@ pub fn file(
         ),
         (None, None) => panic!("the file exists in at least one version"),
     };
-    let before = before.map(|state| state.content).unwrap_or_default();
-    let after = after.map(|state| state.content).unwrap_or_default();
+    let before = before.map(|state| state.content);
+    let after = after.map(|state| state.content);
     let binary = match diff_as {
         DiffAs::Binary => true,
         DiffAs::Text => false,
-        DiffAs::Auto => before.contains(&0) || after.contains(&0),
+        DiffAs::Auto => [before, after]
+            .into_iter()
+            .flatten()
+            .any(|content| content.contains(&0)),
     };
-    let texts = str::from_utf8(before).ok().zip(str::from_utf8(after).ok());
-    let (content, hunks) = match texts {
-        _ if binary => (FileContentType::Binary, Vec::new()),
-        Some((before, after)) => (FileContentType::Text, hunks(before, after, context)),
-        None => (FileContentType::InvalidUtf8, Vec::new()),
+    // A missing version is empty.
+    let text = |content: Option<&'a [u8]>| str::from_utf8(content.unwrap_or_default()).ok();
+    let (content, hunks, texts) = match text(before).zip(text(after)) {
+        _ if binary => (FileContentType::Binary, Vec::new(), Texts::default()),
+        Some((before_text, after_text)) => {
+            let texts = Texts {
+                before: before.map(|_| before_text.to_string()),
+                after: after.map(|_| after_text.to_string()),
+            };
+            let hunks = hunks(before_text, after_text, context);
+            (FileContentType::Text, hunks, texts)
+        }
+        None => (FileContentType::InvalidUtf8, Vec::new(), Texts::default()),
     };
     FileDiff {
         path: path.to_owned(),
         change,
         content,
         hunks,
+        texts,
     }
 }
 

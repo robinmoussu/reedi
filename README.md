@@ -36,6 +36,7 @@ Performance:
   `git log --stat`:
   - 500 MB max memory usage
   - 1 second max to open, ideally the first full screen drawn in less than 200ms
+  - 200ms max to open and quit right away (`q`)
   - 500ms max to refresh the screen (including when scrolling or after complex actions), ideally
     less than 200ms
 
@@ -439,6 +440,14 @@ Settings
     - `auto`: monochrome theme if `NO_COLOR` is set and not empty, or `TERM` is `dumb` (or unset,
       except on Windows)
     - `always`: ignores `NO_COLOR` and `TERM`
+- `syntax-theme`: a helix theme name, or `{ dark = "…", light = "…" }`. If unset: the `theme` of
+  helix's `config.toml` (a single name is used only if its background matches the terminal's
+  brightness), then `monokai` (dark) or `github_light` (light)
+- `build-grammars` (default `true`): fetch and build the missing grammars in the background
+- `--grammar fetch` / `--grammar build`: fetch or build the grammars of all languages, print the
+  progress and errors, then exit
+- The remembered answers of warnings are in `$XDG_STATE_HOME/reedi/state.toml` (if unset:
+  `~/.local/state/reedi/state.toml`)
 - each invisible character replacements can be configured. Default:
     - tab: `⇥`, followed by spaces up to the next tab stop
     - space, when trailing or before a wrapping break: `∙`
@@ -601,7 +610,7 @@ Duplicated moved lines:
 Colorscheme
 -----------
 
-- The colorscheme for syntax highlighting follows the current git colorscheme used by delta.
+- The syntax colors come from a helix theme (setting `syntax-theme`)
 - The line between revisions is red (TODO: make it configurable, ideally re-use something from git
   colorscheme that would make sense)
 - `$hash`, `$author`, `$date`, `$tags` and `$branches` use git coloration
@@ -638,10 +647,26 @@ Word-level diff:
 - monochrome uses underline
 
 Syntax highlighting:
-- per language syntax highlight
-- The language is detected from the file name like `delta`: if the path has an extension or the
-  file name is longer than 4 bytes, the whole file name then the extension are looked up as an
-  extension. The content of the file is never inspected. If nothing matches, the file is plain
-  text (no highlighting).
+- per language syntax highlighting, with the tree-sitter grammars, queries and themes of helix
+- The language is detected like helix: from the file name (extension, name, pattern), or else from
+  the interpreter of a `#!` first line. If nothing matches, the file is plain text (no
+  highlighting).
+- Each side is highlighted from its own version of the file; a move-copy line takes the colors of
+  the copied line
+- Only the lines of the hunks get syntax colors, and only as a foreground color; the monochrome
+  theme has none
 - A file whose highlighting fails has no syntax colors
+- Grammars live in `$XDG_DATA_HOME/reedi/runtime` (if unset: `~/.local/share/reedi/runtime`), with
+  the queries and themes reedi writes there (rewritten after an update of reedi)
+- The missing grammars of the files of the displayed revisions are fetched and built in the
+  background; their colors appear once they are built
+- Building needs a C/C++ compiler. Without one, a warning is displayed (`n`: never show it again),
+  and the build is retried at each start
+- An unreachable network is silent, retried at the next start. A refused fetch or a failed build is
+  displayed once in the same warning, and retried only after an update of reedi or a `--grammar`
+  command
+- Without the `network` feature, reedi doesn't fetch: put the grammar sources in
+  `<runtime>/grammars/sources` by hand, then run `reedi --grammar build`
+- Like helix, user themes go in `~/.config/reedi/themes` and user queries in
+  `~/.config/reedi/runtime/queries`; a user file replaces the built-in one of the same name
 

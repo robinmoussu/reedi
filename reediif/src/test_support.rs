@@ -6,6 +6,7 @@ use crate::model::FileContentType;
 use crate::model::FileDiff;
 use crate::model::Hunk;
 use crate::model::LineKind;
+use crate::model::Texts;
 
 /// A line of `kind`, followed by a newline.
 pub fn line(kind: LineKind, text: &str) -> DiffLine {
@@ -36,5 +37,6 @@ pub fn modified(path: &str, lines: Vec<DiffLine>) -> FileDiff {
             after_first_line: 1,
             lines,
         }],
+        texts: Texts::default(),
     }
 }

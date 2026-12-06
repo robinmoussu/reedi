@@ -617,13 +617,32 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] at startup, the first screen stays displayed while the rows of all the revisions are
    built, instead of being replaced by an empty screen
 
- - [x] `--timing` also writes the time from start to the first complete screen (drawn with the
-   rows of all the revisions), which `just measure` saves and `just compare` compares, with the
-   README's "1 second max to open" as target, instead of the wall time of an `open` scenario that
-   isn't measured
+ - [x] `--timing` also writes the time from start to the first complete screen (the first screen
+   fully displayed: its rows wrapped, with the syntax colors of the files whose grammar is built
+   at startup), which `just measure` saves and `just compare` compares, with the README's
+   "1 second max to open" as target, instead of the wall time of an `open` scenario that isn't
+   measured
 
  - [x] `just compare` applies the 5 % threshold of the times, with their notes, to the times to the
    first full and complete screens and to the longest refresh
+
+ - [ ] `--timing` also writes the time from start until the whole content is parsed (the files of
+   all the revisions whose grammar is built at startup), which `just measure` saves as
+   `whole_content_parsed_ms`, with the 5 % threshold of the times
+
+ - [ ] the keys of `--send-keys` are pressed as soon as the first screen is drawn; quitting stops
+   the work in the background at once
+
+ - [ ] a hidden `--send-keys-after-parse <keys>` option, used instead of `--send-keys`, replays its
+   keys once the whole content is parsed and the rows of all the revisions are built
+
+ - [ ] `just measure` also runs, on both terminals:
+   - `open`: opened, then `q` with `--send-keys`; its wall time has the README's 200 ms target
+   - `half-page`: `d` until the last row is displayed, every key drawn, with
+     `--send-keys-after-parse`; its longest refresh is the longest, over the refreshes, of the
+     fastest of the 5 runs; the 500 ms target applies to it
+
+ - [ ] the `scroll` scenario replays its keys with `--send-keys-after-parse`
 
  - [-] fake data update (new commits, displayed first):
    - [ ] a commit for syntax highlighting:
@@ -633,6 +652,7 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
        before and after, containing a change, with a hunk starting inside the comment
      - [ ] in the C++ file, a `/*` line added above an unchanged line, so that this line is code
        on the left and comment on the right
+     - [ ] a script without extension, starting with a `#!` line
    - [x] a commit for moved lines:
      - [x] the lines `abcd` become `acbd`, with `b` modified inside
      - [x] the same, with `c` modified inside
@@ -665,10 +685,27 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] the replacements of invisible characters keep their own style (their foreground color and
    modifiers, on the background of the emphasis)
 
- - [ ] per language syntax highlighting (both versions of each file are highlighted whole)
+ - [ ] `reedi-highlight` (MPL-2.0): the syntax highlighting internals of helix extracted into a
+   library, attributing helix's authors (an `AUTHORS` file and a notice in each derived file); its
+   README says it is a fork of helix internals
+
+ - [ ] per language syntax highlighting (both versions of each file are parsed whole in the
+   background; only the lines displayed on the screen are highlighted)
  - [ ] use only foreground color, not style, not background
  - [ ] only the lines of the hunks have syntax highlighting (all lines included unmodified)
  - [ ] the `monochrome` theme has no syntax colors
+ - [ ] language detected like helix (file name, then `#!` line)
+ - [ ] `syntax-theme` setting, then helix's `theme` (a single name only if its background brightness
+   matches), then `monokai`/`github_light`
+ - [ ] visible `--grammar fetch`/`--grammar build`; `network` cargo feature (on by default),
+   without it fetch prints how to fill the runtime directory by hand
+ - [ ] missing grammars of the files of the displayed revisions fetched and built in the background
+   (`build-grammars`, default `true`)
+ - [ ] queries and themes built into the binary, written to the runtime directory, rewritten after
+   an update
+ - [ ] warning dialog for a missing compiler and for lasting failures (`n`: never again, state
+   file); unreachable network silent
+ - [ ] user themes and queries like helix
 
  - [ ] use tree-sitter to find the doc comment and doctest prefixes ignored by the move detection,
    instead of the hardcoded list (`///`, `//!`, `#`, `>>>`, `...`), which stays for the files
@@ -780,6 +817,10 @@ version 0.0.x: prepare for upstreaming
    since the licenses are incompatible.
 
  - [ ] Review the API of reediif
+
+ - [ ] When `reedi-highlight` moves to its own repository to be published, import the history of
+   its files from helix (filtered to those files, renamed to their new paths), with the `#<number>`
+   references of the commit messages rewritten to `helix-editor/helix#<number>`
 
  - [ ] Review the coherence of the READMEs, ensure that it’s concise enough, and not full of
    implementation details

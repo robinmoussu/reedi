@@ -1,14 +1,22 @@
 //! Terminal handling and event loop.
 
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::io;
+use std::iter;
 use std::iter::Peekable;
+use std::ops::Range;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
+use std::sync::mpsc::TryRecvError;
 use std::thread;
 use std::thread::Scope;
 use std::time::Duration;
@@ -34,12 +42,25 @@ use ratatui::crossterm::terminal;
 use ratatui::crossterm::terminal::EnterAlternateScreen;
 use reedi_crossterm_compat::PointerShape;
 use reedi_crossterm_compat::SetPointerShape;
+use reedi_highlight::syntax::Language;
+use reediif::model::FileDiff;
 
 use crate::config::UnknownSetting;
 use crate::date::DateDisplay;
+use crate::log;
 use crate::log::RevisionStream;
 use crate::model::Revision;
 use crate::settings::Settings;
+use crate::state;
+use crate::state::State;
+use crate::state::Warning;
+use crate::syntax;
+use crate::syntax::BuildEvent;
+use crate::syntax::Highlighting;
+use crate::syntax::ParsedFile;
+use crate::syntax::RevisionsColors;
+use crate::syntax::RevisionsParses;
+use crate::syntax::SyntaxSettings;
 use crate::theme::Theme;
 use crate::view;
 use crate::view::Anchor;
@@ -57,6 +78,9 @@ use crate::wrap::TooNarrow;
 /// How long to wait for a terminal event before checking whether the rows being rewrapped are
 /// built.
 const REWRAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How often the syntax colors computed and the grammars built in the background are checked.
+const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What a key press or a mouse event does in review mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,16 +267,20 @@ fn navigate(
 pub struct Timing {
     /// From the start of `reedi` until the first frame displaying rows is drawn.
     pub first_full_screen: Option<Duration>,
-    /// From the start of `reedi` until the first frame displaying the rows of all the revisions is
-    /// drawn.
+    /// From the start of `reedi` until the first frame fully displaying its rows (wrapped, with the
+    /// syntax colors of the files whose grammar is built at startup) is drawn.
     pub first_complete_screen: Option<Duration>,
+    /// From the start of `reedi` until the displayed files of all the revisions whose grammar is
+    /// built at startup are parsed.
+    pub whole_content_parsed: Option<Duration>,
     /// From reading each key until the next frame is drawn.
     pub refreshes: Vec<Duration>,
 }
 
 impl Timing {
     /// The durations in milliseconds, as JSON: `{"first_full_screen_ms": …,
-    /// "first_complete_screen_ms": …, "refresh_ms": […]}` (`null` for a frame not drawn).
+    /// "first_complete_screen_ms": …, "whole_content_parsed_ms": …, "refresh_ms": […]}` (`null`
+    /// for what doesn't happen).
     pub fn to_json(&self) -> String {
         let milliseconds = |duration: &Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
         let first_full_screen = self
@@ -263,6 +291,10 @@ impl Timing {
             .first_complete_screen
             .as_ref()
             .map_or("null".to_string(), milliseconds);
+        let whole_content_parsed = self
+            .whole_content_parsed
+            .as_ref()
+            .map_or("null".to_string(), milliseconds);
         let refreshes = self
             .refreshes
             .iter()
@@ -271,7 +303,8 @@ impl Timing {
             .join(", ");
         format!(
             "{{\"first_full_screen_ms\": {first_full_screen}, \
-             \"first_complete_screen_ms\": {first_complete_screen}, \"refresh_ms\": [{refreshes}]}}\n"
+             \"first_complete_screen_ms\": {first_complete_screen}, \
+             \"whole_content_parsed_ms\": {whole_content_parsed}, \"refresh_ms\": [{refreshes}]}}\n"
         )
     }
 }
@@ -288,26 +321,30 @@ pub enum Drawing {
 /// Display the revisions of `stream` with `settings` until `q` or `ctrl+c` is pressed, and the
 /// `unknown_settings` of the config file (its path, and at least one setting) in an error modal
 /// over them, if any, until a key is pressed or the mouse is clicked. The `sent_keys` are pressed
-/// once the rows are displayed, before the keys of the terminal. The frames are drawn as `drawing`
-/// says.
+/// before the keys of the terminal. The frames are drawn as `drawing` says.
 ///
 /// The first screen is drawn as soon as the revisions received fill it, and stays displayed until
-/// the rows of all the revisions are built, the keys being read once all the revisions are
-/// received. Fails if a revision can't be loaded.
+/// the rows of all the revisions are built; quitting can be pressed from then on, and the other
+/// keys once all the revisions are received.
 ///
 /// Like `less`, the alternate screen is used, and the screen is redrawn when its size changes.
 /// The rows are rewrapped in the background, the previous ones being displayed meanwhile. The
-/// mouse events are captured while running. Fails if a text area outside of the hunks is too
-/// narrow to display a grapheme cluster of its line, or if the terminal can't be set up. Return
-/// how fast the screen was displayed since `start`, and refreshed.
+/// files are parsed in the background, and the syntax colors of a revision are computed when it is
+/// displayed. The mouse events are captured while running.
+///
+/// When quitting, the terminal is restored, then `quit` is called with how fast the screen was
+/// displayed since `start`, and refreshed, without waiting for the work in the background. Fails
+/// if a revision can't be loaded, if a text area outside of the hunks is too narrow to display a
+/// grapheme cluster of its line, or if the terminal can't be set up.
 pub fn run(
     stream: RevisionStream,
     settings: &Settings,
     unknown_settings: Option<(PathBuf, Vec<UnknownSetting>)>,
-    sent_keys: Vec<KeyEvent>,
+    mut sent_keys: SentKeys,
     drawing: Drawing,
     start: Instant,
-) -> io::Result<Timing> {
+    quit: impl FnOnce(Timing) -> Infallible,
+) -> io::Result<Infallible> {
     let mut timing = Timing::default();
     // When the first key whose refresh is not drawn yet was read.
     let mut key_read = None;
@@ -319,31 +356,68 @@ pub fn run(
     let mut viewport = Viewport::default();
     let mut sticky_file_name_cache = StickyFileNameCache::default();
     let mut count = Count::default();
-    let mut sent_keys = sent_keys.into_iter().peekable();
+    // The events of the terminal read while the revisions were received.
+    let mut pending_events = VecDeque::new();
     let panic_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         let _ = release_mouse();
         panic_hook(info);
     }));
-    let result = with_terminal(|terminal| {
-        let (revisions, pairs_cache, received_rows) = receive_revisions(
+    let quit = |timing: Timing| {
+        let _ = release_mouse();
+        ratatui::restore();
+        quit(timing)
+    };
+    with_terminal(|terminal| {
+        let received = receive_revisions(
             terminal,
             stream,
             mouse.displayed_ratio(),
             error_modal.as_ref(),
             settings,
+            &mut sent_keys,
+            &mut pending_events,
         )?;
+        let (revisions, pairs_cache, received_rows) = match received {
+            Received::All { revisions, pairs_cache, rows } => (revisions, pairs_cache, rows),
+            Received::Quit { first_full_screen } => {
+                timing.first_full_screen = first_full_screen.map(|drawn| drawn - start);
+                return Ok(quit(timing));
+            }
+        };
         let revisions = &revisions;
         let min_half_width = view::min_half_width(revisions);
-        let (mut rows, mut rows_display_all_revisions, wrapped_widths) = match received_rows {
+        // The widths the displayed rows are wrapped for, if any.
+        let (mut rows, mut rows_widths, mut rows_display_all_revisions) = match received_rows {
             Some(received) => {
                 timing.first_full_screen = received.drawn.map(|drawn| drawn - start);
                 let rows_display_all_revisions = received.revisions_count == revisions.len();
-                let wrapped_widths = rows_display_all_revisions.then_some(received.widths);
-                (received.rows, rows_display_all_revisions, wrapped_widths)
+                (
+                    received.rows,
+                    Some(received.widths),
+                    rows_display_all_revisions,
+                )
             }
-            None => (Vec::new(), false, None),
+            None => (Vec::new(), None, false),
         };
+        let wrapped_widths = if rows_display_all_revisions {
+            rows_widths
+        } else {
+            None
+        };
+        let parses = settings
+            .syntax
+            .as_ref()
+            .map(|_| RevisionsParses::new(revisions.len()));
+        let colors = settings
+            .syntax
+            .as_ref()
+            .map(|_| RevisionsColors::new(revisions.len()));
+        // Whether the displayed rows of each revision have its syntax colors.
+        let mut colored_rows = vec![false; revisions.len()];
+        let mut state = state::read();
+        // The warnings waiting for the displayed modal to be closed.
+        let mut pending_modals = VecDeque::new();
         thread::scope(|scope| {
             let mut rewrapper = Rewrapper::new(
                 scope,
@@ -351,9 +425,33 @@ pub fn run(
                 &pairs_cache,
                 wrapped_widths,
                 &settings.theme,
+                colors.as_ref(),
                 &settings.dates,
             );
+            let mut colorizer = match (&settings.syntax, &parses, &colors) {
+                (Some(syntax), Some(parses), Some(colors)) => {
+                    Colorizer::start(scope, revisions, syntax, parses, colors, &state)
+                }
+                _ => None,
+            };
             loop {
+                if let Some(colorizer) = &mut colorizer {
+                    let was_parsing = colorizer.is_parsing();
+                    let (uncolored, warnings) = colorizer.poll(&mut state);
+                    for revision_index in uncolored {
+                        colored_rows[revision_index] = false;
+                    }
+                    if was_parsing
+                        && colorizer.whole_content_parsed
+                        && timing.whole_content_parsed.is_none()
+                    {
+                        timing.whole_content_parsed = Some(start.elapsed());
+                    }
+                    pending_modals.extend(warnings);
+                }
+                if error_modal.is_none() {
+                    error_modal = pending_modals.pop_front();
+                }
                 let screen = terminal.size()?;
                 let height = usize::from(screen.height.saturating_sub(view::STATUS_BAR_HEIGHT));
                 let widths = Widths {
@@ -366,7 +464,9 @@ pub fn run(
                 let rows_replaced = new_rows.is_some();
                 if let Some(new_rows) = new_rows {
                     replace_rows(&mut rows, new_rows, &mut viewport, mouse.drag_anchor);
+                    rows_widths = Some(widths);
                     rows_display_all_revisions = true;
+                    colored_rows.fill(false);
                 }
                 if !rewrapper.is_running() {
                     mouse.forget_released_drag();
@@ -375,9 +475,48 @@ pub fn run(
                     viewport.resize(rows.len(), height);
                     size = Some(screen);
                 }
+                // The rows displayed on the screen get the syntax colors of their revisions.
+                viewport.fit(rows.len(), height);
+                let displayed_revision_indexes =
+                    displayed_revision_indexes(&rows, viewport, height);
+                if let Some(colorizer) = &colorizer
+                    && rows_widths == Some(widths)
+                {
+                    for revision_index in displayed_revision_indexes.clone() {
+                        if colorizer.color(revision_index) {
+                            colored_rows[revision_index] = false;
+                        }
+                        if !colored_rows[revision_index] && colorizer.is_colored(revision_index) {
+                            view::rewrap_revision(
+                                &mut rows,
+                                revisions,
+                                revision_index,
+                                &pairs_cache,
+                                widths.width,
+                                widths.left_width,
+                                &settings.theme,
+                                colors.as_ref(),
+                                &settings.dates,
+                            )
+                            .map_err(io::Error::other)?;
+                            colored_rows[revision_index] = true;
+                            viewport.resize(rows.len(), height);
+                        }
+                    }
+                }
+                let parsing = if rows_display_all_revisions
+                    && !rewrapper.is_running()
+                    && colorizer
+                        .as_ref()
+                        .is_none_or(|colorizer| colorizer.whole_content_parsed)
+                {
+                    Parsing::Done
+                } else {
+                    Parsing::InProgress
+                };
                 // A frame replaced by the one of the next event before being seen is not drawn.
                 if drawing == Drawing::EveryKey
-                    || !event_waiting(&mut sent_keys, rewrapper.is_running())?
+                    || !event_waiting(&mut sent_keys, parsing, &pending_events)?
                 {
                     terminal.draw(|frame| {
                         view::draw(
@@ -397,20 +536,48 @@ pub fn run(
                     if timing.first_full_screen.is_none() && !rows.is_empty() {
                         timing.first_full_screen = Some(drawn - start);
                     }
-                    if timing.first_complete_screen.is_none() && rows_display_all_revisions {
+                    if timing.first_complete_screen.is_none()
+                        && !rows.is_empty()
+                        && colorizer.as_ref().is_none_or(|colorizer| {
+                            rows_widths == Some(widths)
+                                && displayed_revision_indexes.clone().all(|revision_index| {
+                                    colorizer.is_colored(revision_index)
+                                        && colored_rows[revision_index]
+                                })
+                        })
+                    {
                         timing.first_complete_screen = Some(drawn - start);
                     }
                     if let Some(read) = key_read.take() {
                         timing.refreshes.push(drawn - read);
                     }
                 }
-                let Some(event) = next_event(&mut sent_keys, rewrapper.is_running())? else {
+                let poll_interval = if rewrapper.is_running()
+                    || colorizer.as_ref().is_some_and(Colorizer::is_parsing)
+                {
+                    Some(REWRAP_POLL_INTERVAL)
+                } else if colorizer.as_ref().is_some_and(Colorizer::is_running) {
+                    Some(BACKGROUND_POLL_INTERVAL)
+                } else {
+                    None
+                };
+                let Some(event) =
+                    next_event(&mut sent_keys, parsing, &mut pending_events, poll_interval)?
+                else {
                     continue;
                 };
                 if let Event::Key(_) = event {
                     key_read.get_or_insert_with(Instant::now);
                 }
-                if error_modal.is_some() {
+                if let Some(modal) = &error_modal {
+                    if let (Some(warning), Event::Key(key)) = (modal.warning(), &event)
+                        && key.is_press()
+                        && key.code == KeyCode::Char('n')
+                        && !state.is_silenced(warning)
+                    {
+                        state.silenced_warnings.push(warning);
+                        state::write(&state);
+                    }
                     close_on_key_press_or_click(&event, &mut error_modal);
                     continue;
                 }
@@ -425,7 +592,7 @@ pub fn run(
                     }
                 }
                 match count.apply(&event) {
-                    Some((Action::Quit, _)) => return Ok(()),
+                    Some((Action::Quit, _)) => return Ok(quit(timing)),
                     Some((Action::Suspend, _)) => {
                         suspend(terminal)?;
                         displayed_pointer_shape = PointerShape::Default;
@@ -437,8 +604,19 @@ pub fn run(
                 }
             }
         })
-    });
-    result.map(|()| timing)
+    })
+}
+
+/// The indexes of the revisions whose rows are displayed on a screen `height` rows tall (without
+/// the status bar), from the row `viewport.top` of `rows`.
+fn displayed_revision_indexes(rows: &[Row], viewport: Viewport, height: usize) -> Range<usize> {
+    let displayed = rows
+        .get(viewport.top..rows.len().min(viewport.top + height))
+        .unwrap_or_default();
+    match (displayed.first(), displayed.last()) {
+        (Some(first), Some(last)) => first.revision_index..last.revision_index + 1,
+        _ => 0..0,
+    }
 }
 
 /// Run `f` on the terminal, set up like [`ratatui::run()`] does and capturing the mouse events,
@@ -465,34 +643,125 @@ fn with_terminal<R>(f: impl FnOnce(&mut DefaultTerminal) -> io::Result<R>) -> io
     result.and_then(|value| released.map(|()| value))
 }
 
-/// Whether [`next_event()`] would return an event without waiting.
-fn event_waiting(
-    sent_keys: &mut Peekable<vec::IntoIter<KeyEvent>>,
-    rewrapping: bool,
-) -> io::Result<bool> {
-    match sent_keys.peek() {
-        Some(_) => Ok(!rewrapping),
-        None => event::poll(Duration::ZERO),
+/// The keys replayed by `--send-keys`, pressed once the first screen is drawn, then those of
+/// `--send-keys-after-parse`.
+#[derive(Debug)]
+pub struct SentKeys {
+    immediate: Peekable<vec::IntoIter<KeyEvent>>,
+    after_parse: Peekable<vec::IntoIter<KeyEvent>>,
+}
+
+impl SentKeys {
+    /// The keys `immediate` (`--send-keys`), then `after_parse` (`--send-keys-after-parse`).
+    pub fn new(immediate: Vec<KeyEvent>, after_parse: Vec<KeyEvent>) -> Self {
+        Self {
+            immediate: immediate.into_iter().peekable(),
+            after_parse: after_parse.into_iter().peekable(),
+        }
+    }
+
+    /// The next key to press, if one can be pressed while the content is in the `parsing` state.
+    fn peek(&mut self, parsing: Parsing) -> Option<&KeyEvent> {
+        if self.immediate.peek().is_some() {
+            return self.immediate.peek();
+        }
+        match parsing {
+            Parsing::Done => self.after_parse.peek(),
+            Parsing::InProgress => None,
+        }
+    }
+
+    /// Press the next key, if one can be pressed while the content is in the `parsing` state.
+    fn next(&mut self, parsing: Parsing) -> Option<KeyEvent> {
+        self.peek(parsing).copied()?;
+        self.immediate.next().or_else(|| self.after_parse.next())
+    }
+
+    /// Whether keys remain to be pressed.
+    fn remain(&mut self) -> bool {
+        self.immediate.peek().is_some() || self.after_parse.peek().is_some()
     }
 }
 
-/// The next of `sent_keys` once the rows are built (`rewrapping` is false), otherwise the next
-/// event of the terminal. Return `None` if there is none after [`REWRAP_POLL_INTERVAL`] while
-/// `rewrapping`, so that the rewrapped rows are displayed as soon as they are built.
-fn next_event(
-    sent_keys: &mut Peekable<vec::IntoIter<KeyEvent>>,
-    rewrapping: bool,
-) -> io::Result<Option<Event>> {
-    match sent_keys.peek() {
-        // The terminal is not read, so that its keys are pressed after the sent ones.
-        Some(_) if rewrapping => {
-            thread::sleep(REWRAP_POLL_INTERVAL);
-            Ok(None)
-        }
-        Some(_) => Ok(sent_keys.next().map(Event::Key)),
-        None if rewrapping && !event::poll(REWRAP_POLL_INTERVAL)? => Ok(None),
-        None => event::read().map(Some),
+/// Whether the keys of `--send-keys-after-parse` can be pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parsing {
+    /// The whole content is parsed, and the rows of all the revisions are built.
+    Done,
+    InProgress,
+}
+
+/// Whether [`next_event()`] would return an event without waiting.
+fn event_waiting(
+    sent_keys: &mut SentKeys,
+    parsing: Parsing,
+    pending_events: &VecDeque<Event>,
+) -> io::Result<bool> {
+    if sent_keys.peek(parsing).is_some() {
+        Ok(true)
+    } else if sent_keys.remain() {
+        Ok(false)
+    } else if !pending_events.is_empty() {
+        Ok(true)
+    } else {
+        event::poll(Duration::ZERO)
     }
+}
+
+/// The next of `sent_keys` that can be pressed while the content is in the `parsing` state,
+/// otherwise the next of `pending_events` (read from the terminal while the revisions were
+/// received), otherwise the next event of the terminal. Return `None` if there is none after
+/// `poll_interval`, if any, so that what is done in the background is displayed as soon as it is
+/// done.
+fn next_event(
+    sent_keys: &mut SentKeys,
+    parsing: Parsing,
+    pending_events: &mut VecDeque<Event>,
+    poll_interval: Option<Duration>,
+) -> io::Result<Option<Event>> {
+    if let Some(key) = sent_keys.next(parsing) {
+        return Ok(Some(Event::Key(key)));
+    }
+    // The terminal is not read, so that its keys are pressed after the sent ones.
+    if sent_keys.remain() {
+        thread::sleep(REWRAP_POLL_INTERVAL);
+        return Ok(None);
+    }
+    if let Some(event) = pending_events.pop_front() {
+        return Ok(Some(event));
+    }
+    match poll_interval {
+        Some(interval) if !event::poll(interval)? => Ok(None),
+        _ => event::read().map(Some),
+    }
+}
+
+/// Whether quitting is pressed, by the next of `sent_keys` that can be pressed while the revisions
+/// are received, otherwise by an event of the terminal. The other events of the terminal are
+/// pushed to `pending_events`.
+fn quit_pressed(
+    sent_keys: &mut SentKeys,
+    pending_events: &mut VecDeque<Event>,
+) -> io::Result<bool> {
+    if let Some(&key) = sent_keys.peek(Parsing::InProgress) {
+        let quit = action(&Event::Key(key)) == Some(Action::Quit);
+        if quit {
+            sent_keys.next(Parsing::InProgress);
+        }
+        return Ok(quit);
+    }
+    // The terminal is not read, so that its keys are pressed after the sent ones.
+    if sent_keys.remain() {
+        return Ok(false);
+    }
+    while event::poll(Duration::ZERO)? {
+        let event = event::read()?;
+        if action(&event) == Some(Action::Quit) {
+            return Ok(true);
+        }
+        pending_events.push_back(event);
+    }
+    Ok(false)
 }
 
 /// Stop receiving the mouse events, and give the mouse pointer its default shape back.
@@ -523,17 +792,32 @@ struct ReceivedRows {
     drawn: Option<Instant>,
 }
 
+/// What [`receive_revisions()`] ends with.
+enum Received {
+    /// All the revisions, with the pairs computed to draw the first screen, and the last rows built
+    /// (those of the first screen if it was drawn).
+    All {
+        revisions: Vec<Revision>,
+        pairs_cache: PairsCache,
+        rows: Option<ReceivedRows>,
+    },
+    /// Quitting is pressed once the first screen, drawn when it was, is drawn.
+    Quit { first_full_screen: Option<Instant> },
+}
+
 /// The revisions of `stream`, received while drawing the first screen, with the `ratio` of the
-/// split rows and `error_modal` over them, as soon as the rows of the revisions received fill it,
-/// with the pairs computed to draw it, and the last rows built (those of the first screen if it was
-/// drawn).
+/// split rows and `error_modal` over them, as soon as the rows of the revisions received fill it.
+/// Once it is drawn, quitting is pressed by the next of `sent_keys` or the terminal, whose other
+/// events are pushed to `pending_events`.
 fn receive_revisions(
     terminal: &mut DefaultTerminal,
     stream: RevisionStream,
     ratio: SplitRatio,
     error_modal: Option<&ErrorModal>,
     settings: &Settings,
-) -> io::Result<(Vec<Revision>, PairsCache, Option<ReceivedRows>)> {
+    sent_keys: &mut SentKeys,
+    pending_events: &mut VecDeque<Event>,
+) -> io::Result<Received> {
     let mut revisions = Vec::with_capacity(stream.len());
     let mut pairs_cache = PairsCache::default();
     let mut received_rows: Option<ReceivedRows> = None;
@@ -541,10 +825,10 @@ fn receive_revisions(
         let revision = revision.map_err(io::Error::other)?;
         pairs_cache.push(&revision);
         revisions.push(revision);
-        if received_rows
-            .as_ref()
-            .is_some_and(|received| received.drawn.is_some())
-        {
+        if let Some(drawn) = received_rows.as_ref().and_then(|received| received.drawn) {
+            if quit_pressed(sent_keys, pending_events)? {
+                return Ok(Received::Quit { first_full_screen: Some(drawn) });
+            }
             continue;
         }
         let screen = terminal.size()?;
@@ -558,6 +842,9 @@ fn receive_revisions(
             screen.width,
             left_width,
             &settings.theme,
+            // The colors are computed once all the revisions are loaded.
+            /* colors */
+            None,
             &settings.dates,
             &not_cancelled,
         ) else {
@@ -591,7 +878,357 @@ fn receive_revisions(
         })?;
         received.drawn = Some(Instant::now());
     }
-    Ok((revisions, pairs_cache, received_rows))
+    Ok(Received::All {
+        revisions,
+        pairs_cache,
+        rows: received_rows,
+    })
+}
+
+/// The displayed files of the revisions being parsed in the background. Dropping it cancels it.
+struct ParseJob {
+    cancellation: Arc<AtomicBool>,
+    /// Receives the index of each revision whose files are parsed.
+    parsed: Receiver<usize>,
+}
+
+impl ParseJob {
+    /// Start parsing, in threads of `scope`, the displayed files of each of `revisions` with
+    /// `highlighting`, in the order they are displayed, setting them in `parses` (made for
+    /// `revisions`).
+    fn spawn<'scope, 'env>(
+        scope: &'scope Scope<'scope, 'env>,
+        revisions: &'env [Revision],
+        highlighting: Arc<Highlighting>,
+        parses: &'env RevisionsParses,
+    ) -> Self {
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let (sender, parsed) = mpsc::channel();
+        let thread_cancellation = Arc::clone(&cancellation);
+        scope.spawn(move || {
+            // Each language is compiled before the first file that needs it, as a task of its
+            // own: the files of the same language don't wait for the first one, and the languages
+            // are compiled in parallel.
+            let mut compiled = BTreeSet::new();
+            let tasks: Vec<_> = revisions
+                .iter()
+                .enumerate()
+                .flat_map(|(revision_index, revision)| {
+                    let files = view::displayed_files(revision);
+                    let languages: BTreeSet<_> = files
+                        .iter()
+                        .flat_map(|file| highlighting.languages(file))
+                        .filter(|language| compiled.insert(*language))
+                        .collect();
+                    languages
+                        .into_iter()
+                        .map(ParseTask::Compile)
+                        .chain(files.iter().enumerate().map(move |(file_index, file)| {
+                            ParseTask::File { revision_index, file_index, file }
+                        }))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let revisions_parses: Vec<_> = revisions
+                .iter()
+                .map(|revision| {
+                    Mutex::new(RevisionParses::new(view::displayed_files(revision).len()))
+                })
+                .collect();
+            // The revisions without displayed files are parsed at once.
+            for (revision_index, revision_parses) in revisions_parses.iter().enumerate() {
+                let mut revision_parses = revision_parses
+                    .lock()
+                    .expect("no thread panics while holding the lock");
+                if let Some(files) = revision_parses.take_files() {
+                    parses.set(revision_index, files);
+                    let _ = sender.send(revision_index);
+                }
+            }
+            let next_task_index = AtomicUsize::new(0);
+            let run_next_tasks = || {
+                while let Some(task) = tasks.get(next_task_index.fetch_add(1, Ordering::Relaxed)) {
+                    if thread_cancellation.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let (revision_index, file_index, file) = match *task {
+                        ParseTask::Compile(language) => {
+                            highlighting.compile(language);
+                            continue;
+                        }
+                        ParseTask::File { revision_index, file_index, file } => {
+                            (revision_index, file_index, file)
+                        }
+                    };
+                    let parsed_file = highlighting.parse(file);
+                    let mut revision_parses = revisions_parses[revision_index]
+                        .lock()
+                        .expect("no thread panics while holding the lock");
+                    revision_parses.files[file_index] = Some(parsed_file);
+                    if let Some(files) = revision_parses.take_files() {
+                        parses.set(revision_index, files);
+                        // The job may have been dropped.
+                        let _ = sender.send(revision_index);
+                    }
+                }
+            };
+            let threads_count = log::threads_count().min(tasks.len()).max(1);
+            thread::scope(|scope| {
+                for _ in 0..threads_count {
+                    scope.spawn(run_next_tasks);
+                }
+            });
+        });
+        Self { cancellation, parsed }
+    }
+}
+
+/// A task of the threads parsing the files.
+enum ParseTask<'a> {
+    /// Compile the highlights of a language.
+    Compile(Language),
+    /// Parse the displayed file `file_index` of the revision `revision_index`.
+    File {
+        revision_index: usize,
+        file_index: usize,
+        file: &'a FileDiff,
+    },
+}
+
+/// The displayed files of a revision, being parsed.
+struct RevisionParses {
+    /// Each file, once parsed.
+    files: Vec<Option<ParsedFile>>,
+}
+
+impl RevisionParses {
+    /// No file parsed yet among `files_count` files.
+    fn new(files_count: usize) -> Self {
+        Self {
+            files: iter::repeat_with(|| None).take(files_count).collect(),
+        }
+    }
+
+    /// Take all the parsed files, if they are all parsed.
+    fn take_files(&mut self) -> Option<Arc<[ParsedFile]>> {
+        if self.files.iter().all(Option::is_some) {
+            Some(self.files.drain(..).flatten().collect())
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ParseJob {
+    fn drop(&mut self) {
+        self.cancellation.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Parses the displayed files of the revisions in the background, again each time grammars are
+/// built in the background (with `build-grammars`), and computes the syntax colors of a revision
+/// once it is displayed.
+struct Colorizer<'scope, 'env> {
+    scope: &'scope Scope<'scope, 'env>,
+    revisions: &'env [Revision],
+    settings: &'env SyntaxSettings,
+    parses: &'env RevisionsParses,
+    colors: &'env RevisionsColors,
+    highlighting: Arc<Highlighting>,
+    job: Option<ParseJob>,
+    /// The events of the grammars built in the background, until they are all processed.
+    builds: Option<Receiver<BuildEvent>>,
+    /// The error of the compiler, if it cannot be run.
+    missing_compiler: Option<String>,
+    /// The grammars that cannot be fetched or built, with their error.
+    failures: Vec<(String, String)>,
+    /// Whether the files whose grammar is built at startup are parsed: a parse job has finished.
+    whole_content_parsed: bool,
+}
+
+impl<'scope, 'env> Colorizer<'scope, 'env> {
+    /// Start parsing, in threads of `scope`, the displayed files of `revisions` with `settings`,
+    /// setting them in `parses`, and building their missing grammars in the background (but those
+    /// that failed with this version according to `state`), if `settings` say so. The colors are
+    /// set in `colors`. `None` if the languages cannot be read.
+    fn start(
+        scope: &'scope Scope<'scope, 'env>,
+        revisions: &'env [Revision],
+        settings: &'env SyntaxSettings,
+        parses: &'env RevisionsParses,
+        colors: &'env RevisionsColors,
+        state: &State,
+    ) -> Option<Self> {
+        let highlighting = Arc::new(Highlighting::new(
+            settings.runtime.clone(),
+            settings.theme.clone(),
+        )?);
+        let builds = if settings.build_grammars {
+            let missing_grammars: BTreeSet<_> = highlighting
+                .missing_grammars(revisions.iter().flat_map(view::displayed_files))
+                .into_iter()
+                .filter(|grammar| !state.has_failed(grammar))
+                .collect();
+            if missing_grammars.is_empty() {
+                None
+            } else {
+                Some(syntax::build_in_background(
+                    settings.runtime.clone(),
+                    missing_grammars,
+                ))
+            }
+        } else {
+            None
+        };
+        Some(Self {
+            scope,
+            revisions,
+            settings,
+            parses,
+            colors,
+            job: Some(ParseJob::spawn(
+                scope,
+                revisions,
+                Arc::clone(&highlighting),
+                parses,
+            )),
+            highlighting,
+            builds,
+            missing_compiler: None,
+            failures: Vec::new(),
+            whole_content_parsed: false,
+        })
+    }
+
+    /// Whether files are being parsed.
+    fn is_parsing(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Whether files are being parsed, or grammars built.
+    fn is_running(&self) -> bool {
+        self.job.is_some() || self.builds.is_some()
+    }
+
+    /// Compute the syntax colors of the revision `revision_index`, unless they are computed or its
+    /// files are not parsed yet. Return whether they are computed now.
+    fn color(&self, revision_index: usize) -> bool {
+        if self.colors.get(revision_index).is_some() {
+            return false;
+        }
+        let Some(parsed_files) = self.parses.get(revision_index) else {
+            return false;
+        };
+        let files = view::displayed_files(&self.revisions[revision_index]);
+        let files_colors: Arc<[_]> = files
+            .iter()
+            .zip(parsed_files.iter())
+            .map(|(file, parsed_file)| self.highlighting.hunk_colors(file, parsed_file))
+            .collect();
+        self.colors.set(revision_index, files_colors);
+        true
+    }
+
+    /// Whether the syntax colors of the revision `revision_index` are computed.
+    fn is_colored(&self, revision_index: usize) -> bool {
+        self.colors.get(revision_index).is_some()
+    }
+
+    /// The revisions whose syntax colors are dropped since the previous poll, because their files
+    /// are parsed again, and the warnings to display. Once all the grammars are built, the
+    /// failures are remembered in `state` (and its file), and warned about, like a missing
+    /// compiler, unless the warning is silenced in `state`.
+    ///
+    /// The files are parsed again when grammars are built.
+    fn poll(&mut self, state: &mut State) -> (Vec<usize>, Vec<ErrorModal>) {
+        let mut uncolored = Vec::new();
+        if let Some(job) = &self.job {
+            let messages = drain(&job.parsed);
+            for revision_index in messages.messages {
+                if self.colors.remove(revision_index) {
+                    uncolored.push(revision_index);
+                }
+            }
+            if messages.disconnected {
+                self.job = None;
+                self.whole_content_parsed = true;
+            }
+        }
+        let Some(builds) = &self.builds else {
+            return (uncolored, Vec::new());
+        };
+        let events = drain(builds);
+        let mut built = false;
+        let mut finished = events.disconnected;
+        for event in events.messages {
+            match event {
+                BuildEvent::Built => built = true,
+                BuildEvent::MissingCompiler(error) => self.missing_compiler = Some(error),
+                BuildEvent::Failed { grammar_id, error } => self.failures.push((grammar_id, error)),
+                BuildEvent::Finished => finished = true,
+            }
+        }
+        if built
+            && let Some(highlighting) =
+                Highlighting::new(self.settings.runtime.clone(), self.settings.theme.clone())
+        {
+            self.highlighting = Arc::new(highlighting);
+            // Replaces (and cancels) the running job.
+            self.job = Some(ParseJob::spawn(
+                self.scope,
+                self.revisions,
+                Arc::clone(&self.highlighting),
+                self.parses,
+            ));
+        }
+        if !finished {
+            return (uncolored, Vec::new());
+        }
+        self.builds = None;
+        let mut warnings = Vec::new();
+        if let Some(error) = self.missing_compiler.take()
+            && !state.is_silenced(Warning::MissingCompiler)
+        {
+            warnings.push(ErrorModal::MissingCompiler { error });
+        }
+        let mut failures = std::mem::take(&mut self.failures);
+        if !failures.is_empty() {
+            for (grammar_id, _) in &failures {
+                state
+                    .failed_grammars
+                    .insert(grammar_id.clone(), state::VERSION.to_string());
+            }
+            state::write(state);
+            if !state.is_silenced(Warning::GrammarFailures) {
+                failures.sort_unstable();
+                warnings.push(ErrorModal::GrammarFailures(failures));
+            }
+        }
+        (uncolored, warnings)
+    }
+}
+
+/// The messages received by a channel without waiting.
+struct Drained<T> {
+    messages: Vec<T>,
+    /// Whether the senders are dropped: no message follows.
+    disconnected: bool,
+}
+
+/// The messages `receiver` has received, without waiting.
+fn drain<T>(receiver: &Receiver<T>) -> Drained<T> {
+    let mut messages = Vec::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(message) => messages.push(message),
+            Err(TryRecvError::Empty) => {
+                return Drained { messages, disconnected: false };
+            }
+            Err(TryRecvError::Disconnected) => {
+                return Drained { messages, disconnected: true };
+            }
+        }
+    }
 }
 
 /// Rows being built in the background. Dropping it cancels it.
@@ -609,6 +1246,7 @@ impl RewrapJob {
         pairs_cache: &'env PairsCache,
         widths: Widths,
         theme: &'env Theme,
+        colors: Option<&'env RevisionsColors>,
         dates: &'env DateDisplay,
     ) -> Self {
         let cancellation = Arc::new(AtomicBool::new(false));
@@ -621,6 +1259,7 @@ impl RewrapJob {
                 widths.width,
                 widths.left_width,
                 theme,
+                colors,
                 dates,
                 &thread_cancellation,
             );
@@ -644,6 +1283,7 @@ struct Rewrapper<'scope, 'env> {
     /// The pairs of the hunks of `revisions`, kept from one rewrap to the next.
     pairs_cache: &'env PairsCache,
     theme: &'env Theme,
+    colors: Option<&'env RevisionsColors>,
     dates: &'env DateDisplay,
     /// The widths the displayed rows are wrapped for, if any.
     wrapped_widths: Option<Widths>,
@@ -652,14 +1292,15 @@ struct Rewrapper<'scope, 'env> {
 
 impl<'scope, 'env> Rewrapper<'scope, 'env> {
     /// A rewrapper of the rows displaying `revisions`, in the threads of `scope`, with the pairs of
-    /// `pairs_cache` (made for `revisions`), the displayed rows being wrapped for
-    /// `wrapped_widths`, if any.
+    /// `pairs_cache` (made for `revisions`), and the syntax colors of `colors`, the displayed rows
+    /// being wrapped for `wrapped_widths`, if any.
     fn new(
         scope: &'scope Scope<'scope, 'env>,
         revisions: &'env [Revision],
         pairs_cache: &'env PairsCache,
         wrapped_widths: Option<Widths>,
         theme: &'env Theme,
+        colors: Option<&'env RevisionsColors>,
         dates: &'env DateDisplay,
     ) -> Self {
         Self {
@@ -667,6 +1308,7 @@ impl<'scope, 'env> Rewrapper<'scope, 'env> {
             revisions,
             pairs_cache,
             theme,
+            colors,
             dates,
             wrapped_widths,
             job: None,
@@ -707,6 +1349,7 @@ impl<'scope, 'env> Rewrapper<'scope, 'env> {
                 self.pairs_cache,
                 widths,
                 self.theme,
+                self.colors,
                 self.dates,
             ));
         }
@@ -928,12 +1571,17 @@ mod tests {
     }
 
     #[test]
-    fn sent_key_is_waiting_once_the_rows_are_built() {
-        let mut sent_keys = vec![KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)]
-            .into_iter()
-            .peekable();
-        assert!(!event_waiting(&mut sent_keys, /* rewrapping */ true).unwrap());
-        assert!(event_waiting(&mut sent_keys, /* rewrapping */ false).unwrap());
+    fn key_sent_after_the_parse_is_waiting_once_it_is_done() {
+        let mut sent_keys = SentKeys::new(Vec::new(), keys(&[KeyCode::Char('j')]));
+        let no_events = VecDeque::new();
+        assert!(!event_waiting(&mut sent_keys, Parsing::InProgress, &no_events).unwrap());
+        assert!(event_waiting(&mut sent_keys, Parsing::Done, &no_events).unwrap());
+    }
+
+    #[test]
+    fn key_sent_immediately_is_waiting_during_the_parse() {
+        let mut sent_keys = SentKeys::new(keys(&[KeyCode::Char('j')]), Vec::new());
+        assert!(event_waiting(&mut sent_keys, Parsing::InProgress, &VecDeque::new()).unwrap());
     }
 
     #[test]
@@ -1024,6 +1672,7 @@ mod tests {
                 &pairs_cache,
                 /* wrapped_widths */ None,
                 &theme,
+                /* colors */ None,
                 &dates,
             ))
         });
@@ -2806,13 +3455,12 @@ mod tests {
         }
     }
 
-    fn sent(codes: &[KeyCode]) -> Peekable<vec::IntoIter<KeyEvent>> {
+    /// The presses of the keys `codes`, without modifiers.
+    fn keys(codes: &[KeyCode]) -> Vec<KeyEvent> {
         codes
             .iter()
             .map(|&code| KeyEvent::new(code, KeyModifiers::NONE))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable()
+            .collect()
     }
 
     #[test]
@@ -2820,12 +3468,13 @@ mod tests {
         let timing = Timing {
             first_full_screen: Some(Duration::from_micros(123_456)),
             first_complete_screen: Some(Duration::from_micros(234_567)),
+            whole_content_parsed: Some(Duration::from_micros(345_678)),
             refreshes: vec![Duration::from_micros(1_500), Duration::from_millis(2)],
         };
         assert_eq!(
             timing.to_json(),
             "{\"first_full_screen_ms\": 123.456, \"first_complete_screen_ms\": 234.567, \
-             \"refresh_ms\": [1.500, 2.000]}\n"
+             \"whole_content_parsed_ms\": 345.678, \"refresh_ms\": [1.500, 2.000]}\n"
         );
     }
 
@@ -2834,28 +3483,73 @@ mod tests {
         assert_eq!(
             Timing::default().to_json(),
             "{\"first_full_screen_ms\": null, \"first_complete_screen_ms\": null, \
-             \"refresh_ms\": []}\n"
+             \"whole_content_parsed_ms\": null, \"refresh_ms\": []}\n"
         );
     }
 
     #[test]
-    fn sent_keys_are_pressed_in_order() {
-        let mut sent_keys = sent(&[KeyCode::Char('G'), KeyCode::Char('q')]);
-        let next = |sent_keys: &mut _| next_event(sent_keys, /* rewrapping */ false).unwrap();
-        assert_eq!(next(&mut sent_keys), Some(key(KeyCode::Char('G'))));
-        assert_eq!(next(&mut sent_keys), Some(key(KeyCode::Char('q'))));
+    fn keys_sent_after_the_parse_follow_those_sent_immediately() {
+        let mut sent_keys = SentKeys::new(keys(&[KeyCode::Char('G')]), keys(&[KeyCode::Char('q')]));
+        let mut no_events = VecDeque::new();
+        let mut next = || {
+            next_event(
+                &mut sent_keys,
+                Parsing::Done,
+                &mut no_events,
+                /* poll_interval */ None,
+            )
+            .unwrap()
+        };
+        assert_eq!(next(), Some(key(KeyCode::Char('G'))));
+        assert_eq!(next(), Some(key(KeyCode::Char('q'))));
     }
 
     #[test]
-    fn sent_keys_wait_for_the_rewrapped_rows() {
-        let mut sent_keys = sent(&[KeyCode::Char('G')]);
+    fn keys_sent_after_the_parse_wait_for_it() {
+        let mut sent_keys = SentKeys::new(Vec::new(), keys(&[KeyCode::Char('G')]));
+        let mut no_events = VecDeque::new();
+        let mut next = |parsing| {
+            next_event(
+                &mut sent_keys,
+                parsing,
+                &mut no_events,
+                /* poll_interval */ None,
+            )
+            .unwrap()
+        };
+        assert_eq!(next(Parsing::InProgress), None);
+        assert_eq!(next(Parsing::Done), Some(key(KeyCode::Char('G'))));
+    }
+
+    #[test]
+    fn events_read_while_receiving_follow_the_sent_keys() {
+        let mut sent_keys = SentKeys::new(keys(&[KeyCode::Char('G')]), Vec::new());
+        let mut pending_events = VecDeque::from([key(KeyCode::Char('j'))]);
+        let mut next = || {
+            next_event(
+                &mut sent_keys,
+                Parsing::InProgress,
+                &mut pending_events,
+                /* poll_interval */ None,
+            )
+            .unwrap()
+        };
+        assert_eq!(next(), Some(key(KeyCode::Char('G'))));
+        assert_eq!(next(), Some(key(KeyCode::Char('j'))));
+    }
+
+    #[test]
+    fn quitting_is_pressed_only_by_the_next_sent_key() {
+        let mut pending_events = VecDeque::new();
+        let mut quitting = SentKeys::new(keys(&[KeyCode::Char('q')]), Vec::new());
+        assert!(quit_pressed(&mut quitting, &mut pending_events).unwrap());
+        let mut moving_first =
+            SentKeys::new(keys(&[KeyCode::Char('j'), KeyCode::Char('q')]), Vec::new());
+        assert!(!quit_pressed(&mut moving_first, &mut pending_events).unwrap());
+        // The key that doesn't quit stays to be pressed.
         assert_eq!(
-            next_event(&mut sent_keys, /* rewrapping */ true).unwrap(),
-            None
-        );
-        assert_eq!(
-            next_event(&mut sent_keys, /* rewrapping */ false).unwrap(),
-            Some(key(KeyCode::Char('G')))
+            moving_first.next(Parsing::InProgress),
+            Some(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
         );
     }
 }

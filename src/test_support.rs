@@ -80,6 +80,7 @@ pub fn rows_of_revisions(revisions: &[Revision], width: u16) -> Vec<Row> {
         width,
         fifty_fifty_left_width(width),
         &Theme::monochrome(),
+        /* colors */ None,
         &DateDisplay::for_snapshots(),
         &NOT_CANCELLED,
     )

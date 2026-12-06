@@ -163,12 +163,16 @@ pub struct Theme {
     /// The content of the status bar, after the mode.
     pub status_bar_content: Style,
     pub line_markers: LineMarkers,
+    /// The colorscheme of the theme, which chooses the theme of the syntax colors (see
+    /// [`crate::syntax`]).
+    pub colorscheme: Colorscheme,
 }
 
 impl Theme {
     /// The colors of git and of `delta` by default, for a dark background.
     pub fn dark() -> Self {
         Self {
+            colorscheme: Colorscheme::Dark,
             // Colors used by git by default.
             hash: Style::new().fg(Color::Yellow),
             author: Style::new().fg(Color::Green),
@@ -229,6 +233,7 @@ impl Theme {
     /// The colors of git, and of `delta` by default for a light background.
     pub fn light() -> Self {
         Self {
+            colorscheme: Colorscheme::Light,
             // Colors used by `delta` by default.
             removed_line_number: Style::new().fg(Color::Red).bg(Color::Reset),
             added_line_number: Style::new().fg(Color::Green).bg(Color::Reset),
@@ -271,6 +276,7 @@ impl Theme {
     /// of the cursor and the mode use reverse video, and the modified lines are marked with signs.
     pub fn monochrome() -> Self {
         Self {
+            colorscheme: Colorscheme::Monochrome,
             hash: Style::new(),
             author: Style::new(),
             date: Style::new(),
