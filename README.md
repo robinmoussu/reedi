@@ -659,8 +659,8 @@ Syntax highlighting:
   the queries and themes reedi writes there (rewritten after an update of reedi)
 - The missing grammars of the files of the displayed revisions are fetched and built in the
   background; their colors appear once they are built
-- Building needs a C/C++ compiler. Without one, a warning is displayed (`n`: never show it again),
-  and the build is retried at each start
+- Building needs a C/C++ compiler. Without one, a warning is displayed at startup (`n`: never show it
+  again), and the build is retried at each start
 - An unreachable network is silent, retried at the next start. A refused fetch or a failed build is
   displayed once in the same warning, and retried only after an update of reedi or a `--grammar`
   command

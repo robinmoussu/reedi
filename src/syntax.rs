@@ -431,13 +431,19 @@ pub enum BuildEvent {
 
 /// Fetches (with the `network` feature) and builds the grammars `grammar_ids` in a thread, which
 /// sends what happens to them. An unreachable network, and missing sources without the `network`
-/// feature, are not reported.
+/// feature, are not reported. Without a C/C++ compiler, nothing is fetched.
 pub fn build_in_background(
     runtime: Runtime,
     grammar_ids: BTreeSet<String>,
 ) -> Receiver<BuildEvent> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
+        if let Err(BuildError::NoCompiler(error)) = grammar::check_compiler() {
+            // reedi may have stopped receiving.
+            let _ = sender.send(BuildEvent::MissingCompiler(error));
+            let _ = sender.send(BuildEvent::Finished);
+            return;
+        }
         let grammars: Vec<_> = grammar::grammar_configs()
             .into_iter()
             .filter(|grammar| grammar_ids.contains(&grammar.grammar_id))

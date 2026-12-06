@@ -418,16 +418,7 @@ fn build_tree_sitter_library(
     // The library is renamed once complete, so that an interrupted build leaves no library.
     let partial_library_path = library_path.with_extension(PARTIAL_LIBRARY_EXTENSION);
 
-    let mut config = cc::Build::new();
-    config
-        .cpp(true)
-        .opt_level(3)
-        .cargo_metadata(false)
-        .host(BUILD_TARGET)
-        .target(BUILD_TARGET);
-    let compiler = config
-        .try_get_compiler()
-        .map_err(|error| BuildError::NoCompiler(error.to_string()))?;
+    let compiler = compiler()?;
     let mut command = Command::new(compiler.path());
     command.current_dir(src_path);
     command.envs(compiler.get_envs());
@@ -535,6 +526,40 @@ fn build_tree_sitter_library(
 }
 
 /// Runs the compiler `command`.
+/// The C/C++ compiler the grammars are built with.
+fn compiler() -> Result<cc::Tool, BuildError> {
+    cc::Build::new()
+        .cpp(true)
+        .opt_level(3)
+        .cargo_metadata(false)
+        .host(BUILD_TARGET)
+        .target(BUILD_TARGET)
+        .try_get_compiler()
+        .map_err(|error| BuildError::NoCompiler(error.to_string()))
+}
+
+/// Fail with [`BuildError::NoCompiler`] if the C/C++ compiler the grammars are built with cannot
+/// be run.
+pub fn check_compiler() -> Result<(), BuildError> {
+    check_compiler_at(compiler()?.path())
+}
+
+/// Fail with [`BuildError::NoCompiler`] if the C/C++ compiler at `path` cannot be run. Its exit
+/// status doesn't matter: not all compilers accept `--version`.
+fn check_compiler_at(path: &Path) -> Result<(), BuildError> {
+    match Command::new(path).arg("--version").output() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Err(BuildError::NoCompiler(error.to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn run_compiler(command: &mut Command) -> Result<(), BuildError> {
     let output = command.output().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
@@ -598,6 +623,14 @@ mod tests {
             .into_iter()
             .find(|grammar| grammar.grammar_id == id)
             .unwrap()
+    }
+
+    #[test]
+    fn a_compiler_that_does_not_exist_cannot_be_run() {
+        assert!(matches!(
+            check_compiler_at(Path::new("/nonexistent/c++")),
+            Err(BuildError::NoCompiler(_))
+        ));
     }
 
     #[test]

@@ -2868,7 +2868,9 @@ impl ErrorModal {
             ErrorModal::UnknownSettings { path, .. } => {
                 format!("Unknown key in config file: {}", path.display())
             }
-            ErrorModal::MissingCompiler { .. } => "No syntax colors: no C/C++ compiler".to_string(),
+            ErrorModal::MissingCompiler { .. } => {
+                "Grammars cannot be built: no C/C++ compiler".to_string()
+            }
             ErrorModal::GrammarFailures(_) => "Grammars cannot be fetched or built".to_string(),
         }
     }

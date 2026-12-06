@@ -727,9 +727,11 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
    file); unreachable network silent
  - [x] user themes and queries like helix
 
- - [ ] use tree-sitter to find the doc comment and doctest prefixes ignored by the move detection,
-   instead of the hardcoded list (`///`, `//!`, `#`, `>>>`, `...`), which stays for the files
-   without a grammar
+ - [ ] move detection: tree-sitter gives the ignored prefixes (comment punctuation, `>>>`/`...` in
+   strings); the hardcoded list is removed
+ - [ ] moved lines appear once the files of their revision are parsed (monochrome too); `-`/`+`
+   until then
+ - [x] a missing compiler is warned about at startup (`Grammars cannot be built: no C/C++ compiler`)
 
 version 0.0.x: merge and merge-conflict
 ---------------------------------------

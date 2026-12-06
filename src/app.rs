@@ -1389,8 +1389,6 @@ struct Colorizer<'scope, 'env> {
     job: ColorJob,
     /// The events of the grammars built in the background, until they are all processed.
     builds: Option<Receiver<BuildEvent>>,
-    /// The error of the compiler, if it cannot be run.
-    missing_compiler: Option<String>,
     /// The grammars that cannot be fetched or built, with their error.
     failures: Vec<(String, String)>,
     /// Whether the files whose grammar is built at startup are parsed: a color job has parsed all
@@ -1438,7 +1436,6 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
             colors,
             job: ColorJob::spawn(scope, inputs, highlighting, colors),
             builds,
-            missing_compiler: None,
             failures: Vec::new(),
             whole_content_parsed: false,
         })
@@ -1469,9 +1466,9 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         self.job.restrict_to(revision_indexes);
     }
 
-    /// The rows built since the previous poll, and the warnings to display. Once all the grammars
-    /// are built, the failures are remembered in `state` (and its file), and warned about, like a
-    /// missing compiler, unless the warning is silenced in `state`.
+    /// The rows built since the previous poll, and the warnings to display: a missing compiler as
+    /// soon as it is found, and once all the grammars are built, the failures, which are
+    /// remembered in `state` (and its file), unless the warning is silenced in `state`.
     ///
     /// The colors are computed again when grammars are built.
     fn poll(&mut self, state: &mut State) -> (Vec<BuiltRows>, Vec<ErrorModal>) {
@@ -1488,10 +1485,15 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         let events = drain(builds);
         let mut built = false;
         let mut finished = events.disconnected;
+        let mut warnings = Vec::new();
         for event in events.messages {
             match event {
                 BuildEvent::Built => built = true,
-                BuildEvent::MissingCompiler(error) => self.missing_compiler = Some(error),
+                BuildEvent::MissingCompiler(error) => {
+                    if !state.is_silenced(Warning::MissingCompiler) {
+                        warnings.push(ErrorModal::MissingCompiler { error });
+                    }
+                }
                 BuildEvent::Failed { grammar_id, error } => self.failures.push((grammar_id, error)),
                 BuildEvent::Finished => finished = true,
             }
@@ -1505,15 +1507,9 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
                 ColorJob::spawn(self.scope, self.inputs, Arc::new(highlighting), self.colors);
         }
         if !finished {
-            return (built_rows, Vec::new());
+            return (built_rows, warnings);
         }
         self.builds = None;
-        let mut warnings = Vec::new();
-        if let Some(error) = self.missing_compiler.take()
-            && !state.is_silenced(Warning::MissingCompiler)
-        {
-            warnings.push(ErrorModal::MissingCompiler { error });
-        }
         let mut failures = std::mem::take(&mut self.failures);
         if !failures.is_empty() {
             for (grammar_id, _) in &failures {
