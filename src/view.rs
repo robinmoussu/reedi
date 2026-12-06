@@ -203,6 +203,8 @@ pub enum Half {
 /// The first character displayed on a row, which doesn't depend on the width of the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Anchor {
+    /// See [`Row::revision_index`].
+    pub revision_index: usize,
     /// See [`Row::line_index`].
     pub line_index: usize,
     pub half: Half,
@@ -214,9 +216,10 @@ pub struct Anchor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub content: Content,
-    /// Index of the line displayed (partially if it is wrapped) by the row, among all the lines:
-    /// the headers, the lines of the commit messages and of the hunks, the file names, the blank
-    /// lines and the rules. It doesn't depend on the width of the screen.
+    /// Index of the line displayed (partially if it is wrapped) by the row, among the lines of its
+    /// revision: the separator above it, the headers, the lines of the commit messages and of the
+    /// hunks, the file names, the blank lines and the rules. It doesn't depend on the width of the
+    /// screen.
     pub line_index: usize,
     pub anchor_offset: AnchorOffset,
     /// Index, among the displayed revisions, of the revision the row belongs to. The separator line
@@ -248,6 +251,7 @@ impl Row {
             AnchorOffset::Split { left, .. } => (Half::Left, left.unwrap_or(0)),
         };
         Anchor {
+            revision_index: self.revision_index,
             line_index: self.line_index,
             half,
             offset,
@@ -350,16 +354,17 @@ fn set_line(buf: &mut Buffer, x: u16, y: u16, line: &Line, width: u16) {
 /// If the line of `anchor` is not displayed anymore (like the lines of a hunk replaced by an
 /// error message), the first row of the next displayed line.
 pub fn find(rows: &[Row], anchor: Anchor) -> usize {
+    let line = (anchor.revision_index, anchor.line_index);
     rows.iter()
         .rposition(|row| {
-            row.line_index == anchor.line_index
+            (row.revision_index, row.line_index) == line
                 && row
                     .offset(anchor.half)
                     .is_some_and(|offset| offset <= anchor.offset)
         })
         .or_else(|| {
             rows.iter()
-                .position(|row| row.line_index >= anchor.line_index)
+                .position(|row| (row.revision_index, row.line_index) >= line)
         })
         .unwrap_or(rows.len().saturating_sub(1))
 }
@@ -2236,19 +2241,14 @@ pub fn rows(
         .map(|(_, result)| result)
         .collect::<Result<Vec<_>, _>>()?;
     let mut rows = Vec::with_capacity(wrapped.iter().map(|(rows, _)| rows.len()).sum());
-    let mut lines_count = 0;
-    for (revision_rows, revision_lines_count) in wrapped {
-        rows.extend(revision_rows.into_iter().map(|row| Row {
-            line_index: lines_count + row.line_index,
-            ..row
-        }));
-        lines_count += revision_lines_count;
+    for (revision_rows, _) in wrapped {
+        rows.extend(revision_rows);
     }
     Ok(rows)
 }
 
-/// The rows displaying the revision `revision_index` of `revisions` (see [`rows()`]), their line
-/// indexes starting at 0, and its number of lines.
+/// The rows displaying the revision `revision_index` of `revisions` (see [`rows()`]), and its
+/// number of lines.
 #[allow(clippy::too_many_arguments)]
 pub fn revision_rows(
     revisions: &[Revision],
@@ -2276,16 +2276,7 @@ pub fn revision_rows(
 pub fn replace_revision_rows(rows: &mut Vec<Row>, revision_index: usize, revision_rows: Vec<Row>) {
     let start = rows.partition_point(|row| row.revision_index < revision_index);
     let end = rows.partition_point(|row| row.revision_index <= revision_index);
-    let Some(first_line_index) = rows.get(start).map(|row| row.line_index) else {
-        return;
-    };
-    rows.splice(
-        start..end,
-        revision_rows.into_iter().map(|row| Row {
-            line_index: first_line_index + row.line_index,
-            ..row
-        }),
-    );
+    rows.splice(start..end, revision_rows);
 }
 
 /// What a sticky file name is built from (see [`sticky_file_name()`]).
@@ -3224,7 +3215,7 @@ mod tests {
     }
 
     #[test]
-    fn lines_are_numbered_consecutively() {
+    fn lines_are_numbered_consecutively_from_the_start_of_their_revision() {
         let rows = fifty_fifty_rows(
             &revisions_of(&short_commits()),
             /* width */ 110,
@@ -3232,11 +3223,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows[0].line_index, 0);
-        assert!(
-            rows.windows(2)
-                .all(|rows| rows[1].line_index == rows[0].line_index
-                    || rows[1].line_index == rows[0].line_index + 1)
-        );
+        assert!(rows.windows(2).all(|rows| {
+            let (previous, row) = (&rows[0], &rows[1]);
+            if row.revision_index == previous.revision_index {
+                [previous.line_index, previous.line_index + 1].contains(&row.line_index)
+            } else {
+                row.line_index == 0
+            }
+        }));
     }
 
     #[test]
@@ -4488,6 +4482,7 @@ mod tests {
         assert_eq!(
             rows[1].anchor(),
             Anchor {
+                revision_index: 0,
                 line_index: 0,
                 half: Half::Right,
                 offset: 5
@@ -4503,6 +4498,7 @@ mod tests {
         assert_eq!(
             rows[1].anchor(),
             Anchor {
+                revision_index: 0,
                 line_index: 0,
                 half: Half::Left,
                 offset: 5

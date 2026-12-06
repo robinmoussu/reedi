@@ -992,7 +992,7 @@ struct BuiltRows {
     widths: Widths,
     /// The syntax colors of the revision they are built with, if it had some.
     colors: Option<Arc<[FileColors]>>,
-    /// The rows, their line indexes starting at 0 (see [`view::revision_rows()`]).
+    /// See [`view::revision_rows()`].
     rows: Result<Vec<Row>, RowsError>,
 }
 
