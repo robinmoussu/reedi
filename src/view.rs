@@ -3,9 +3,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter;
+use std::ops;
 use std::ops::Range;
 use std::panic;
 use std::path::PathBuf;
+use std::slice;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -259,6 +261,144 @@ impl Row {
     }
 }
 
+/// The rows of all the displayed revisions, stored by revision.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DisplayedRows {
+    /// By revision, its rows.
+    revisions: Vec<Vec<Row>>,
+    /// By revision, the index of its first row among all the rows, then the number of rows.
+    starts: Vec<usize>,
+}
+
+impl DisplayedRows {
+    /// The rows whose rows of the revision `revision_index` are `revisions_rows[revision_index]`.
+    pub fn new(revisions_rows: Vec<Vec<Row>>) -> Self {
+        let starts = iter::once(0)
+            .chain(revisions_rows.iter().scan(0, |start, rows| {
+                *start += rows.len();
+                Some(*start)
+            }))
+            .collect();
+        Self { revisions: revisions_rows, starts }
+    }
+
+    /// The rows `rows`, sorted by revision, of the first revisions.
+    pub fn from_rows(rows: Vec<Row>) -> Self {
+        let mut revisions_rows: Vec<Vec<Row>> = Vec::new();
+        for row in rows {
+            if revisions_rows.len() <= row.revision_index {
+                revisions_rows.resize_with(row.revision_index + 1, Vec::new);
+            }
+            revisions_rows[row.revision_index].push(row);
+        }
+        Self::new(revisions_rows)
+    }
+
+    /// Number of rows.
+    pub fn len(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The revision of the row `row_index`, and the index of the row among those of its revision,
+    /// if there is such a row.
+    fn locate(&self, row_index: usize) -> Option<(usize, usize)> {
+        if row_index >= self.len() {
+            return None;
+        }
+        let revision_index = self.starts.partition_point(|&start| start <= row_index) - 1;
+        Some((revision_index, row_index - self.starts[revision_index]))
+    }
+
+    /// The row `row_index`, if any.
+    pub fn get(&self, row_index: usize) -> Option<&Row> {
+        let (revision_index, index) = self.locate(row_index)?;
+        Some(&self.revisions[revision_index][index])
+    }
+
+    pub fn last(&self) -> Option<&Row> {
+        self.revisions.iter().rev().find_map(|rows| rows.last())
+    }
+
+    /// The rows `range` (cropped to the rows), in order.
+    pub fn range(&self, range: Range<usize>) -> impl DoubleEndedIterator<Item = &Row> {
+        let range = range.start.min(self.len())..range.end.min(self.len());
+        let first_revision_index = self.locate(range.start).map_or(0, |(index, _)| index);
+        let end_revision_index = range
+            .end
+            .checked_sub(1)
+            .and_then(|last| self.locate(last))
+            .map_or(0, |(index, _)| index + 1);
+        let revision_indexes = if range.is_empty() {
+            0..0
+        } else {
+            first_revision_index..end_revision_index
+        };
+        revision_indexes.flat_map(move |revision_index| {
+            let start = self.starts[revision_index];
+            let rows = &self.revisions[revision_index];
+            let crop = |row_index: usize| row_index.clamp(start, start + rows.len()) - start;
+            &rows[crop(range.start)..crop(range.end)]
+        })
+    }
+
+    /// All the rows, in order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Row> {
+        self.revisions.iter().flatten()
+    }
+
+    /// The rows of the revision `revision_index`, if it is displayed.
+    pub fn revision_rows(&self, revision_index: usize) -> &[Row] {
+        self.revisions
+            .get(revision_index)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Index of the first row of the revision `revision_index`, if it has rows.
+    pub fn first_row_index(&self, revision_index: usize) -> Option<usize> {
+        if self.revision_rows(revision_index).is_empty() {
+            None
+        } else {
+            Some(self.starts[revision_index])
+        }
+    }
+
+    /// Replace the rows of the revision `revision_index` by `rows`, if it is displayed.
+    pub fn replace_revision_rows(&mut self, revision_index: usize, rows: Vec<Row>) {
+        let Some(revision_rows) = self.revisions.get_mut(revision_index) else {
+            return;
+        };
+        let old_len = revision_rows.len();
+        let new_len = rows.len();
+        *revision_rows = rows;
+        if new_len != old_len {
+            for start in &mut self.starts[revision_index + 1..] {
+                *start = *start + new_len - old_len;
+            }
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a DisplayedRows {
+    type Item = &'a Row;
+    type IntoIter = iter::Flatten<slice::Iter<'a, Vec<Row>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.revisions.iter().flatten()
+    }
+}
+
+impl ops::Index<usize> for DisplayedRows {
+    type Output = Row;
+
+    fn index(&self, row_index: usize) -> &Row {
+        self.get(row_index).expect("the row exists")
+    }
+}
+
 impl Content {
     /// Render the content on the first line of `area`, cropping it if too wide. If it is split,
     /// its left half is `left_width` columns wide.
@@ -353,15 +493,19 @@ fn set_line(buf: &mut Buffer, x: u16, y: u16, line: &Line, width: u16) {
 ///
 /// If the line of `anchor` is not displayed anymore (like the lines of a hunk replaced by an
 /// error message), the first row of the next displayed line.
-pub fn find(rows: &[Row], anchor: Anchor) -> usize {
+pub fn find(rows: &DisplayedRows, anchor: Anchor) -> usize {
     let line = (anchor.revision_index, anchor.line_index);
-    rows.iter()
+    let first_row_index = rows.first_row_index(anchor.revision_index).unwrap_or(0);
+    let revision_rows = rows.revision_rows(anchor.revision_index);
+    revision_rows
+        .iter()
         .rposition(|row| {
-            (row.revision_index, row.line_index) == line
+            row.line_index == anchor.line_index
                 && row
                     .offset(anchor.half)
                     .is_some_and(|offset| offset <= anchor.offset)
         })
+        .map(|index| first_row_index + index)
         .or_else(|| {
             rows.iter()
                 .position(|row| (row.revision_index, row.line_index) >= line)
@@ -2198,7 +2342,7 @@ pub fn rows(
     colors: Option<&RevisionsColors>,
     dates: &DateDisplay,
     cancellation: &AtomicBool,
-) -> Result<Vec<Row>, RowsError> {
+) -> Result<DisplayedRows, RowsError> {
     let next_revision_index = AtomicUsize::new(0);
     let wrap_next_revisions = || {
         iter::from_fn(|| {
@@ -2236,15 +2380,11 @@ pub fn rows(
             .collect()
     });
     wrapped.sort_unstable_by_key(|(revision_index, _)| *revision_index);
-    let wrapped = wrapped
+    let revisions_rows = wrapped
         .into_iter()
-        .map(|(_, result)| result)
+        .map(|(_, result)| result.map(|(rows, _)| rows))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut rows = Vec::with_capacity(wrapped.iter().map(|(rows, _)| rows.len()).sum());
-    for (revision_rows, _) in wrapped {
-        rows.extend(revision_rows);
-    }
-    Ok(rows)
+    Ok(DisplayedRows::new(revisions_rows))
 }
 
 /// The rows displaying the revision `revision_index` of `revisions` (see [`rows()`]), and its
@@ -2270,15 +2410,6 @@ pub fn revision_rows(
     Ok((rows.rows, rows.lines_count))
 }
 
-/// Replace, in `rows` (the rows of all the revisions, see [`rows()`]), the rows of the revision
-/// `revision_index` by `revision_rows`, its rows built again (see [`revision_rows()`]) for the same
-/// widths.
-pub fn replace_revision_rows(rows: &mut Vec<Row>, revision_index: usize, revision_rows: Vec<Row>) {
-    let start = rows.partition_point(|row| row.revision_index < revision_index);
-    let end = rows.partition_point(|row| row.revision_index <= revision_index);
-    rows.splice(start..end, revision_rows);
-}
-
 /// What a sticky file name is built from (see [`sticky_file_name()`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StickyFileNameKey {
@@ -2296,7 +2427,7 @@ pub struct StickyFileNameCache(Option<(StickyFileNameKey, Vec<Content>)>);
 /// Rows displayed from `viewport.top`, cropped if they don't fit, under the sticky file name (see
 /// [`sticky_header()`]), with the row of the cursor highlighted.
 pub struct RowsView<'a> {
-    pub rows: &'a [Row],
+    pub rows: &'a DisplayedRows,
     /// The revisions displayed by `rows`, whose files give the sticky file name.
     pub revisions: &'a [Revision],
     pub viewport: Viewport,
@@ -2353,8 +2484,7 @@ impl RowsView<'_> {
 impl Widget for RowsView<'_> {
     fn render(mut self, area: Rect, buf: &mut Buffer) {
         self.rows
-            .iter()
-            .skip(self.viewport.top)
+            .range(self.viewport.top..self.viewport.top + usize::from(area.height))
             .zip(area.top()..area.bottom())
             .for_each(|(row, y)| {
                 row.content
@@ -2418,26 +2548,32 @@ pub struct StickyHeader {
 
 /// Return the sticky header of `rows` displayed from the row `viewport.top` on a screen `height`
 /// rows tall, if any.
-pub fn sticky_header(rows: &[Row], viewport: Viewport, height: usize) -> Option<StickyHeader> {
+pub fn sticky_header(
+    rows: &DisplayedRows,
+    viewport: Viewport,
+    height: usize,
+) -> Option<StickyHeader> {
     let top_row = rows.get(viewport.top)?;
     let file_index = top_row.file_index?;
     let is_in_file = |row: &Row| {
         row.revision_index == top_row.revision_index && row.file_index == Some(file_index)
     };
-    let name_row_index = rows[..viewport.top]
-        .iter()
-        .rposition(|row| !is_in_file(row))
-        .map_or(0, |index| index + 1);
+    let name_row_index = viewport.top
+        - rows
+            .range(0..viewport.top)
+            .rev()
+            .position(|row| !is_in_file(row))
+            .unwrap_or(viewport.top);
     if name_row_index == viewport.top {
         return None;
     }
     let rule_row_index = name_row_index
-        + rows[name_row_index..]
-            .iter()
+        + rows
+            .range(name_row_index..rows.len())
             .position(|row| matches!(row.content, Content::Rule(_)))?;
     let last_row_index = viewport.top
-        + rows[viewport.top..]
-            .iter()
+        + rows
+            .range(viewport.top..rows.len())
             .position(|row| !is_in_file(row))
             .unwrap_or(rows.len() - viewport.top)
         - 1;
@@ -2748,7 +2884,7 @@ pub fn revision_status(revisions: &[Revision], index: usize, theme: &Theme) -> L
 ///
 /// The separator line between two revisions is the first line of the next revision (the
 /// separator below the last revision belongs to it).
-pub fn revision_index(rows: &[Row], row_index: usize) -> usize {
+pub fn revision_index(rows: &DisplayedRows, row_index: usize) -> usize {
     rows.get(row_index)
         .or(rows.last())
         .map_or(0, |row| row.revision_index)
@@ -2765,10 +2901,8 @@ pub fn pending_count_status(count: usize, theme: &Theme) -> Line<'static> {
 
 /// Row of the header (its first row) of the revision `revision_index` of `rows`, the rows of the
 /// displayed revisions. It is below the separator line of the revision, if any.
-pub fn header_row(rows: &[Row], revision_index: usize) -> Option<usize> {
-    let first_row_index = rows
-        .iter()
-        .position(|row| row.revision_index == revision_index)?;
+pub fn header_row(rows: &DisplayedRows, revision_index: usize) -> Option<usize> {
+    let first_row_index = rows.first_row_index(revision_index)?;
     if revision_index == 0 {
         Some(first_row_index)
     } else {
@@ -2783,7 +2917,7 @@ pub fn header_row(rows: &[Row], revision_index: usize) -> Option<usize> {
 ///
 /// The separator line between two revisions is the first line of the next revision: it belongs
 /// to the revision below it.
-pub fn next_revision(rows: &[Row], row_index: usize, count: usize) -> usize {
+pub fn next_revision(rows: &DisplayedRows, row_index: usize, count: usize) -> usize {
     let last_revision_index = rows.last().map_or(0, |row| row.revision_index);
     let revision = revision_index(rows, row_index);
     if revision >= last_revision_index {
@@ -2800,7 +2934,7 @@ pub fn next_revision(rows: &[Row], row_index: usize, count: usize) -> usize {
 /// `row_index` of `rows`, where the revision displayed by `row_index` itself counts as the first
 /// one if `row_index` is below its header. It is the header of the first revision if there are
 /// not enough of them, and `row_index` if it is on or above the header of the first revision.
-pub fn previous_revision(rows: &[Row], row_index: usize, count: usize) -> usize {
+pub fn previous_revision(rows: &DisplayedRows, row_index: usize, count: usize) -> usize {
     let revision = revision_index(rows, row_index);
     let Some(header_row_index) = header_row(rows, revision) else {
         return row_index;
@@ -2814,21 +2948,23 @@ pub fn previous_revision(rows: &[Row], row_index: usize, count: usize) -> usize 
 }
 
 /// Indexes of the first row of the name of each file of `rows`, in all the displayed revisions.
-pub fn first_file_name_rows(rows: &[Row]) -> impl Iterator<Item = usize> {
+pub fn first_file_name_rows(rows: &DisplayedRows) -> impl Iterator<Item = usize> {
     let file_of = |row: &Row| (row.revision_index, row.file_index);
     rows.iter()
         .enumerate()
-        .filter(move |&(row_index, row)| {
-            row.file_index.is_some()
-                && (row_index == 0 || file_of(&rows[row_index - 1]) != file_of(row))
+        .scan(None, move |previous_file, (row_index, row)| {
+            let is_first = row.file_index.is_some() && *previous_file != Some(file_of(row));
+            *previous_file = Some(file_of(row));
+            Some((row_index, is_first))
         })
+        .filter(|&(_, is_first)| is_first)
         .map(|(row_index, _)| row_index)
 }
 
 /// Row of the name (its first row) of the file `count` files after the row `row_index` of `rows`,
 /// counting the files of all the displayed revisions, or of the last file if there are not enough
 /// of them. It is `row_index` if no file name starts below it.
-pub fn next_file(rows: &[Row], row_index: usize, count: usize) -> usize {
+pub fn next_file(rows: &DisplayedRows, row_index: usize, count: usize) -> usize {
     first_file_name_rows(rows)
         .skip_while(|&name_row_index| name_row_index <= row_index)
         .take(count)
@@ -2841,9 +2977,10 @@ pub fn next_file(rows: &[Row], row_index: usize, count: usize) -> usize {
 /// `row_index` itself counts as the first one if `row_index` is below the first row of its name.
 /// It is the name of the first file if there are not enough of them, and `row_index` if no file
 /// name starts above it.
-pub fn previous_file(rows: &[Row], row_index: usize, count: usize) -> usize {
-    let name_rows_above =
-        first_file_name_rows(&rows[..row_index.min(rows.len())]).collect::<Vec<_>>();
+pub fn previous_file(rows: &DisplayedRows, row_index: usize, count: usize) -> usize {
+    let name_rows_above = first_file_name_rows(rows)
+        .take_while(|&name_row_index| name_row_index < row_index)
+        .collect::<Vec<_>>();
     name_rows_above
         .get(name_rows_above.len().saturating_sub(count))
         .copied()
@@ -2860,7 +2997,7 @@ pub fn previous_file(rows: &[Row], row_index: usize, count: usize) -> usize {
 pub fn draw(
     frame: &mut Frame,
     revisions: &[Revision],
-    rows: &[Row],
+    rows: &DisplayedRows,
     viewport: &mut Viewport,
     left_width: u16,
     mode: Mode,
@@ -2942,7 +3079,7 @@ mod tests {
         revisions: &[Revision],
         width: u16,
         theme: &Theme,
-    ) -> Result<Vec<Row>, RowsError> {
+    ) -> Result<DisplayedRows, RowsError> {
         rows(
             revisions,
             &PairsCache::new(revisions),
@@ -3223,8 +3360,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows[0].line_index, 0);
-        assert!(rows.windows(2).all(|rows| {
-            let (previous, row) = (&rows[0], &rows[1]);
+        assert!(rows.iter().zip(rows.iter().skip(1)).all(|(previous, row)| {
             if row.revision_index == previous.revision_index {
                 [previous.line_index, previous.line_index + 1].contains(&row.line_index)
             } else {
@@ -3257,7 +3393,7 @@ mod tests {
     fn render_cursor_on_the_first_of(rows: &[Row], width: u16, theme: &Theme) -> Buffer {
         render_rows_with(
             &[],
-            rows,
+            &DisplayedRows::from_rows(rows.to_vec()),
             Rect::new(/* x */ 0, /* y */ 0, width, /* height */ 4),
             Viewport { cursor: 0, top: 0 },
             theme,
@@ -3278,7 +3414,7 @@ mod tests {
             // The first row, with the cursor on the second one.
             let without_cursor = render_rows_with(
                 &[],
-                &rows,
+                &DisplayedRows::from_rows(rows),
                 Rect::new(
                     /* x */ 0, /* y */ 0, /* width */ 40, /* height */ 4,
                 ),
@@ -4533,6 +4669,53 @@ mod tests {
         );
     }
 
+    /// A row of the revision `revision_index`, displaying its line `line_index`.
+    fn row_of(revision_index: usize, line_index: usize) -> Row {
+        Row {
+            line_index,
+            revision_index,
+            ..row(Content::Rule(Style::new()))
+        }
+    }
+
+    /// The revision and line indexes of `rows`.
+    fn lines_of<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<(usize, usize)> {
+        rows.map(|row| (row.revision_index, row.line_index))
+            .collect()
+    }
+
+    #[test]
+    fn displayed_rows_are_indexed_across_their_revisions() {
+        // The revision 1 has no rows, so that a revision without rows is skipped.
+        let rows = DisplayedRows::new(vec![
+            vec![row_of(0, 0), row_of(0, 1)],
+            Vec::new(),
+            vec![row_of(2, 0), row_of(2, 1), row_of(2, 2)],
+        ]);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            lines_of(rows.iter()),
+            [(0, 0), (0, 1), (2, 0), (2, 1), (2, 2)]
+        );
+        assert_eq!((rows[2].revision_index, rows[2].line_index), (2, 0));
+        assert!(rows.get(5).is_none());
+        assert_eq!(lines_of(rows.range(1..4)), [(0, 1), (2, 0), (2, 1)]);
+        assert_eq!(lines_of(rows.range(1..4).rev()), [(2, 1), (2, 0), (0, 1)]);
+        assert_eq!(lines_of(rows.range(3..10)), [(2, 1), (2, 2)]);
+        assert_eq!(lines_of(rows.range(2..2)), []);
+        assert_eq!(rows.first_row_index(1), None);
+        assert_eq!(rows.first_row_index(2), Some(2));
+    }
+
+    #[test]
+    fn replacing_the_rows_of_a_revision_moves_the_rows_below() {
+        let mut rows = DisplayedRows::new(vec![vec![row_of(0, 0)], vec![row_of(1, 0)]]);
+        rows.replace_revision_rows(0, vec![row_of(0, 0), row_of(0, 1), row_of(0, 2)]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.first_row_index(1), Some(3));
+        assert_eq!(lines_of(rows.range(2..4)), [(0, 2), (1, 0)]);
+    }
+
     #[test]
     fn find_returns_the_next_line_when_the_line_is_not_displayed() {
         let commit = fake::scrolloff_rename();
@@ -4542,6 +4725,7 @@ mod tests {
             .iter()
             .find(|row| matches!(row.content, Content::Split { .. }))
             .unwrap();
+        let narrow = DisplayedRows::from_rows(narrow);
         let found = &narrow[find(&narrow, code.anchor())];
         assert!(found.line_index >= code.line_index);
     }
@@ -5490,7 +5674,7 @@ mod tests {
             ),
             None
         );
-        assert_eq!(header_row(&[], /* commit */ 0), None);
+        assert_eq!(header_row(&DisplayedRows::default(), /* commit */ 0), None);
     }
 
     #[test]
@@ -6432,21 +6616,21 @@ mod tests {
 
     /// The indexes of the first row of the name of the `file_index`-th file of `rows`, of its
     /// rule, and of its last row.
-    fn file_row_indexes(rows: &[Row], file_index: u32) -> (usize, usize, usize) {
+    fn file_row_indexes(rows: &DisplayedRows, file_index: u32) -> (usize, usize, usize) {
         let is_in_file = |row: &Row| row.file_index == NonMaxU32::new(file_index);
         let name = rows.iter().position(is_in_file).unwrap();
         let rule = name
-            + rows[name..]
-                .iter()
+            + rows
+                .range(name..rows.len())
                 .position(|row| matches!(row.content, Content::Rule(_)))
                 .unwrap();
-        let last = rows.iter().rposition(is_in_file).unwrap();
+        let last = rows.len() - 1 - rows.iter().rev().position(is_in_file).unwrap();
         (name, rule, last)
     }
 
     /// The screen row of the sticky rule of `rows` displayed from the row `top` on a screen
     /// `height` rows tall, if there is a sticky file name.
-    fn sticky_rule_row(rows: &[Row], top: usize, height: usize) -> Option<usize> {
+    fn sticky_rule_row(rows: &DisplayedRows, top: usize, height: usize) -> Option<usize> {
         sticky_header(rows, viewport_on(top), height).map(|header| header.rule_row)
     }
 
@@ -6658,7 +6842,7 @@ mod tests {
     /// and `sticky_file_name_cache`, without the status bar.
     fn render_rows_with(
         revisions: &[Revision],
-        rows: &[Row],
+        rows: &DisplayedRows,
         area: Rect,
         viewport: Viewport,
         theme: &Theme,
@@ -6822,9 +7006,9 @@ mod tests {
     fn hunk_halves(commits: &[Commit], theme: &Theme) -> Vec<(Line<'static>, Line<'static>)> {
         fifty_fifty_rows(&revisions_of(commits), /* width */ 200, theme)
             .unwrap()
-            .into_iter()
-            .filter_map(|row| match row.content {
-                Content::Split { left, right } => Some((left, right)),
+            .iter()
+            .filter_map(|row| match &row.content {
+                Content::Split { left, right } => Some((left.clone(), right.clone())),
                 _ => None,
             })
             .collect()
@@ -7073,8 +7257,9 @@ mod tests {
             &NOT_CANCELLED,
         )
         .unwrap()
-        .into_iter()
+        .iter()
         .filter(|row| matches!(row.content, Content::Split { .. }))
+        .cloned()
         .collect()
     }
 
@@ -7272,7 +7457,7 @@ mod tests {
                 &NOT_CANCELLED,
             )
             .unwrap();
-            replace_revision_rows(&mut rows, revision_index, revision_rows);
+            rows.replace_revision_rows(revision_index, revision_rows);
             assert_eq!(rows, all_rows(Some(&colors)), "{revision_index}");
         }
     }
@@ -7473,9 +7658,9 @@ mod tests {
         let halves: Vec<_> =
             fifty_fifty_rows(&revisions_of(&[commit]), /* width */ 70, &theme)
                 .unwrap()
-                .into_iter()
-                .filter_map(|row| match row.content {
-                    Content::Split { left, right } => Some((left, right)),
+                .iter()
+                .filter_map(|row| match &row.content {
+                    Content::Split { left, right } => Some((left.clone(), right.clone())),
                     _ => None,
                 })
                 .collect();
@@ -7543,13 +7728,13 @@ mod tests {
             &Theme::monochrome(),
         )
         .unwrap()
-        .into_iter()
+        .iter()
         .filter(|row| file_indexes.contains(&row.file_index))
-        .filter_map(|row| match row.content {
+        .filter_map(|row| match &row.content {
             Content::Split { left, right } => Some(format!(
                 "{} ┃ {}",
-                text(&left).trim_end(),
-                text(&right).trim_end()
+                text(left).trim_end(),
+                text(right).trim_end()
             )),
             _ => None,
         })

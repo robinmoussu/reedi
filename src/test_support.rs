@@ -16,10 +16,10 @@ use crate::model::Commit;
 use crate::model::Revision;
 use crate::theme::Theme;
 use crate::view;
+use crate::view::DisplayedRows;
 use crate::view::ErrorModal;
 use crate::view::LEFT_TO_RIGHT_MARK;
 use crate::view::PairsCache;
-use crate::view::Row;
 use crate::view::SplitRatio;
 
 /// Never set: the rows built by the tests are never cancelled.
@@ -73,7 +73,7 @@ pub fn revisions_of(commits: &[Commit]) -> Vec<Revision> {
 }
 
 /// All the rows of `revisions`, on a screen `width` columns wide, split 50/50.
-pub fn rows_of_revisions(revisions: &[Revision], width: u16) -> Vec<Row> {
+pub fn rows_of_revisions(revisions: &[Revision], width: u16) -> DisplayedRows {
     view::rows(
         revisions,
         &PairsCache::new(revisions),
@@ -88,7 +88,7 @@ pub fn rows_of_revisions(revisions: &[Revision], width: u16) -> Vec<Row> {
 }
 
 /// All the rows of `commits`, on a screen `width` columns wide.
-pub fn rows_of(commits: &[Commit], width: u16) -> Vec<Row> {
+pub fn rows_of(commits: &[Commit], width: u16) -> DisplayedRows {
     rows_of_revisions(&revisions_of(commits), width)
 }
 
@@ -106,7 +106,7 @@ pub fn header_row_indexes(commits: &[Commit], width: u16) -> Vec<usize> {
 }
 
 /// Index of the first row of the name of each file of `rows`, in all the revisions.
-pub fn file_name_row_indexes(rows: &[Row]) -> Vec<usize> {
+pub fn file_name_row_indexes(rows: &DisplayedRows) -> Vec<usize> {
     view::first_file_name_rows(rows).collect()
 }
 

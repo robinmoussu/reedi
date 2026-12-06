@@ -26,9 +26,9 @@ use reedi::test_support::performance_repository;
 use reedi::test_support::performance_repository::Uncommitted;
 use reedi::theme::Theme;
 use reedi::view;
+use reedi::view::DisplayedRows;
 use reedi::view::Mode;
 use reedi::view::PairsCache;
-use reedi::view::Row;
 use reedi::view::SplitRatio;
 use reedi::view::StickyFileNameCache;
 use reedi::viewport::Viewport;
@@ -176,7 +176,12 @@ fn left_width(revisions: &[Revision], width: u16) -> u16 {
 }
 
 /// The rows of `revisions`, with the pairs of `pairs_cache`.
-fn rows(revisions: &[Revision], pairs_cache: &PairsCache, width: u16, left_width: u16) -> Vec<Row> {
+fn rows(
+    revisions: &[Revision],
+    pairs_cache: &PairsCache,
+    width: u16,
+    left_width: u16,
+) -> DisplayedRows {
     view::rows(
         revisions,
         pairs_cache,
@@ -192,7 +197,7 @@ fn rows(revisions: &[Revision], pairs_cache: &PairsCache, width: u16, left_width
 
 /// Draw the first frame displaying `rows`, whose split rows have a left half `left_width` columns
 /// wide, on a new terminal of the size of `screen`.
-fn draw(revisions: &[Revision], rows: &[Row], left_width: u16, screen: Screen) {
+fn draw(revisions: &[Revision], rows: &DisplayedRows, left_width: u16, screen: Screen) {
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
     terminal
         .draw(|frame| {

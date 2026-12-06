@@ -65,6 +65,7 @@ use crate::theme::Theme;
 use crate::view;
 use crate::view::Anchor;
 use crate::view::Content;
+use crate::view::DisplayedRows;
 use crate::view::ErrorModal;
 use crate::view::Mode;
 use crate::view::PairsCache;
@@ -203,7 +204,7 @@ fn navigate(
     action: Action,
     count: Option<usize>,
     viewport: &mut Viewport,
-    rows: &[Row],
+    rows: &DisplayedRows,
     height: usize,
 ) {
     let len = rows.len();
@@ -403,7 +404,7 @@ pub fn run(
                     rows_display_all_revisions,
                 )
             }
-            None => (Vec::new(), None, false),
+            None => (DisplayedRows::default(), None, false),
         };
         let wrapped_widths = if rows_display_all_revisions {
             rows_widths
@@ -492,11 +493,7 @@ pub fn run(
                                     unreachable!("the rows of a revision are never cancelled")
                                 }
                             };
-                            view::replace_revision_rows(
-                                &mut rows,
-                                built.revision_index,
-                                revision_rows,
-                            );
+                            rows.replace_revision_rows(built.revision_index, revision_rows);
                             rows_colors[built.revision_index] = built.colors;
                         }
                     }
@@ -666,14 +663,26 @@ pub fn run(
 
 /// The indexes of the revisions whose rows are displayed on a screen `height` rows tall (without
 /// the status bar), from the row `viewport.top` of `rows`.
-fn displayed_revision_indexes(rows: &[Row], viewport: Viewport, height: usize) -> Range<usize> {
+fn displayed_revision_indexes(
+    rows: &DisplayedRows,
+    viewport: Viewport,
+    height: usize,
+) -> Range<usize> {
     displayed_revision_indexes_between(rows, viewport.top, viewport.top + height)
 }
 
 /// The indexes of the revisions whose rows are among the rows `top..bottom` of `rows`.
-fn displayed_revision_indexes_between(rows: &[Row], top: usize, bottom: usize) -> Range<usize> {
-    let displayed = rows.get(top..rows.len().min(bottom)).unwrap_or_default();
-    match (displayed.first(), displayed.last()) {
+fn displayed_revision_indexes_between(
+    rows: &DisplayedRows,
+    top: usize,
+    bottom: usize,
+) -> Range<usize> {
+    let last = rows
+        .len()
+        .min(bottom)
+        .checked_sub(1)
+        .filter(|&last| last >= top);
+    match (rows.get(top), last.and_then(|last| rows.get(last))) {
         (Some(first), Some(last)) => first.revision_index..last.revision_index + 1,
         _ => 0..0,
     }
@@ -860,7 +869,7 @@ struct Widths {
 
 /// The rows built while receiving the revisions.
 struct ReceivedRows {
-    rows: Vec<Row>,
+    rows: DisplayedRows,
     widths: Widths,
     /// Number of revisions displayed by `rows`, the first ones.
     revisions_count: usize,
@@ -1430,7 +1439,7 @@ fn drain<T>(receiver: &Receiver<T>) -> Drained<T> {
 struct RewrapJob {
     widths: Widths,
     cancellation: Arc<AtomicBool>,
-    result: Receiver<Result<Vec<Row>, RowsError>>,
+    result: Receiver<Result<DisplayedRows, RowsError>>,
 }
 
 impl RewrapJob {
@@ -1515,7 +1524,7 @@ impl<'scope, 'env> Rewrapper<'scope, 'env> {
     ///
     /// Fails if a text area outside of the hunks is too narrow to display a grapheme cluster of
     /// its line.
-    fn poll_rows_for(&mut self, widths: Widths) -> Result<Option<Vec<Row>>, TooNarrow> {
+    fn poll_rows_for(&mut self, widths: Widths) -> Result<Option<DisplayedRows>, TooNarrow> {
         self.start_rewrapping_for(widths);
         let Some(result) = self.job.as_ref().and_then(|job| job.result.try_recv().ok()) else {
             return Ok(None);
@@ -1559,8 +1568,8 @@ impl<'scope, 'env> Rewrapper<'scope, 'env> {
 /// position, on the row displaying `anchor`, or if there is none, the character that was the
 /// first of its row (see [`Row::anchor()`]).
 fn replace_rows(
-    rows: &mut Vec<Row>,
-    new_rows: Vec<Row>,
+    rows: &mut DisplayedRows,
+    new_rows: DisplayedRows,
     viewport: &mut Viewport,
     anchor: Option<Anchor>,
 ) {
@@ -1600,7 +1609,7 @@ impl Mouse {
     fn apply(
         &mut self,
         event: &MouseEvent,
-        rows: &[Row],
+        rows: &DisplayedRows,
         viewport: Viewport,
         widths: Widths,
         height: usize,
@@ -1878,7 +1887,7 @@ mod tests {
     fn poll_rows_until_finished(
         rewrapper: &mut Rewrapper,
         widths: Widths,
-    ) -> Result<Option<Vec<Row>>, TooNarrow> {
+    ) -> Result<Option<DisplayedRows>, TooNarrow> {
         loop {
             let rows = rewrapper.poll_rows_for(widths)?;
             if rows.is_some() || !rewrapper.is_running() {
@@ -1957,7 +1966,7 @@ mod tests {
     fn replacing_the_rows_at_start_up_keeps_the_cursor_on_the_first_row() {
         // Its content does not matter.
         let new_rows = rows_of(&[fake::ltr_then_rtl_summary()], /* width */ 110);
-        let mut rows = Vec::new();
+        let mut rows = DisplayedRows::default();
         let mut viewport = Viewport::default();
         replace_rows(&mut rows, new_rows, &mut viewport, /* anchor */ None);
         assert!(!rows.is_empty());
@@ -2018,7 +2027,7 @@ mod tests {
 
     /// The rows of a commit with a hunk, and the screen row of one of its split rows, which fits
     /// on a screen `MOUSE_SCREEN_HEIGHT` rows tall displaying them from the first row.
-    fn rows_with_a_split_row() -> (Vec<Row>, u16) {
+    fn rows_with_a_split_row() -> (DisplayedRows, u16) {
         let rows = rows_of(&[fake::file_changes()], MOUSE_SCREEN_WIDTH);
         let split_row = rows
             .iter()
@@ -2033,7 +2042,7 @@ mod tests {
 
     /// Apply `event` to `mouse`, over `rows` displayed from the first row of a screen
     /// `MOUSE_SCREEN_WIDTH` × `MOUSE_SCREEN_HEIGHT`, with its split rows at their displayed ratio.
-    fn apply(mouse: &mut Mouse, event: MouseEvent, rows: &[Row]) -> Option<Action> {
+    fn apply(mouse: &mut Mouse, event: MouseEvent, rows: &DisplayedRows) -> Option<Action> {
         apply_at(mouse, event, rows, Viewport::default())
     }
 
@@ -2041,7 +2050,7 @@ mod tests {
     fn apply_at(
         mouse: &mut Mouse,
         event: MouseEvent,
-        rows: &[Row],
+        rows: &DisplayedRows,
         viewport: Viewport,
     ) -> Option<Action> {
         let widths = Widths {
@@ -2126,8 +2135,7 @@ mod tests {
         // rows, like the row below them.
         let viewport = Viewport { cursor: 0, top: split_row.into() };
         assert!(
-            rows[viewport.top..viewport.top + 3]
-                .iter()
+            rows.range(viewport.top..viewport.top + 3)
                 .all(|row| matches!(row.content, Content::Split { .. }))
         );
         let separator = displayed_left_width(&Mouse::default());
@@ -2623,7 +2631,7 @@ mod tests {
     /// commit (the furthest one displays the rows 30 to 69, on a screen of 40 rows), and between
     /// its files (at least 3, the 2nd one starting at least `SCROLLOFF` rows below the top and
     /// `HEIGHT` rows above the end).
-    fn rows_of_a_long_commit() -> Vec<Row> {
+    fn rows_of_a_long_commit() -> DisplayedRows {
         rows_of(&[fake::file_changes()], /* width */ 110)
     }
 
@@ -2637,7 +2645,7 @@ mod tests {
 
     /// `viewport` after `action` repeated `count` times on `rows`.
     fn navigated(
-        rows: &[Row],
+        rows: &DisplayedRows,
         action: Action,
         count: Option<usize>,
         viewport: Viewport,
@@ -2917,7 +2925,11 @@ mod tests {
     /// those hidden behind the sticky header: none while its rule is drawn over the actual rule
     /// (its file name is then drawn over the rows of the actual file name), otherwise all the
     /// rows it covers.
-    fn displayed_row_indexes(rows: &[Row], viewport: Viewport, height: usize) -> Range<usize> {
+    fn displayed_row_indexes(
+        rows: &DisplayedRows,
+        viewport: Viewport,
+        height: usize,
+    ) -> Range<usize> {
         let hidden_count = view::sticky_header(rows, viewport, height)
             .filter(|header| {
                 !matches!(
@@ -2933,7 +2945,7 @@ mod tests {
     /// `viewport`, while `action` is repeated `count` times (`dd` or `uu` with 2) until the screen
     /// stops.
     fn row_indexes_displayed_while_moving(
-        rows: &[Row],
+        rows: &DisplayedRows,
         action: Action,
         count: Option<usize>,
         viewport: Viewport,
@@ -3564,7 +3576,13 @@ mod tests {
             Action::HalfPageDown,
         ] {
             let mut viewport = Viewport::default();
-            navigate(action, /* count */ Some(3), &mut viewport, &[], HEIGHT);
+            navigate(
+                action,
+                /* count */ Some(3),
+                &mut viewport,
+                &DisplayedRows::default(),
+                HEIGHT,
+            );
             assert_eq!(viewport, Viewport::default(), "{action:?}");
         }
     }
