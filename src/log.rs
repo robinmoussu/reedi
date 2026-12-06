@@ -11,6 +11,8 @@ use std::io;
 use std::io::Read;
 use std::panic;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::thread;
@@ -663,18 +665,28 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
         .map(|id| (id, decorations.remove(&id).unwrap_or_default()))
         .enumerate()
         .collect();
-    // The commits are loaded by contiguous chunks, one per thread, so that the blobs shared by
-    // consecutive commits are read by the same thread.
-    let chunk_len = decorated.len().div_ceil(threads_count());
+    // The threads load the runs of consecutive commits in order, each taking the next one left, so
+    // that the blobs shared by consecutive commits are mostly read by the same thread, and the
+    // threads finish together.
+    let run_len = decorated
+        .len()
+        .div_ceil(threads_count())
+        .clamp(1, MAX_RUN_LEN);
+    let runs: Vec<Vec<_>> = decorated.chunks(run_len).map(<[_]>::to_vec).collect();
+    let runs = Arc::new(Mutex::new(runs.into_iter()));
     let sync_repository = repository.clone().into_sync();
     let (sender, receiver) = mpsc::channel();
-    let threads = decorated
-        .chunks(chunk_len)
-        .map(|chunk| {
-            let chunk = chunk.to_vec();
+    let threads = (0..threads_count())
+        .map(|_| {
+            let runs = Arc::clone(&runs);
             let sync_repository = sync_repository.clone();
             let sender = sender.clone();
             thread::spawn(move || {
+                let next_run = || {
+                    runs.lock()
+                        .expect("no thread panics while holding the lock")
+                        .next()
+                };
                 let mut repository = sync_repository.to_thread_local();
                 // The version of a file after a commit is the version before the next one: its
                 // blob is decompressed once.
@@ -682,18 +694,22 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
                 let mut attributes = match DiffAttributes::new(&repository) {
                     Ok(attributes) => attributes,
                     Err(error) => {
-                        let (first_index, _) = chunk[0];
-                        // The stream may have been dropped.
-                        let _ = sender.send((first_index, Err(error)));
+                        if let Some(run) = next_run() {
+                            let (first_index, _) = run[0];
+                            // The stream may have been dropped.
+                            let _ = sender.send((first_index, Err(error)));
+                        }
                         return;
                     }
                 };
-                for (index, (id, decorations)) in chunk {
-                    let commit = commit(&repository, id, decorations, &mut attributes);
-                    let is_error = commit.is_err();
-                    // The stream may have been dropped.
-                    if sender.send((index, commit.map(Revision::Commit))).is_err() || is_error {
-                        return;
+                while let Some(run) = next_run() {
+                    for (index, (id, decorations)) in run {
+                        let commit = commit(&repository, id, decorations, &mut attributes);
+                        let is_error = commit.is_err();
+                        // The stream may have been dropped.
+                        if sender.send((index, commit.map(Revision::Commit))).is_err() || is_error {
+                            return;
+                        }
                     }
                 }
             })
@@ -707,6 +723,10 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
         next_index: 0,
     })
 }
+
+/// The largest number of consecutive commits a thread loading the commits takes at once: fewer
+/// when the commits are too few to keep all the threads busy.
+const MAX_RUN_LEN: usize = 16;
 
 /// The size of the cache of the objects of each thread loading the commits, in bytes.
 const OBJECT_CACHE_SIZE: usize = 64 * 1024 * 1024;
