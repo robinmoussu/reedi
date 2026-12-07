@@ -35,7 +35,6 @@ use ratatui::crossterm::event::DisableMouseCapture;
 use ratatui::crossterm::event::EnableMouseCapture;
 use ratatui::crossterm::event::Event;
 use ratatui::crossterm::event::KeyCode;
-use ratatui::crossterm::event::KeyEvent;
 use ratatui::crossterm::event::KeyModifiers;
 use ratatui::crossterm::event::MouseButton;
 use ratatui::crossterm::event::MouseEvent;
@@ -337,7 +336,7 @@ pub enum Drawing {
 
 /// Display the revisions of `stream` with `settings` until `q` or `ctrl+c` is pressed, and the
 /// `unknown_settings` of the config file (its path, and at least one setting) in an error modal
-/// over them, if any, until a key is pressed or the mouse is clicked. The `sent_keys` are pressed
+/// over them, if any, until a key is pressed or the mouse is clicked. The `sent_events` are pressed
 /// before the keys of the terminal. The frames are drawn as `drawing` says.
 ///
 /// The first screen is drawn as soon as the revisions received fill it; quitting can be pressed
@@ -361,7 +360,7 @@ pub fn run(
     stream: RevisionStream,
     settings: &Settings,
     unknown_settings: Option<(PathBuf, Vec<UnknownSetting>)>,
-    mut sent_keys: SentKeys,
+    mut sent_events: SentEvents,
     drawing: Drawing,
     start: Instant,
     quit: impl FnOnce(Timing) -> Infallible,
@@ -396,7 +395,7 @@ pub fn run(
             mouse.displayed_ratio(),
             error_modal.as_ref(),
             settings,
-            &mut sent_keys,
+            &mut sent_events,
             &mut pending_events,
         )?;
         let (revisions, pairs_cache, lines_counts, received_rows) = match received {
@@ -661,7 +660,7 @@ pub fn run(
                 };
                 // A frame replaced by the one of the next event before being seen is not drawn.
                 if drawing == Drawing::EveryKey
-                    || !event_waiting(&mut sent_keys, parsing, &pending_events)?
+                    || !event_waiting(&mut sent_events, parsing, &pending_events)?
                 {
                     terminal.draw(|frame| {
                         view::draw(
@@ -722,8 +721,12 @@ pub fn run(
                 } else {
                     None
                 };
-                let Some(event) =
-                    next_event(&mut sent_keys, parsing, &mut pending_events, poll_interval)?
+                let Some(event) = next_event(
+                    &mut sent_events,
+                    parsing,
+                    &mut pending_events,
+                    poll_interval,
+                )?
                 else {
                     continue;
                 };
@@ -840,25 +843,25 @@ fn with_terminal<R>(f: impl FnOnce(&mut DefaultTerminal) -> io::Result<R>) -> io
     result.and_then(|value| released.map(|()| value))
 }
 
-/// The keys replayed by `--send-keys`, pressed once the first screen is drawn, then those of
-/// `--send-keys-after-parse`.
+/// The keys and mouse events replayed by `--send-keys`, sent once the first screen is drawn, then
+/// those of `--send-keys-after-parse`.
 #[derive(Debug)]
-pub struct SentKeys {
-    immediate: Peekable<vec::IntoIter<KeyEvent>>,
-    after_parse: Peekable<vec::IntoIter<KeyEvent>>,
+pub struct SentEvents {
+    immediate: Peekable<vec::IntoIter<Event>>,
+    after_parse: Peekable<vec::IntoIter<Event>>,
 }
 
-impl SentKeys {
-    /// The keys `immediate` (`--send-keys`), then `after_parse` (`--send-keys-after-parse`).
-    pub fn new(immediate: Vec<KeyEvent>, after_parse: Vec<KeyEvent>) -> Self {
+impl SentEvents {
+    /// The events `immediate` (`--send-keys`), then `after_parse` (`--send-keys-after-parse`).
+    pub fn new(immediate: Vec<Event>, after_parse: Vec<Event>) -> Self {
         Self {
             immediate: immediate.into_iter().peekable(),
             after_parse: after_parse.into_iter().peekable(),
         }
     }
 
-    /// The next key to press, if one can be pressed while the content is in the `parsing` state.
-    fn peek(&mut self, parsing: Parsing) -> Option<&KeyEvent> {
+    /// The next event to send, if one can be sent while the content is in the `parsing` state.
+    fn peek(&mut self, parsing: Parsing) -> Option<&Event> {
         if self.immediate.peek().is_some() {
             return self.immediate.peek();
         }
@@ -868,19 +871,19 @@ impl SentKeys {
         }
     }
 
-    /// Press the next key, if one can be pressed while the content is in the `parsing` state.
-    fn next(&mut self, parsing: Parsing) -> Option<KeyEvent> {
-        self.peek(parsing).copied()?;
+    /// Send the next event, if one can be sent while the content is in the `parsing` state.
+    fn next(&mut self, parsing: Parsing) -> Option<Event> {
+        self.peek(parsing)?;
         self.immediate.next().or_else(|| self.after_parse.next())
     }
 
-    /// Whether keys remain to be pressed.
+    /// Whether events remain to be sent.
     fn remain(&mut self) -> bool {
         self.immediate.peek().is_some() || self.after_parse.peek().is_some()
     }
 }
 
-/// Whether the keys of `--send-keys-after-parse` can be pressed.
+/// Whether the events of `--send-keys-after-parse` can be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Parsing {
     /// The whole content is parsed, and the rows of all the revisions are built, with the syntax
@@ -891,13 +894,13 @@ enum Parsing {
 
 /// Whether [`next_event()`] would return an event without waiting.
 fn event_waiting(
-    sent_keys: &mut SentKeys,
+    sent_events: &mut SentEvents,
     parsing: Parsing,
     pending_events: &VecDeque<Event>,
 ) -> io::Result<bool> {
-    if sent_keys.peek(parsing).is_some() {
+    if sent_events.peek(parsing).is_some() {
         Ok(true)
-    } else if sent_keys.remain() {
+    } else if sent_events.remain() {
         Ok(false)
     } else if !pending_events.is_empty() {
         Ok(true)
@@ -906,22 +909,22 @@ fn event_waiting(
     }
 }
 
-/// The next of `sent_keys` that can be pressed while the content is in the `parsing` state,
+/// The next of `sent_events` that can be pressed while the content is in the `parsing` state,
 /// otherwise the next of `pending_events` (read from the terminal while the revisions were
 /// received), otherwise the next event of the terminal. Return `None` if there is none after
 /// `poll_interval`, if any, so that what is done in the background is displayed as soon as it is
 /// done.
 fn next_event(
-    sent_keys: &mut SentKeys,
+    sent_events: &mut SentEvents,
     parsing: Parsing,
     pending_events: &mut VecDeque<Event>,
     poll_interval: Option<Duration>,
 ) -> io::Result<Option<Event>> {
-    if let Some(key) = sent_keys.next(parsing) {
-        return Ok(Some(Event::Key(key)));
+    if let Some(event) = sent_events.next(parsing) {
+        return Ok(Some(event));
     }
     // The terminal is not read, so that its keys are pressed after the sent ones.
-    if sent_keys.remain() {
+    if sent_events.remain() {
         thread::sleep(ROWS_POLL_INTERVAL);
         return Ok(None);
     }
@@ -934,22 +937,22 @@ fn next_event(
     }
 }
 
-/// Whether quitting is pressed, by the next of `sent_keys` that can be pressed while the revisions
+/// Whether quitting is pressed, by the next of `sent_events` that can be pressed while the revisions
 /// are received, otherwise by an event of the terminal. The other events of the terminal are
 /// pushed to `pending_events`.
 fn quit_pressed(
-    sent_keys: &mut SentKeys,
+    sent_events: &mut SentEvents,
     pending_events: &mut VecDeque<Event>,
 ) -> io::Result<bool> {
-    if let Some(&key) = sent_keys.peek(Parsing::InProgress) {
-        let quit = action(&Event::Key(key)) == Some(Action::Quit);
+    if let Some(event) = sent_events.peek(Parsing::InProgress) {
+        let quit = action(event) == Some(Action::Quit);
         if quit {
-            sent_keys.next(Parsing::InProgress);
+            sent_events.next(Parsing::InProgress);
         }
         return Ok(quit);
     }
     // The terminal is not read, so that its keys are pressed after the sent ones.
-    if sent_keys.remain() {
+    if sent_events.remain() {
         return Ok(false);
     }
     while event::poll(Duration::ZERO)? {
@@ -1006,7 +1009,7 @@ enum Received {
 
 /// The revisions of `stream`, received while drawing the first screen, with the `ratio` of the
 /// split rows and `error_modal` over them, as soon as the rows of the revisions received fill it.
-/// Once it is drawn, quitting is pressed by the next of `sent_keys` or the terminal, whose other
+/// Once it is drawn, quitting is pressed by the next of `sent_events` or the terminal, whose other
 /// events are pushed to `pending_events`.
 fn receive_revisions(
     terminal: &mut DefaultTerminal,
@@ -1014,7 +1017,7 @@ fn receive_revisions(
     ratio: SplitRatio,
     error_modal: Option<&ErrorModal>,
     settings: &Settings,
-    sent_keys: &mut SentKeys,
+    sent_events: &mut SentEvents,
     pending_events: &mut VecDeque<Event>,
 ) -> io::Result<Received> {
     let revisions_count = stream.len();
@@ -1032,7 +1035,7 @@ fn receive_revisions(
         ));
         revisions.push(revision);
         if let Some(drawn) = received_rows.as_ref().and_then(|received| received.drawn) {
-            if quit_pressed(sent_keys, pending_events)? {
+            if quit_pressed(sent_events, pending_events)? {
                 return Ok(Received::Quit { first_full_screen: Some(drawn) });
             }
             continue;
@@ -2334,6 +2337,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::ops::Range;
 
+    use ratatui::crossterm::event::KeyEvent;
     use ratatui::crossterm::event::KeyEventKind;
 
     use super::*;
@@ -2367,16 +2371,16 @@ mod tests {
 
     #[test]
     fn key_sent_after_the_parse_is_waiting_once_it_is_done() {
-        let mut sent_keys = SentKeys::new(Vec::new(), keys(&[KeyCode::Char('j')]));
+        let mut sent_events = SentEvents::new(Vec::new(), keys(&[KeyCode::Char('j')]));
         let no_events = VecDeque::new();
-        assert!(!event_waiting(&mut sent_keys, Parsing::InProgress, &no_events).unwrap());
-        assert!(event_waiting(&mut sent_keys, Parsing::Done, &no_events).unwrap());
+        assert!(!event_waiting(&mut sent_events, Parsing::InProgress, &no_events).unwrap());
+        assert!(event_waiting(&mut sent_events, Parsing::Done, &no_events).unwrap());
     }
 
     #[test]
     fn key_sent_immediately_is_waiting_during_the_parse() {
-        let mut sent_keys = SentKeys::new(keys(&[KeyCode::Char('j')]), Vec::new());
-        assert!(event_waiting(&mut sent_keys, Parsing::InProgress, &VecDeque::new()).unwrap());
+        let mut sent_events = SentEvents::new(keys(&[KeyCode::Char('j')]), Vec::new());
+        assert!(event_waiting(&mut sent_events, Parsing::InProgress, &VecDeque::new()).unwrap());
     }
 
     #[test]
@@ -4361,10 +4365,10 @@ mod tests {
     }
 
     /// The presses of the keys `codes`, without modifiers.
-    fn keys(codes: &[KeyCode]) -> Vec<KeyEvent> {
+    fn keys(codes: &[KeyCode]) -> Vec<Event> {
         codes
             .iter()
-            .map(|&code| KeyEvent::new(code, KeyModifiers::NONE))
+            .map(|&code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
             .collect()
     }
 
@@ -4478,11 +4482,12 @@ mod tests {
 
     #[test]
     fn keys_sent_after_the_parse_follow_those_sent_immediately() {
-        let mut sent_keys = SentKeys::new(keys(&[KeyCode::Char('G')]), keys(&[KeyCode::Char('q')]));
+        let mut sent_events =
+            SentEvents::new(keys(&[KeyCode::Char('G')]), keys(&[KeyCode::Char('q')]));
         let mut no_events = VecDeque::new();
         let mut next = || {
             next_event(
-                &mut sent_keys,
+                &mut sent_events,
                 Parsing::Done,
                 &mut no_events,
                 /* poll_interval */ None,
@@ -4495,11 +4500,11 @@ mod tests {
 
     #[test]
     fn keys_sent_after_the_parse_wait_for_it() {
-        let mut sent_keys = SentKeys::new(Vec::new(), keys(&[KeyCode::Char('G')]));
+        let mut sent_events = SentEvents::new(Vec::new(), keys(&[KeyCode::Char('G')]));
         let mut no_events = VecDeque::new();
         let mut next = |parsing| {
             next_event(
-                &mut sent_keys,
+                &mut sent_events,
                 parsing,
                 &mut no_events,
                 /* poll_interval */ None,
@@ -4512,11 +4517,11 @@ mod tests {
 
     #[test]
     fn events_read_while_receiving_follow_the_sent_keys() {
-        let mut sent_keys = SentKeys::new(keys(&[KeyCode::Char('G')]), Vec::new());
+        let mut sent_events = SentEvents::new(keys(&[KeyCode::Char('G')]), Vec::new());
         let mut pending_events = VecDeque::from([key(KeyCode::Char('j'))]);
         let mut next = || {
             next_event(
-                &mut sent_keys,
+                &mut sent_events,
                 Parsing::InProgress,
                 &mut pending_events,
                 /* poll_interval */ None,
@@ -4530,15 +4535,18 @@ mod tests {
     #[test]
     fn quitting_is_pressed_only_by_the_next_sent_key() {
         let mut pending_events = VecDeque::new();
-        let mut quitting = SentKeys::new(keys(&[KeyCode::Char('q')]), Vec::new());
+        let mut quitting = SentEvents::new(keys(&[KeyCode::Char('q')]), Vec::new());
         assert!(quit_pressed(&mut quitting, &mut pending_events).unwrap());
         let mut moving_first =
-            SentKeys::new(keys(&[KeyCode::Char('j'), KeyCode::Char('q')]), Vec::new());
+            SentEvents::new(keys(&[KeyCode::Char('j'), KeyCode::Char('q')]), Vec::new());
         assert!(!quit_pressed(&mut moving_first, &mut pending_events).unwrap());
         // The key that doesn't quit stays to be pressed.
         assert_eq!(
             moving_first.next(Parsing::InProgress),
-            Some(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('j'),
+                KeyModifiers::NONE
+            )))
         );
     }
 }

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use reedi::Drawing;
-use reedi::SentKeys;
+use reedi::SentEvents;
 use reedi::Timing;
 use reedi::cli;
 use reedi::cli::Cli;
@@ -68,7 +68,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // Loaded in the background while the settings are read.
     let revisions = log::revisions_stream(&cli, &std::env::current_dir()?)?;
     let (settings, unknown_settings) = settings(&cli)?;
-    let sent_keys = SentKeys::new(
+    let sent_events = SentEvents::new(
         cli.send_keys.unwrap_or_default().0,
         cli.send_keys_after_parse.unwrap_or_default().0,
     );
@@ -93,7 +93,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         revisions,
         &settings,
         unknown_settings,
-        sent_keys,
+        sent_events,
         drawing,
         start,
         quit,

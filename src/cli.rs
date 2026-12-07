@@ -14,7 +14,12 @@ use jiff::Zoned;
 use jiff::fmt::strtime;
 use jiff::tz::TimeZone;
 use modalkit_key::parse::parse_macro_str;
+use ratatui::crossterm::event::Event;
 use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::KeyModifiers;
+use ratatui::crossterm::event::MouseButton;
+use ratatui::crossterm::event::MouseEvent;
+use ratatui::crossterm::event::MouseEventKind;
 
 use crate::date;
 
@@ -52,14 +57,14 @@ pub struct Cli {
     /// When to use colors.
     #[arg(long = "color", value_name = "WHEN", default_value_t, value_enum)]
     pub color_mode: ColorChoice,
-    /// Keys pressed once the first screen is drawn, before those of the terminal, in Vim's key
-    /// notation (`3jG<C-d>q`).
+    /// Keys and mouse events sent once the first screen is drawn, before those of the terminal
+    /// (see [`Events`]).
     #[arg(long, hide = true)]
-    pub send_keys: Option<Keys>,
-    /// Keys pressed after those of `--send-keys`, once the whole content is parsed and the rows of
-    /// all the revisions are built, before those of the terminal, in Vim's key notation.
+    pub send_keys: Option<Events>,
+    /// Keys and mouse events sent after those of `--send-keys`, once the whole content is parsed
+    /// and the rows of all the revisions are built, before those of the terminal (see [`Events`]).
     #[arg(long, hide = true)]
-    pub send_keys_after_parse: Option<Keys>,
+    pub send_keys_after_parse: Option<Events>,
     /// Print the help of the hidden options.
     #[arg(long, hide = true)]
     pub help_hidden: bool,
@@ -99,37 +104,81 @@ pub fn hidden_help() -> String {
         .to_string()
 }
 
-/// A sequence of keys, written in Vim's key notation (`3jG<C-d>q`).
+/// A sequence of keys and mouse events, written in Vim's key notation (`3jG<C-d>q`), the mouse
+/// events with the screen cell they happen on, counted from 0 at the top left (`<LeftMouse:40,10>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Keys(pub Vec<KeyEvent>);
+pub struct Events(pub Vec<Event>);
 
-impl FromStr for Keys {
-    type Err = InvalidKeys;
+impl FromStr for Events {
+    type Err = InvalidEvents;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (_, keys) =
-            parse_macro_str(text).map_err(|_| InvalidKeys { input: text.to_string() })?;
-        Ok(Keys(keys.into_iter().map(KeyEvent::from).collect()))
+        let invalid = || InvalidEvents { input: text.to_string() };
+        let mut events = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mouse_event = rest.match_indices('<').find_map(|(start, _)| {
+                let (event, len) = mouse_event(&rest[start..])?;
+                Some((start, event, len))
+            });
+            let keys_len = mouse_event.map_or(rest.len(), |(start, _, _)| start);
+            if keys_len > 0 {
+                let (_, keys) = parse_macro_str(&rest[..keys_len]).map_err(|_| invalid())?;
+                events.extend(keys.into_iter().map(|key| Event::Key(KeyEvent::from(key))));
+            }
+            rest = &rest[keys_len..];
+            if let Some((_, event, len)) = mouse_event {
+                events.push(Event::Mouse(event));
+                rest = &rest[len..];
+            }
+        }
+        if events.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Events(events))
     }
 }
 
-/// A text is not a sequence of keys in Vim's key notation.
+/// The mouse event `text` starts with, like `<LeftMouse:40,10>`, with its length in bytes.
+fn mouse_event(text: &str) -> Option<(MouseEvent, usize)> {
+    let end = text.find('>')?;
+    let (name, cell) = text[1..end].split_once(':')?;
+    let kind = match name {
+        "ScrollWheelDown" => MouseEventKind::ScrollDown,
+        "ScrollWheelUp" => MouseEventKind::ScrollUp,
+        "LeftMouse" => MouseEventKind::Down(MouseButton::Left),
+        "LeftDrag" => MouseEventKind::Drag(MouseButton::Left),
+        "LeftRelease" => MouseEventKind::Up(MouseButton::Left),
+        _ => return None,
+    };
+    let (column, row) = cell.split_once(',')?;
+    let event = MouseEvent {
+        kind,
+        column: column.parse().ok()?,
+        row: row.parse().ok()?,
+        modifiers: KeyModifiers::NONE,
+    };
+    Some((event, end + 1))
+}
+
+/// A text is not a sequence of keys and mouse events (see [`Events`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidKeys {
+pub struct InvalidEvents {
     pub input: String,
 }
 
-impl fmt::Display for InvalidKeys {
+impl fmt::Display for InvalidEvents {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "invalid keys (expected Vim's key notation, like 3jG<C-d>q): {}",
+            "invalid keys (expected Vim's key notation, like 3jG<C-d>q, and mouse events, like \
+             <LeftMouse:40,10>): {}",
             self.input
         )
     }
 }
 
-impl Error for InvalidKeys {}
+impl Error for InvalidEvents {}
 
 /// An option of the command line is invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,14 +355,42 @@ mod tests {
     #[test]
     fn send_keys_are_parsed_like_vim() {
         let cli = parse(&["--send-keys", "3G<C-d>q"]).unwrap();
-        let key = |c, modifiers| KeyEvent::new(KeyCode::Char(c), modifiers);
+        let key = |c, modifiers| Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers));
         let keys = vec![
             key('3', KeyModifiers::NONE),
             key('G', KeyModifiers::NONE),
             key('d', KeyModifiers::CONTROL),
             key('q', KeyModifiers::NONE),
         ];
-        assert_eq!(cli.send_keys, Some(Keys(keys)));
+        assert_eq!(cli.send_keys, Some(Events(keys)));
+    }
+
+    #[test]
+    fn sent_mouse_events_have_a_vim_name_and_a_screen_cell() {
+        let cli = parse(&[
+            "--send-keys",
+            "j<LeftMouse:40,10><LeftDrag:52,10>q<ScrollWheelUp:0,3>",
+        ])
+        .unwrap();
+        let mouse = |kind, column, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let key = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        assert_eq!(
+            cli.send_keys,
+            Some(Events(vec![
+                key('j'),
+                mouse(MouseEventKind::Down(MouseButton::Left), 40, 10),
+                mouse(MouseEventKind::Drag(MouseButton::Left), 52, 10),
+                key('q'),
+                mouse(MouseEventKind::ScrollUp, 0, 3),
+            ]))
+        );
     }
 
     /// Any other text is a sequence of keys: like in Vim, an unknown `<…>` is the keys of its

@@ -25,6 +25,6 @@ pub mod viewport;
 pub mod wrap;
 
 pub use app::Drawing;
-pub use app::SentKeys;
+pub use app::SentEvents;
 pub use app::Timing;
 pub use app::run;

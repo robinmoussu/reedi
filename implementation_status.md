@@ -524,7 +524,7 @@ version 0.0.13: performance measurement
     - from an inline script of an HTML file to a dedicated JavaScript file
     - from a doc comment to a test file, in Rust and in Python
 - [x] A hidden `--send-keys` option replays a sequence of keys written like in vim (`3jG<C-d>q`),
-  once the rows are displayed
+  and mouse events (`<LeftMouse:40,10>`), once the rows are displayed
 - [x] Benchmarks of the startup (loading, wrapping and drawing the first frame), of the loading of
   the revisions, of the rewrap (80 and 200 columns) and of the drawing of a frame (80×24 and
   200×50), on the generated repository, with their allocations count
