@@ -666,26 +666,30 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
         .enumerate()
         .collect();
     // The threads load the runs of consecutive commits in order, each taking the next one left, so
-    // that the blobs shared by consecutive commits are mostly read by the same thread, and the
-    // threads finish together.
-    let run_len = decorated
-        .len()
-        .div_ceil(threads_count())
-        .clamp(1, MAX_RUN_LEN);
-    let runs: Vec<Vec<_>> = decorated.chunks(run_len).map(<[_]>::to_vec).collect();
-    let runs = Arc::new(Mutex::new(runs.into_iter()));
+    // that the blobs shared by consecutive commits are mostly read by the same thread. A run is a
+    // share of the commits left, so that the threads finish together, but at least an equal share
+    // of all the commits (up to `MIN_RUN_LEN`).
+    let len = decorated.len();
+    let min_run_len = len.div_ceil(threads_count()).min(MIN_RUN_LEN);
+    let commits_left = Arc::new(Mutex::new(decorated.into_iter()));
     let sync_repository = repository.clone().into_sync();
     let (sender, receiver) = mpsc::channel();
     let threads = (0..threads_count())
         .map(|_| {
-            let runs = Arc::clone(&runs);
+            let commits_left = Arc::clone(&commits_left);
             let sync_repository = sync_repository.clone();
             let sender = sender.clone();
             thread::spawn(move || {
                 let next_run = || {
-                    runs.lock()
-                        .expect("no thread panics while holding the lock")
-                        .next()
+                    let mut commits_left = commits_left
+                        .lock()
+                        .expect("no thread panics while holding the lock");
+                    let run_len = commits_left
+                        .len()
+                        .div_ceil(RUN_SHARES_COUNT * threads_count())
+                        .clamp(min_run_len, MAX_RUN_LEN);
+                    let run: Vec<_> = commits_left.by_ref().take(run_len).collect();
+                    if run.is_empty() { None } else { Some(run) }
                 };
                 let mut repository = sync_repository.to_thread_local();
                 // The version of a file after a commit is the version before the next one: its
@@ -716,7 +720,7 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
         })
         .collect();
     Ok(RevisionStream {
-        len: decorated.len(),
+        len,
         receiver: Some(receiver),
         threads,
         pending: BTreeMap::new(),
@@ -724,9 +728,16 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
     })
 }
 
-/// The largest number of consecutive commits a thread loading the commits takes at once: fewer
-/// when the commits are too few to keep all the threads busy.
-const MAX_RUN_LEN: usize = 16;
+/// The largest number of consecutive commits a thread loading the commits takes at once.
+const MAX_RUN_LEN: usize = 128;
+
+/// The number of consecutive commits a thread loading the commits takes at once at least, unless
+/// the commits are too few to keep all the threads busy.
+const MIN_RUN_LEN: usize = 16;
+
+/// The number of runs per thread loading the commits that the commits left are split into, to know
+/// how many of them a thread takes at once.
+const RUN_SHARES_COUNT: usize = 2;
 
 /// The size of the cache of the objects of each thread loading the commits, in bytes.
 const OBJECT_CACHE_SIZE: usize = 64 * 1024 * 1024;
