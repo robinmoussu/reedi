@@ -28,7 +28,7 @@ pub static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// Width of the left half of the split rows on a screen `width` columns wide, split 50/50 (as at
 /// startup).
 pub fn fifty_fifty_left_width(width: u16) -> u16 {
-    SplitRatio::default().left_width(width, /* min_half_width */ 0)
+    SplitRatio::default().left_width(width)
 }
 
 /// 3 fake commits displayed on at least 6 rows each, for the tests displaying several commits

@@ -646,6 +646,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
 
  - [x] remove `${number}g`/`${number}G`: a number before `g`/`G` is ignored
 
+ - [x] each half of a split row is at least 20 columns wide, instead of the width the widest hunk
+   needs: a hunk needing more shows "This hunk cannot be displayed" while its half is narrower
+
  - [x] the rows of the revisions on and around the screen are built first, and the keys act at
    once; the other rows are built in the background, outward from the cursor, alternately above and
    below it (when opening, when rewrapping, and after `g`/`G`)

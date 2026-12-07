@@ -228,16 +228,6 @@ fn joins_emoji(c: char) -> bool {
     )
 }
 
-/// Whether `c` is displayed as is in any grapheme cluster (see [`clusters()`]): unlike the
-/// invisible characters, the whitespace other than spaces, and the characters that only join an
-/// emoji.
-pub fn is_shown_as_is(c: char) -> bool {
-    if c.is_ascii() {
-        return c == ' ' || c.is_ascii_graphic();
-    }
-    !joins_emoji(c) && shown(c, /* in_emoji */ false) == Shown::Kept
-}
-
 /// How `c` is displayed, if it is inside a grapheme cluster starting with an emoji (`in_emoji`).
 fn shown(c: char, in_emoji: bool) -> Shown {
     match c {

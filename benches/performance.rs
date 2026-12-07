@@ -171,13 +171,8 @@ fn load_revisions() -> Vec<Revision> {
 }
 
 /// Width of the left half of the split rows on a screen `width` columns wide, as at startup.
-fn left_width(revisions: &[Revision], width: u16) -> u16 {
-    let min_half_width = revisions
-        .iter()
-        .map(view::min_half_width)
-        .max()
-        .unwrap_or(0);
-    SplitRatio::default().left_width(width, min_half_width)
+fn left_width(width: u16) -> u16 {
+    SplitRatio::default().left_width(width)
 }
 
 /// The rows of `revisions`, with the pairs of `pairs_cache`.
@@ -229,7 +224,7 @@ fn draw(revisions: &[Revision], rows: &DisplayedRows, left_width: u16, screen: S
 fn startup(screen: Screen) {
     counted(Bench::Startup(screen), || {
         let revisions = load_revisions();
-        let left_width = left_width(&revisions, screen.width);
+        let left_width = left_width(screen.width);
         let rows = rows(
             &revisions,
             &PairsCache::new(&revisions),
@@ -249,7 +244,7 @@ fn displayed_revisions() -> Vec<Revision> {
 /// first wrap.
 #[divan::bench(args = WIDTHS, sample_count = 10, sample_size = 1)]
 fn rewrap(bencher: Bencher, width: u16) {
-    let left_width = left_width(&REVISIONS, width);
+    let left_width = left_width(width);
     let pairs_cache = PairsCache::new(&REVISIONS);
     rows(&REVISIONS, &pairs_cache, width, left_width);
     bencher.bench(|| {
@@ -261,7 +256,7 @@ fn rewrap(bencher: Bencher, width: u16) {
 
 #[divan::bench(args = SCREENS)]
 fn frame(bencher: Bencher, screen: Screen) {
-    let left_width = left_width(&REVISIONS, screen.width);
+    let left_width = left_width(screen.width);
     let rows = rows(
         &REVISIONS,
         &PairsCache::new(&REVISIONS),

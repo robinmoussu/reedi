@@ -8,8 +8,6 @@ use std::ops::Range;
 
 use icu_segmenter::LineSegmenter;
 use icu_segmenter::options::LineBreakOptions;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::invisible;
 use crate::invisible::Cluster;
@@ -301,38 +299,6 @@ fn text_row(
         columns_count: pieces.column,
         pieces: pieces.take(),
     }
-}
-
-/// Width of the narrowest text area in which `line` can be wrapped: the widest of its clusters (a
-/// tab fits in a single column), and at least 1.
-pub fn min_width(line: &str, final_cr: FinalCr) -> usize {
-    // Each ASCII character other than a tab is displayed on a single column (a control character
-    // by its control picture).
-    if line.is_ascii() {
-        return 1;
-    }
-    // Each cluster is displayed as is.
-    if line.chars().all(invisible::is_shown_as_is) {
-        return line
-            .graphemes(/* is_extended */ true)
-            .map(UnicodeWidthStr::width)
-            .fold(1, usize::max);
-    }
-    clusters_min_width(line, final_cr)
-}
-
-/// [`min_width()`] computed from the clusters of `line` as they are displayed.
-fn clusters_min_width(line: &str, final_cr: FinalCr) -> usize {
-    invisible::clusters(line, final_cr, HighlightedWhitespace::Trailing)
-        .iter()
-        .map(|cluster| {
-            if cluster.is_tab() {
-                1
-            } else {
-                cluster.width(0)
-            }
-        })
-        .fold(1, usize::max)
 }
 
 /// Display the line made of `segments` on rows of `width` columns, broken at `breaks`, with its
@@ -938,45 +904,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn min_width_is_the_width_of_the_widest_cluster() {
-        assert_eq!(min_width("ab日c", FinalCr::Shown), 2);
-    }
-
-    #[test]
-    fn min_width_of_a_line_without_invisible_character_is_the_one_of_its_displayed_clusters() {
-        // Wide, combined, emoji and flag clusters, and right-to-left text.
-        for line in [
-            "ab日c",
-            "e\u{301}tre",
-            "👩\u{200d}💻 ok",
-            "🇫🇷 fr",
-            "سلام دنیا",
-            "\u{2800}braille",
-        ] {
-            assert_eq!(
-                min_width(line, FinalCr::Shown),
-                clusters_min_width(line, FinalCr::Shown),
-                "{line}"
-            );
-        }
-    }
-
-    #[test]
-    fn min_width_of_a_tab_is_one_column() {
-        assert_eq!(min_width("\t", FinalCr::Shown), 1);
-    }
-
-    #[test]
-    fn min_width_of_an_empty_line_is_one_column() {
-        assert_eq!(min_width("", FinalCr::Shown), 1);
-    }
-
-    #[test]
-    fn min_width_of_ascii_text_is_one_column() {
-        let ascii: String = (0..=127_u8).map(char::from).collect();
-        assert_eq!(min_width(&ascii, FinalCr::Shown), 1);
     }
 }

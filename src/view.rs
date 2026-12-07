@@ -140,8 +140,9 @@ pub enum Content {
     },
 }
 
-/// The minimum width of each half of a split row.
-const MIN_HALF_WIDTH: u16 = 5;
+/// The minimum width of each half of a split row. A hunk needing more (its line number column, its
+/// frame and its widest grapheme cluster) cannot be displayed while its half is narrower.
+const MIN_HALF_WIDTH: u16 = 20;
 
 /// Number of columns of a half of a split row that display neither the line number nor the text:
 /// `│ `, ` │` followed by the modification marker, and the column of the `↵` marker.
@@ -170,17 +171,16 @@ impl SplitRatio {
     }
 
     /// Width of the left half of a split row `width` columns wide (rounded down, so the right half
-    /// gets the extra column of an odd width at 50/50), each half being at least `min_half_width`
-    /// (and `MIN_HALF_WIDTH`) columns wide. If the row is too narrow for that, it is split 50/50.
-    pub fn left_width(self, width: u16, min_half_width: u16) -> u16 {
-        let min_half_width = min_half_width.max(MIN_HALF_WIDTH);
-        if width < min_half_width.saturating_mul(2) {
+    /// gets the extra column of an odd width at 50/50), each half being at least `MIN_HALF_WIDTH`
+    /// columns wide. If the row is too narrow for that, it is split 50/50.
+    pub fn left_width(self, width: u16) -> u16 {
+        if width < MIN_HALF_WIDTH.saturating_mul(2) {
             return width / 2;
         }
         let left_width = u32::from(width) * u32::from(self.numerator) / u32::from(self.denominator);
         u16::try_from(left_width)
             .expect("the ratio is at most 1")
-            .clamp(min_half_width, width - min_half_width)
+            .clamp(MIN_HALF_WIDTH, width - MIN_HALF_WIDTH)
     }
 }
 
@@ -1032,27 +1032,6 @@ fn missing_newline_rows(
 /// is `number_width` wide.
 fn text_width(width: usize, number_width: usize) -> usize {
     width.saturating_sub(number_width + HALF_FRAME_WIDTH)
-}
-
-/// The narrowest half of a split row in which every hunk of `revision` can be displayed.
-pub fn min_half_width(revision: &Revision) -> u16 {
-    let min_width = displayed_files(revision)
-        .iter()
-        .flat_map(|file| {
-            let final_cr = final_cr(file);
-            file.hunks.iter().map(move |hunk| {
-                let text_width = hunk
-                    .lines
-                    .iter()
-                    .map(|line| wrap::min_width(&line.text, final_cr))
-                    .max()
-                    .unwrap_or(1);
-                line_number_width(hunk) + HALF_FRAME_WIDTH + text_width
-            })
-        })
-        .max()
-        .unwrap_or(0);
-    u16::try_from(min_width).unwrap_or(u16::MAX)
 }
 
 /// The files whose diff is displayed for `revision`.
@@ -6822,84 +6801,30 @@ mod tests {
     #[test]
     fn split_ratio_is_fifty_fifty_at_startup_with_the_right_half_bigger_if_odd() {
         let ratio = SplitRatio::default();
-        assert_eq!(
-            ratio.left_width(/* width */ 110, /* min_half_width */ 0),
-            55
-        );
-        assert_eq!(
-            ratio.left_width(/* width */ 111, /* min_half_width */ 0),
-            55
-        );
+        assert_eq!(ratio.left_width(/* width */ 110), 55);
+        assert_eq!(ratio.left_width(/* width */ 111), 55);
     }
 
     #[test]
     fn split_ratio_is_kept_when_the_width_changes() {
         let ratio = SplitRatio::new(/* left_width */ 30, /* width */ 100);
-        assert_eq!(
-            ratio.left_width(/* width */ 200, /* min_half_width */ 0),
-            60
-        );
+        assert_eq!(ratio.left_width(/* width */ 200), 60);
         // Rounded down.
-        assert_eq!(
-            ratio.left_width(/* width */ 155, /* min_half_width */ 0),
-            46
-        );
+        assert_eq!(ratio.left_width(/* width */ 155), 46);
     }
 
     #[test]
-    fn split_ratio_keeps_each_half_at_least_min_half_width_columns_wide() {
+    fn split_ratio_keeps_each_half_at_least_20_columns_wide() {
         let narrow_left = SplitRatio::new(/* left_width */ 10, /* width */ 100);
-        assert_eq!(
-            narrow_left.left_width(/* width */ 100, /* min_half_width */ 20),
-            20
-        );
+        assert_eq!(narrow_left.left_width(/* width */ 100), 20);
         let narrow_right = SplitRatio::new(/* left_width */ 90, /* width */ 100);
-        assert_eq!(
-            narrow_right.left_width(/* width */ 100, /* min_half_width */ 20),
-            80
-        );
-    }
-
-    #[test]
-    fn split_ratio_keeps_each_half_at_least_min_half_width_constant_columns_wide() {
-        let ratio = SplitRatio::new(/* left_width */ 0, /* width */ 100);
-        assert_eq!(
-            ratio.left_width(/* width */ 100, /* min_half_width */ 0),
-            MIN_HALF_WIDTH
-        );
+        assert_eq!(narrow_right.left_width(/* width */ 100), 80);
     }
 
     #[test]
     fn split_ratio_is_fifty_fifty_if_the_halves_cannot_be_wide_enough() {
         let ratio = SplitRatio::new(/* left_width */ 10, /* width */ 100);
-        assert_eq!(
-            ratio.left_width(/* width */ 39, /* min_half_width */ 20),
-            19
-        );
-    }
-
-    /// `fake::scrolloff_rename()`, whose single file has `hunk` as its only hunk.
-    fn commit_with_hunk(hunk: Hunk) -> Commit {
-        let mut commit = fake::scrolloff_rename();
-        file_at_mut(&mut commit, "src/config.rs").hunks = vec![hunk];
-        commit
-    }
-
-    #[test]
-    fn min_half_width_fits_the_line_number_column_and_the_widest_cluster() {
-        // `日` is 2 columns wide, and the line numbers are 1 column wide.
-        let commit = commit_with_hunk(hunk("日本", "a"));
-        assert_eq!(
-            min_half_width(&Revision::Commit(commit)),
-            1 + u16::try_from(HALF_FRAME_WIDTH).unwrap() + 2
-        );
-    }
-
-    #[test]
-    fn min_half_width_ignores_the_files_of_merge_commits() {
-        let mut commit = commit_with_hunk(hunk("日本", "a"));
-        commit.parent_ids = vec![ObjectId::null(gix::hash::Kind::Sha1); 2];
-        assert_eq!(min_half_width(&Revision::Commit(commit)), 0);
+        assert_eq!(ratio.left_width(/* width */ 39), 19);
     }
 
     /// A commit of `files`, for the tests of the sticky file name.
