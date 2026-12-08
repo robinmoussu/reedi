@@ -855,7 +855,7 @@ pub fn run(
                         displayed_pointer_shape = PointerShape::Default;
                     }
                     // The next frame draws the whole screen.
-                    Some((Action::ClearScreen, _)) => terminal.clear()?,
+                    Some((Action::ClearScreen, _)) => clear_screen(terminal)?,
                     Some((action, count)) => {
                         waiting = navigate_or_wait(
                             &mut displayed,
@@ -2371,7 +2371,14 @@ fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
     terminal::enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
     // The content of the alternate screen may have been modified while suspended.
-    terminal.clear()
+    clear_screen(terminal)
+}
+
+/// Clear the screen, so that the next frame draws all of it, without reading the position of the
+/// cursor, hidden anyway: a terminal that doesn't answer would make it fail.
+fn clear_screen(terminal: &mut DefaultTerminal) -> io::Result<()> {
+    let area = terminal.size()?.into();
+    terminal.resize(area)
 }
 
 #[cfg(test)]
