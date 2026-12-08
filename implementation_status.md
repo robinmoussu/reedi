@@ -656,6 +656,11 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] the events of `--send-keys` are sent from the start, instead of once the first screen is
    drawn
  - [x] the `open` scenario replays `jq` instead of `q`, so that a screen is drawn before quitting
+ - [x] `--timing` writes the time until the first user action is applied (its result displayed),
+   instead of the first usable screen; `just measure` replays each user action as the first one
+   (each new user action is added) and saves the longest of these times, on each terminal, as
+   `first_user_action_applied_ms`, with the 5 % threshold and the README's "1 second max to open"
+   as target
 
  - [x] the rows of the revisions on and around the screen are built first, and the keys act at
    once; the other rows are built in the background, outward from the cursor, alternately above and

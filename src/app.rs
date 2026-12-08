@@ -268,9 +268,8 @@ fn navigate(
 pub struct Timing {
     /// From the start of `reedi` until the first frame displaying rows is drawn.
     pub first_full_screen: Option<Duration>,
-    /// From the start of `reedi` until the first frame displaying rows wrapped for the screen is
-    /// drawn once all the revisions are loaded.
-    pub first_usable_screen: Option<Duration>,
+    /// From the start of `reedi` until the first frame drawn after the first user action is read.
+    pub first_user_action_applied: Option<Duration>,
     /// From the start of `reedi` until the first frame displaying the rows of all the revisions,
     /// wrapped for the screen, is drawn.
     pub first_complete_screen: Option<Duration>,
@@ -280,22 +279,23 @@ pub struct Timing {
     /// From the start of `reedi` until the displayed files of all the revisions whose grammar is
     /// built at startup are parsed.
     pub whole_content_parsed: Option<Duration>,
-    /// From reading each key until the next frame is drawn.
+    /// From reading each user action until the next frame is drawn.
     pub refreshes: Vec<Duration>,
 }
 
 impl Timing {
     /// The durations in milliseconds, as JSON: `{"first_full_screen_ms": …,
-    /// "first_usable_screen_ms": …, "first_complete_screen_ms": …, "first_colored_screen_ms": …,
-    /// "whole_content_parsed_ms": …, "refresh_ms": […]}` (`null` for what doesn't happen).
+    /// "first_user_action_applied_ms": …, "first_complete_screen_ms": …,
+    /// "first_colored_screen_ms": …, "whole_content_parsed_ms": …, "refresh_ms": […]}` (`null` for
+    /// what doesn't happen).
     pub fn to_json(&self) -> String {
         let milliseconds = |duration: &Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
         let first_full_screen = self
             .first_full_screen
             .as_ref()
             .map_or("null".to_string(), milliseconds);
-        let first_usable_screen = self
-            .first_usable_screen
+        let first_user_action_applied = self
+            .first_user_action_applied
             .as_ref()
             .map_or("null".to_string(), milliseconds);
         let first_complete_screen = self
@@ -318,7 +318,7 @@ impl Timing {
             .join(", ");
         format!(
             "{{\"first_full_screen_ms\": {first_full_screen}, \
-             \"first_usable_screen_ms\": {first_usable_screen}, \
+             \"first_user_action_applied_ms\": {first_user_action_applied}, \
              \"first_complete_screen_ms\": {first_complete_screen}, \
              \"first_colored_screen_ms\": {first_colored_screen}, \
              \"whole_content_parsed_ms\": {whole_content_parsed}, \"refresh_ms\": [{refreshes}]}}\n"
@@ -371,8 +371,8 @@ pub fn run(
     quit: impl FnOnce(Timing) -> Infallible,
 ) -> io::Result<Infallible> {
     let mut timing = Timing::default();
-    // When the first key whose refresh is not drawn yet was read.
-    let mut key_read = None;
+    // When the first user action whose refresh is not drawn yet was read.
+    let mut user_action_read = None;
     let mut error_modal = unknown_settings
         .map(|(path, unknown_settings)| ErrorModal::UnknownSettings { path, unknown_settings });
     let mut size = None;
@@ -728,11 +728,7 @@ pub fn run(
                     if timing.first_full_screen.is_none() && !rows.is_empty() {
                         timing.first_full_screen = Some(drawn - start);
                     }
-                    let usable = all_loaded && !rows.is_empty() && rewrapped.is_none();
-                    if timing.first_usable_screen.is_none() && usable {
-                        timing.first_usable_screen = Some(drawn - start);
-                    }
-                    let complete = usable && rows_complete;
+                    let complete = all_loaded && !rows.is_empty() && rows_complete;
                     if timing.first_complete_screen.is_none() && complete {
                         timing.first_complete_screen = Some(drawn - start);
                     }
@@ -751,7 +747,10 @@ pub fn run(
                     {
                         timing.first_colored_screen = Some(drawn - start);
                     }
-                    if let Some(read) = key_read.take() {
+                    if let Some(read) = user_action_read.take() {
+                        timing
+                            .first_user_action_applied
+                            .get_or_insert(drawn - start);
                         timing.refreshes.push(drawn - read);
                     }
                 }
@@ -780,8 +779,8 @@ pub fn run(
                         while let Some(event) =
                             read_event(&mut sent_events, parsing, Some(Duration::ZERO))?
                         {
-                            if let Event::Key(_) = event {
-                                key_read.get_or_insert_with(Instant::now);
+                            if is_user_action(&event) {
+                                user_action_read.get_or_insert_with(Instant::now);
                             }
                             if action(&event) == Some(Action::Quit) {
                                 return Ok(quit(timing));
@@ -813,8 +812,8 @@ pub fn run(
                     pending_events.push_front(event);
                     continue;
                 }
-                if let Event::Key(_) = event {
-                    key_read.get_or_insert_with(Instant::now);
+                if is_user_action(&event) {
+                    user_action_read.get_or_insert_with(Instant::now);
                 }
                 if let Some(modal) = &error_modal {
                     if let (Some(warning), Event::Key(key)) = (modal.warning(), &event)
@@ -2299,6 +2298,17 @@ impl Mouse {
     }
 }
 
+/// Whether `event` is a user action: a key press, or a mouse button or wheel event (not a move).
+fn is_user_action(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => key.is_press(),
+        Event::Mouse(mouse) => {
+            !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+        }
+        _ => false,
+    }
+}
+
 /// Close `error_modal` if `event` is a key press or a mouse click.
 fn close_on_key_press_or_click(event: &Event, error_modal: &mut Option<ErrorModal>) {
     let is_click =
@@ -2857,6 +2867,26 @@ mod tests {
         let mut pending_events = VecDeque::from(events.clone());
         assert!(!drop_movements_before_jump(&mut pending_events));
         assert_eq!(pending_events, events);
+    }
+
+    #[test]
+    fn user_actions_are_key_presses_and_mouse_button_and_wheel_events() {
+        let mouse = |kind| Event::Mouse(mouse_event(kind, /* column */ 0, /* row */ 0));
+        assert!(is_user_action(&key(KeyCode::Char('j'))));
+        assert!(is_user_action(&mouse(MouseEventKind::Down(
+            MouseButton::Left
+        ))));
+        assert!(is_user_action(&mouse(MouseEventKind::ScrollDown)));
+        assert!(!is_user_action(&mouse(MouseEventKind::Moved)));
+        assert!(!is_user_action(&mouse(MouseEventKind::Drag(
+            MouseButton::Left
+        ))));
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(!is_user_action(&Event::Key(release)));
     }
 
     #[test]
@@ -4602,7 +4632,7 @@ mod tests {
     fn timing_is_written_in_milliseconds() {
         let timing = Timing {
             first_full_screen: Some(Duration::from_micros(123_456)),
-            first_usable_screen: Some(Duration::from_micros(200_000)),
+            first_user_action_applied: Some(Duration::from_micros(200_000)),
             first_complete_screen: Some(Duration::from_micros(234_567)),
             first_colored_screen: Some(Duration::from_micros(300_000)),
             whole_content_parsed: Some(Duration::from_micros(345_678)),
@@ -4610,7 +4640,7 @@ mod tests {
         };
         assert_eq!(
             timing.to_json(),
-            "{\"first_full_screen_ms\": 123.456, \"first_usable_screen_ms\": 200.000, \
+            "{\"first_full_screen_ms\": 123.456, \"first_user_action_applied_ms\": 200.000, \
              \"first_complete_screen_ms\": 234.567, \"first_colored_screen_ms\": 300.000, \
              \"whole_content_parsed_ms\": 345.678, \"refresh_ms\": [1.500, 2.000]}\n"
         );
@@ -4620,7 +4650,7 @@ mod tests {
     fn timing_of_frames_not_drawn_is_null() {
         assert_eq!(
             Timing::default().to_json(),
-            "{\"first_full_screen_ms\": null, \"first_usable_screen_ms\": null, \
+            "{\"first_full_screen_ms\": null, \"first_user_action_applied_ms\": null, \
              \"first_complete_screen_ms\": null, \"first_colored_screen_ms\": null, \
              \"whole_content_parsed_ms\": null, \"refresh_ms\": []}\n"
         );

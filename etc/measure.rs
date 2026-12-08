@@ -53,11 +53,20 @@ const SCROLLED_HALF_SCREENS_COUNT: usize = 5;
 /// The option replaying keys once the whole content is parsed, which the revisions measured before
 /// it don't have: they replay the keys with `--send-keys` instead.
 const SEND_KEYS_AFTER_PARSE: &str = "--send-keys-after-parse";
+/// The keys replayed as the first user action: one per action (each new action is added).
+const FIRST_ACTION_KEYS: [&str; 18] = [
+    "j", "k", "<C-e>", "<C-y>", "d", "u", "<PageDown>", "<PageUp>", "g", "G", "H", "M", "L", "J",
+    "K", "f", "F", "<C-l>",
+];
+/// The mouse events replayed as the first user action.
+const FIRST_ACTION_MOUSE_EVENTS: [&str; 3] = ["ScrollWheelDown", "ScrollWheelUp", "LeftMouse"];
 
 /// What `reedi` does in a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     /// Open, move the cursor down, then quit, every key drawn: the screen is drawn before quitting.
+    /// Each of [`first_actions()`] is also replayed as the first user action, the longest time to
+    /// apply one being kept.
     Open,
     /// Move the cursor down the screen, scroll [`SCROLLED_HALF_SCREENS_COUNT`] half screens, then
     /// quit, once the whole content is parsed.
@@ -140,20 +149,44 @@ fn main() {
                     uncommitted.name(),
                     scenario.name()
                 );
-                let keys = keys(scenario, &repository, (width, height));
-                let runs = (0..RUNS_COUNT)
-                    .map(|_| {
-                        run(
-                            &binary,
-                            &repository,
-                            &config,
-                            (width, height),
-                            &keys,
-                            after_parse,
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                let runs_of = |keys: &(String, bool)| {
+                    (0..RUNS_COUNT)
+                        .map(|_| {
+                            run(
+                                &binary,
+                                &repository,
+                                &config,
+                                (width, height),
+                                keys,
+                                after_parse,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let runs = runs_of(&keys(scenario, &repository, (width, height)));
                 let mut measures = medians(&runs);
+                if scenario == Scenario::Open {
+                    let longest = first_actions(height)
+                        .into_iter()
+                        .filter_map(|action| {
+                            let runs = runs_of(&(format!("{action}q"), false));
+                            let applied =
+                                medians(&runs)["first_user_action_applied_ms"].as_f64()?;
+                            Some((action, applied))
+                        })
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b));
+                    if let Some((action, applied)) = &longest {
+                        eprintln!("longest first user action: {action} ({applied:.3} ms)");
+                    }
+                    measures["first_user_action_applied_ms"] =
+                        json!(longest.map(|(_, applied)| applied));
+                } else {
+                    // Its keys are replayed once the whole content is parsed.
+                    measures
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("first_user_action_applied_ms");
+                }
                 if scenario == Scenario::HalfPage {
                     measures["longest_refresh_ms"] = json!(longest_fastest_refresh(&runs));
                 }
@@ -376,6 +409,22 @@ fn supports(binary: &Path, option: &str) -> bool {
     help.contains(option)
 }
 
+/// The user actions replayed as the first one on a terminal `height` rows tall: the keys, then the
+/// mouse events on the first column of the middle row above the status bar, where no separator of
+/// split rows is.
+fn first_actions(height: u16) -> Vec<String> {
+    let middle_row = (height - 1) / 2;
+    FIRST_ACTION_KEYS
+        .iter()
+        .map(|key| key.to_string())
+        .chain(
+            FIRST_ACTION_MOUSE_EVENTS
+                .iter()
+                .map(|event| format!("<{event}:0,{middle_row}>")),
+        )
+        .collect()
+}
+
 /// The keys replayed in `scenario`, in `repository`, on a terminal of size `(width, height)`, and
 /// whether they wait for the whole content to be parsed.
 fn keys(scenario: Scenario, repository: &Path, (width, height): (u16, u16)) -> (String, bool) {
@@ -429,7 +478,7 @@ fn run(
     };
     let command = format!(
         "stty cols {width} rows {height}; perf stat -x, -e instructions:u,task-clock -o {} -- \
-         /usr/bin/time -f %M -o {} {} {send_keys} {keys} --draw-every-key --timing {}",
+         /usr/bin/time -f %M -o {} {} {send_keys} '{keys}' --draw-every-key --timing {}",
         stat.path().display(),
         memory.path().display(),
         binary.display(),
@@ -479,8 +528,8 @@ fn run(
             timing["first_full_screen_ms"].as_f64(),
         ),
         (
-            "first_usable_screen_ms",
-            timing["first_usable_screen_ms"].as_f64(),
+            "first_user_action_applied_ms",
+            timing["first_user_action_applied_ms"].as_f64(),
         ),
         (
             "first_complete_screen_ms",

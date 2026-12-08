@@ -50,16 +50,18 @@ working tree's generator (so that any revision runs on the same input): without 
 changes, and with both staged and unstaged changes. On each of them:
 
 - `reedi`, on 200×50 and 48×24 terminals, 5 runs of each scenario:
-  - `open`: opened, then `j` and `q`, so that a screen is drawn before quitting;
+  - `open`: opened, then `j` and `q`, so that a screen is drawn before quitting; also opened with
+    each user action (one key per action, a wheel turn down and up, a left click) then `q`;
   - `scroll`: `j` down the screen and 2.5 screens further, then `q`;
   - `half-page`: `d` until the last row is displayed, then `q`;
 
   the keys of `scroll` and `half-page` are replayed once the whole content is parsed
   (`--send-keys-after-parse`), every key drawn (`--draw-every-key`). Measures: instructions, CPU
-  time, wall time, peak memory (GNU `time`), times to the first full screen, to the first usable
-  screen (all the revisions loaded, the rows displayed wrapped), to the first complete screen
-  (the rows of all the revisions, wrapped), to the first colored screen (also with the
-  syntax colors of the displayed revisions) and until the whole content is parsed, and longest
+  time, wall time, peak memory (GNU `time`), times to the first full screen, to the first user
+  action applied (its result drawn; only in `open`: the longest median of the user actions, which
+  `just measure` prints), to the first complete screen (the rows of all the revisions, wrapped), to
+  the first colored screen (also with the syntax colors of the displayed revisions) and until the
+  whole content is parsed, and longest
   refresh (`--timing`), the median of the 5 runs, except the longest refresh of `half-page`: for
   each refresh, the fastest of the 5 runs, then the longest of these;
 - the benchmarks, reading the repository from `$REEDI_PERFORMANCE_REPOSITORY`: the time of their
@@ -79,10 +81,11 @@ that identity, so that a revision is measured once per repository, and `just com
 parts of the identities that differ.
 
 `just compare` warns when a measure degrades by more than its threshold (instructions: 1 %; CPU
-time, wall time, peak memory, the times to the first full, usable, complete and colored screens and
-until the whole content is parsed, the longest refresh, the fastest time of a benchmark and the time of the test
-suite: 5 %) or exceeds a target of the README (500 MB, 200 ms to open and quit, 1 s to the first
-usable screen, 200 ms to the first full screen, 500 ms to refresh), and then exits with an error.
+time, wall time, peak memory, the times to the first full screen, to the first user action applied,
+to the first complete and colored screens and until the whole content is parsed, the longest
+refresh, the fastest time of a benchmark and the time of the test suite: 5 %) or exceeds a target of
+the README (500 MB, 200 ms to open and quit, 1 s to the first user action applied, 200 ms to the
+first full screen, 500 ms to refresh), and then exits with an error.
 Since times vary between runs of the same binary, a time that degrades by more than its threshold
 only gets a note, without the error, if it degrades by at most 5 ms, or if the instructions of its
 scenario, benchmark or test suite degrade by at most 1 %. On a terminal, the lines of the warnings

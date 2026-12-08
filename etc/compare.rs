@@ -53,7 +53,7 @@ const THRESHOLDS: [(&str, f64, Kind); 12] = [
     ("wall_time_s", 0.05, Kind::Seconds),
     ("peak_memory_kb", 0.05, Kind::Stable),
     ("first_full_screen_ms", 0.05, Kind::Milliseconds),
-    ("first_usable_screen_ms", 0.05, Kind::Milliseconds),
+    ("first_user_action_applied_ms", 0.05, Kind::Milliseconds),
     ("first_complete_screen_ms", 0.05, Kind::Milliseconds),
     ("first_colored_screen_ms", 0.05, Kind::Milliseconds),
     ("whole_content_parsed_ms", 0.05, Kind::Milliseconds),
@@ -116,8 +116,8 @@ impl Remark {
     }
 }
 
-/// The scenario that opens `reedi` then quits right away, whose wall time is the time to open and
-/// quit.
+/// The scenario that opens `reedi`, applies a key then quits, whose wall time is the time to open
+/// and quit, and in which the first user actions are measured.
 const OPEN_SCENARIO: &str = "open";
 
 /// The targets of the README: the measure, the maximal value, and the scenarios it applies to.
@@ -125,7 +125,7 @@ const TARGETS: [(&str, f64, Scenarios); 5] = [
     ("peak_memory_kb", 500.0 * 1024.0, Scenarios::All),
     ("wall_time_s", 0.2, Scenarios::Open),
     // The time to open.
-    ("first_usable_screen_ms", 1000.0, Scenarios::All),
+    ("first_user_action_applied_ms", 1000.0, Scenarios::Open),
     ("first_full_screen_ms", 200.0, Scenarios::All),
     ("longest_refresh_ms", 500.0, Scenarios::All),
 ];
@@ -782,8 +782,8 @@ mod tests {
     fn time_to_open_warns_above_1_second() {
         assert!(
             remarks(
-                TEST_GROUP,
-                "first_usable_screen_ms",
+                "200x50 open",
+                "first_user_action_applied_ms",
                 None,
                 Some(900.0),
                 None
@@ -792,8 +792,8 @@ mod tests {
         );
         assert_eq!(
             remarks(
-                TEST_GROUP,
-                "first_usable_screen_ms",
+                "200x50 open",
+                "first_user_action_applied_ms",
                 None,
                 Some(1100.0),
                 None
