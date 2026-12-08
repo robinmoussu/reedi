@@ -3,6 +3,8 @@
 
 //! The languages, and the syntax colors of a text.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -396,19 +398,48 @@ pub struct ParsedText {
     syntax: tree_house::Syntax,
 }
 
-/// Parses `text` as `language`, whose grammar must be built.
+/// Parses `text` as `language`, whose grammar must be built. Adds to `missing_grammars` the
+/// grammars the parse needs that can't be loaded: the one of `language`, or those of the languages
+/// injected in `text`, which are then not parsed.
 pub fn parse(
     text: &str,
     language: Language,
     loader: &Loader,
+    missing_grammars: &mut BTreeSet<String>,
 ) -> Result<ParsedText, HighlightError> {
+    let loader = RecordingLoader {
+        loader,
+        missing_grammars: RefCell::new(missing_grammars),
+    };
     if loader.get_config(language).is_none() {
         return Err(HighlightError::NoGrammar);
     }
     let rope = Rope::from_str(text);
-    let syntax = tree_house::Syntax::new(rope.slice(..), language, PARSE_TIMEOUT, loader)
+    let syntax = tree_house::Syntax::new(rope.slice(..), language, PARSE_TIMEOUT, &loader)
         .map_err(|error| HighlightError::Parse(error.to_string()))?;
     Ok(ParsedText { syntax })
+}
+
+/// A loader adding to `missing_grammars` the grammars of the languages asked for that can't be
+/// loaded.
+struct RecordingLoader<'a> {
+    loader: &'a Loader,
+    missing_grammars: RefCell<&'a mut BTreeSet<String>>,
+}
+
+impl LanguageLoader for RecordingLoader<'_> {
+    fn language_for_marker(&self, marker: InjectionLanguageMarker) -> Option<Language> {
+        self.loader.language_for_marker(marker)
+    }
+
+    fn get_config(&self, lang: Language) -> Option<&SyntaxConfig> {
+        let config = self.loader.get_config(lang);
+        if config.is_none() {
+            let grammar = self.loader.language(lang).grammar_name().to_string();
+            self.missing_grammars.borrow_mut().insert(grammar);
+        }
+        config
+    }
 }
 
 impl ParsedText {
@@ -555,12 +586,9 @@ mod tests {
         let mut loader = Loader::new(runtime, theme.scopes().to_vec()).unwrap();
         loader.set_grammar("rust", rust_grammar());
         let language = loader.language_for_name("rust").unwrap();
-        parse(text, language, &loader).unwrap().foreground_spans(
-            text,
-            0..text.len(),
-            &loader,
-            theme,
-        )
+        parse(text, language, &loader, &mut BTreeSet::new())
+            .unwrap()
+            .foreground_spans(text, 0..text.len(), &loader, theme)
     }
 
     #[test]
@@ -572,12 +600,30 @@ mod tests {
         loader.set_grammar("rust", rust_grammar());
         let language = loader.language_for_name("rust").unwrap();
         let text = "/// doc\nfn f() { g(\"// text\"); } // end\n";
-        let parsed = parse(text, language, &loader).unwrap();
+        let parsed = parse(text, language, &loader, &mut BTreeSet::new()).unwrap();
         let context_of = |part: &str| parsed.context_at(text.find(part).unwrap());
         assert_eq!(context_of("/// doc"), Context::Comment);
         assert_eq!(context_of("// text"), Context::String);
         assert_eq!(context_of("// end"), Context::Comment);
         assert_eq!(context_of("fn"), Context::Code);
+    }
+
+    #[test]
+    fn parse_adds_the_grammars_that_cant_be_loaded() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = runtime_in(directory.path());
+        runtime.write_built_in_files().unwrap();
+        let mut loader = Loader::new(runtime, Vec::new()).unwrap();
+        loader.set_grammar("rust", rust_grammar());
+        let python = loader.language_for_name("python").unwrap();
+        let mut missing_grammars = BTreeSet::new();
+        assert!(parse("import a\n", python, &loader, &mut missing_grammars).is_err());
+        assert_eq!(missing_grammars, BTreeSet::from(["python".to_string()]));
+        // A comment is injected with its own language.
+        let rust = loader.language_for_name("rust").unwrap();
+        let mut missing_grammars = BTreeSet::new();
+        parse("fn f() {} // end\n", rust, &loader, &mut missing_grammars).unwrap();
+        assert_eq!(missing_grammars, BTreeSet::from(["comment".to_string()]));
     }
 
     #[test]
@@ -620,7 +666,7 @@ mod tests {
         let language = loader.language_for_name("rust").unwrap();
         // A comment from byte 0 to 9, then a keyword from 11 to 13.
         let text = "/* a\nb */\n\nfn c() {}\n";
-        let parsed = parse(text, language, &loader).unwrap();
+        let parsed = parse(text, language, &loader, &mut BTreeSet::new()).unwrap();
         assert_eq!(
             parsed.foreground_spans(text, 5..15, &loader, &theme),
             [
@@ -639,7 +685,7 @@ mod tests {
         let loader = Loader::new(runtime, theme.scopes().to_vec()).unwrap();
         let language = loader.language_for_name("rust").unwrap();
         assert!(matches!(
-            parse(RUST_LINE, language, &loader),
+            parse(RUST_LINE, language, &loader, &mut BTreeSet::new()),
             Err(HighlightError::NoGrammar)
         ));
     }

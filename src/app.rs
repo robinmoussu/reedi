@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::io;
 use std::iter;
 use std::iter::Peekable;
+use std::mem;
 use std::ops::Range;
 use std::panic;
 use std::path::PathBuf;
@@ -1183,7 +1184,8 @@ struct ColorQueue {
 
 /// The work of a [`ColorJob`] not started yet.
 struct ColorTasks {
-    /// By revision whose displayed files are not all started, the index of the next one.
+    /// By revision whose displayed files are not all started, the index of the next one whose
+    /// syntax is to be computed.
     next_file_indexes: BTreeMap<usize, usize>,
     /// By revision, the syntax of its displayed files computed so far, until they all are.
     files_syntax: Vec<Vec<Option<FileSyntax>>>,
@@ -1202,6 +1204,14 @@ struct ColorTasks {
     /// The only revisions whose colors are computed, if they are restricted (see
     /// [`ColorJob::restrict_to()`]).
     restriction: Option<Range<usize>>,
+}
+
+/// The syntax computed by a cancelled [`ColorJob`].
+struct ComputedSyntax {
+    /// See [`ColorTasks::files_syntax`].
+    files_syntax: Vec<Vec<Option<FileSyntax>>>,
+    /// See [`ColorTasks::waiting`].
+    waiting: BTreeMap<usize, (IgnoredLens, BTreeSet<String>)>,
 }
 
 /// A task of the threads of a [`ColorJob`].
@@ -1271,9 +1281,14 @@ impl ColorTasks {
             .get_mut(&revision_index)
             .expect("the revision has files not started");
         let file_index = *next_file_index;
-        *next_file_index += 1;
-        if *next_file_index == self.files_syntax[revision_index].len() {
-            self.next_file_indexes.remove(&revision_index);
+        let revision_files_syntax = &self.files_syntax[revision_index];
+        match (file_index + 1..revision_files_syntax.len())
+            .find(|&index| revision_files_syntax[index].is_none())
+        {
+            Some(index) => *next_file_index = index,
+            None => {
+                self.next_file_indexes.remove(&revision_index);
+            }
         }
         Some(ColorTask::File { revision_index, file_index })
     }
@@ -1285,31 +1300,90 @@ impl ColorJob {
     /// [`Self::set_focus()`]) first, setting it in `syntax` (made for these revisions), and
     /// building the rows requested with [`Self::request_rows()`]. The moved lines of a revision
     /// with a file of a language whose grammar is among `pending_grammars` wait for it (see
-    /// [`Self::settle()`]).
+    /// [`Self::settle()`]). The syntax computed by the previous job, if any (`previous`, with the
+    /// grammars built since), is kept, but that of the files whose missing grammars include one
+    /// of these grammars.
     fn spawn<'scope, 'env>(
         scope: &'scope Scope<'scope, 'env>,
         inputs: RowsInputs<'env>,
         highlighting: Arc<Highlighting>,
         syntax: &'env RevisionsSyntax,
         pending_grammars: BTreeSet<String>,
+        previous: Option<(ComputedSyntax, &BTreeSet<String>)>,
     ) -> Self {
         let revisions = inputs.revisions;
+        let no_grammars = BTreeSet::new();
+        let (mut previous_files_syntax, mut previous_waiting, built_grammars) = match previous {
+            Some((computed, built_grammars)) => {
+                (computed.files_syntax, computed.waiting, built_grammars)
+            }
+            None => (Vec::new(), BTreeMap::new(), &no_grammars),
+        };
+        let mut waiting = BTreeMap::new();
         let files_syntax: Vec<Vec<Option<FileSyntax>>> = revisions
             .iter()
-            .map(|revision| {
-                iter::repeat_with(|| None)
-                    .take(view::displayed_files(revision).len())
+            .enumerate()
+            .map(|(revision_index, revision)| {
+                let files_count = view::displayed_files(revision).len();
+                let started = previous_files_syntax
+                    .get_mut(revision_index)
+                    .map(mem::take)
+                    .unwrap_or_default();
+                let unparsed = || iter::repeat_with(|| None).take(files_count).collect();
+                let kept: Vec<Option<FileSyntax>> = if !started.is_empty() {
+                    started
+                } else if let Some(revision_syntax) = syntax.get(revision_index) {
+                    let is_parsed_again = revision_syntax
+                        .missing_grammars
+                        .iter()
+                        .any(|missing_grammars| !missing_grammars.is_disjoint(built_grammars));
+                    if !is_parsed_again {
+                        // Its syntax is kept whole, its moved lines still waiting if they were.
+                        waiting.extend(previous_waiting.remove_entry(&revision_index));
+                        return Vec::new();
+                    }
+                    let ignored_lens = revision_syntax.ignored_lens.as_deref().or_else(|| {
+                        previous_waiting
+                            .get(&revision_index)
+                            .map(|(ignored_lens, _)| ignored_lens)
+                    });
+                    match ignored_lens {
+                        Some(ignored_lens) => revision_syntax
+                            .colors
+                            .iter()
+                            .zip(ignored_lens)
+                            .zip(&revision_syntax.missing_grammars)
+                            .map(|((colors, ignored_lens), missing_grammars)| {
+                                Some(FileSyntax {
+                                    colors: colors.clone(),
+                                    ignored_lens: ignored_lens.clone(),
+                                    missing_grammars: missing_grammars.clone(),
+                                })
+                            })
+                            .collect(),
+                        None => unparsed(),
+                    }
+                } else {
+                    unparsed()
+                };
+                kept.into_iter()
+                    .map(|file_syntax| {
+                        file_syntax.filter(|file_syntax| {
+                            file_syntax.missing_grammars.is_disjoint(built_grammars)
+                        })
+                    })
                     .collect()
             })
             .collect();
         // The syntax of the revisions without displayed files is known at once.
-        for (revision_index, revision_files_syntax) in files_syntax.iter().enumerate() {
-            if revision_files_syntax.is_empty() {
+        for (revision_index, revision) in revisions.iter().enumerate() {
+            if view::displayed_files(revision).is_empty() && syntax.get(revision_index).is_none() {
                 syntax.set(
                     revision_index,
                     Arc::new(RevisionSyntax {
                         colors: Vec::new(),
                         ignored_lens: Some(Arc::default()),
+                        missing_grammars: Vec::new(),
                     }),
                 );
             }
@@ -1317,16 +1391,22 @@ impl ColorJob {
         let next_file_indexes = files_syntax
             .iter()
             .enumerate()
-            .filter(|(_, revision_files_syntax)| !revision_files_syntax.is_empty())
-            .map(|(revision_index, _)| (revision_index, 0))
+            .filter_map(|(revision_index, revision_files_syntax)| {
+                let file_index = revision_files_syntax.iter().position(Option::is_none)?;
+                Some((revision_index, file_index))
+            })
             .collect();
-        let remaining_files_count = files_syntax.iter().map(Vec::len).sum();
+        let remaining_files_count = files_syntax
+            .iter()
+            .flatten()
+            .filter(|file_syntax| file_syntax.is_none())
+            .count();
         let queue = Arc::new(ColorQueue {
             tasks: Mutex::new(ColorTasks {
                 next_file_indexes,
                 files_syntax,
-                pending_grammars,
-                waiting: BTreeMap::new(),
+                pending_grammars: pending_grammars.clone(),
+                waiting,
                 remaining_files_count,
                 rows_requests: VecDeque::new(),
                 widths: None,
@@ -1351,17 +1431,26 @@ impl ColorJob {
                             let files = view::displayed_files(&revisions[revision_index]);
                             let file_syntax = highlighting.hunk_syntax(&files[file_index]);
                             let mut tasks = queue.lock_tasks();
+                            // The syntax computed is taken once the job is cancelled.
+                            if queue.cancellation.load(Ordering::Relaxed) {
+                                break;
+                            }
                             let revision_files_syntax = &mut tasks.files_syntax[revision_index];
                             revision_files_syntax[file_index] = Some(file_syntax);
                             if revision_files_syntax.iter().all(Option::is_some) {
-                                let (colors, ignored_lens): (Vec<_>, IgnoredLens) =
-                                    revision_files_syntax
-                                        .drain(..)
-                                        .flatten()
-                                        .map(|file_syntax| {
-                                            (file_syntax.colors, file_syntax.ignored_lens)
-                                        })
-                                        .unzip();
+                                let ((colors, missing_grammars), ignored_lens): (
+                                    (Vec<_>, Vec<_>),
+                                    IgnoredLens,
+                                ) = revision_files_syntax
+                                    .drain(..)
+                                    .flatten()
+                                    .map(|file_syntax| {
+                                        (
+                                            (file_syntax.colors, file_syntax.missing_grammars),
+                                            file_syntax.ignored_lens,
+                                        )
+                                    })
+                                    .unzip();
                                 let grammars: BTreeSet<_> = files
                                     .iter()
                                     .flat_map(|file| highlighting.grammars(file))
@@ -1377,7 +1466,11 @@ impl ColorJob {
                                 };
                                 syntax.set(
                                     revision_index,
-                                    Arc::new(RevisionSyntax { colors, ignored_lens }),
+                                    Arc::new(RevisionSyntax {
+                                        colors,
+                                        ignored_lens,
+                                        missing_grammars,
+                                    }),
                                 );
                             }
                             tasks.remaining_files_count -= 1;
@@ -1399,7 +1492,21 @@ impl ColorJob {
                 }
             });
         }
-        Self { queue, events }
+        let job = Self { queue, events };
+        // The moved lines of the revisions whose syntax is kept may no longer wait.
+        job.settle(&pending_grammars, syntax);
+        job
+    }
+
+    /// Cancel the job, and take the syntax it computed.
+    fn cancel(&self) -> ComputedSyntax {
+        self.queue.cancellation.store(true, Ordering::Relaxed);
+        let mut tasks = self.queue.lock_tasks();
+        self.queue.changed.notify_all();
+        ComputedSyntax {
+            files_syntax: mem::take(&mut tasks.files_syntax),
+            waiting: mem::take(&mut tasks.waiting),
+        }
     }
 
     /// Build the rows of the revision `revision_index` with its syntax colors, before computing
@@ -1442,15 +1549,21 @@ impl ColorJob {
     fn settle(&self, pending_grammars: &BTreeSet<String>, syntax: &RevisionsSyntax) {
         let settled = self.queue.lock_tasks().settle(pending_grammars);
         for (revision_index, ignored_lens) in settled {
-            let colors = syntax
+            let (colors, missing_grammars) = syntax
                 .get(revision_index)
-                .map(|revision_syntax| revision_syntax.colors.clone())
+                .map(|revision_syntax| {
+                    (
+                        revision_syntax.colors.clone(),
+                        revision_syntax.missing_grammars.clone(),
+                    )
+                })
                 .unwrap_or_default();
             syntax.set(
                 revision_index,
                 Arc::new(RevisionSyntax {
                     colors,
                     ignored_lens: Some(Arc::new(ignored_lens)),
+                    missing_grammars,
                 }),
             );
         }
@@ -1491,8 +1604,9 @@ impl Drop for ColorJob {
     }
 }
 
-/// Computes the syntax of the displayed files of the revisions in the background, again each time
-/// grammars are built in the background (with `build-grammars`), and the rows requested with it.
+/// Computes the syntax of the displayed files of the revisions in the background, again for those
+/// whose parse needed grammars once they are built in the background (with `build-grammars`), and
+/// the rows requested with it.
 struct Colorizer<'scope, 'env> {
     scope: &'scope Scope<'scope, 'env>,
     inputs: RowsInputs<'env>,
@@ -1546,6 +1660,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
             Arc::new(highlighting),
             syntax,
             pending_grammars.clone(),
+            /* previous */ None,
         );
         Self {
             scope,
@@ -1589,7 +1704,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
     /// soon as it is found, and once all the grammars are built, the failures, which are
     /// remembered in `state` (and its file), unless the warning is silenced in `state`.
     ///
-    /// The syntax is computed again when grammars are built.
+    /// The syntax of the files whose parse needed grammars just built is computed again.
     fn poll(&mut self, state: &mut State) -> (Vec<BuiltRows>, Vec<ErrorModal>) {
         let mut built_rows = Vec::new();
         for event in drain(&self.job.events).messages {
@@ -1602,7 +1717,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
             return (built_rows, Vec::new());
         };
         let events = drain(builds);
-        let mut built = false;
+        let mut built_grammars = BTreeSet::new();
         let mut finished = events.disconnected;
         let mut warnings = Vec::new();
         let pending_grammars_count = self.pending_grammars.len();
@@ -1610,7 +1725,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
             match event {
                 BuildEvent::Built { grammar_id } => {
                     self.pending_grammars.remove(&grammar_id);
-                    built = true;
+                    built_grammars.insert(grammar_id);
                 }
                 BuildEvent::MissingCompiler(error) => {
                     self.pending_grammars.clear();
@@ -1634,19 +1749,20 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         if events.disconnected {
             self.pending_grammars.clear();
         }
-        let new_highlighting = if built {
+        let new_highlighting = if !built_grammars.is_empty() {
             Highlighting::new(self.settings.runtime.clone(), self.settings.theme.clone())
         } else {
             None
         };
         if let Some(highlighting) = new_highlighting {
-            // Replaces (and cancels) the running job.
+            let computed = self.job.cancel();
             self.job = ColorJob::spawn(
                 self.scope,
                 self.inputs,
                 Arc::new(highlighting),
                 self.syntax,
                 self.pending_grammars.clone(),
+                Some((computed, &built_grammars)),
             );
         } else if self.pending_grammars.len() != pending_grammars_count {
             self.job.settle(&self.pending_grammars, self.syntax);
@@ -4581,6 +4697,87 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Wait until `job` has computed the syntax of all the displayed files.
+    fn wait_for_whole_content_parsed(job: &ColorJob) {
+        while !matches!(job.events.recv().unwrap(), ColorEvent::WholeContentParsed) {}
+    }
+
+    #[test]
+    fn syntax_computed_again_after_a_build_is_the_syntax_computed_with_the_built_grammar() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = Arc::new(syntax::tests::rust_highlighting(directory.path()));
+        let [mut commit, ..] = short_commits();
+        // The Rust grammar is just built, the Python one isn't, the last language is unknown.
+        commit.files = vec![
+            syntax::tests::file("src/lib.rs", None, Some("fn a() {} // b\n")),
+            syntax::tests::file("scripts/c.py", None, Some("import d\n")),
+            syntax::tests::file("data/palette.xyz", None, Some("e\n")),
+        ];
+        let built_grammars = BTreeSet::from(["rust".to_string()]);
+        // The syntax computed before the build: the Rust file isn't parsed.
+        let mut files_syntax: Vec<_> = commit
+            .files
+            .iter()
+            .map(|file| highlighting.hunk_syntax(file))
+            .collect();
+        files_syntax[0] = FileSyntax {
+            missing_grammars: built_grammars.clone(),
+            ..FileSyntax::default()
+        };
+        let revisions = Revisions::from(revisions_of(&[commit]));
+        let syntax_after_build = RevisionsSyntax::new(revisions.len());
+        let ((colors, missing_grammars), ignored_lens) = files_syntax
+            .into_iter()
+            .map(|file_syntax| {
+                (
+                    (file_syntax.colors, file_syntax.missing_grammars),
+                    file_syntax.ignored_lens,
+                )
+            })
+            .unzip();
+        syntax_after_build.set(
+            0,
+            Arc::new(RevisionSyntax {
+                colors,
+                ignored_lens: Some(Arc::new(ignored_lens)),
+                missing_grammars,
+            }),
+        );
+        let syntax_with_grammar = RevisionsSyntax::new(revisions.len());
+        with_loaded_inputs(&revisions, |inputs| {
+            thread::scope(|scope| {
+                let computed = ComputedSyntax {
+                    files_syntax: vec![Vec::new()],
+                    waiting: BTreeMap::new(),
+                };
+                let job = ColorJob::spawn(
+                    scope,
+                    inputs,
+                    Arc::clone(&highlighting),
+                    &syntax_after_build,
+                    /* pending_grammars */ BTreeSet::new(),
+                    Some((computed, &built_grammars)),
+                );
+                wait_for_whole_content_parsed(&job);
+                let job = ColorJob::spawn(
+                    scope,
+                    inputs,
+                    highlighting,
+                    &syntax_with_grammar,
+                    /* pending_grammars */ BTreeSet::new(),
+                    /* previous */ None,
+                );
+                wait_for_whole_content_parsed(&job);
+            });
+        });
+        let after_build = syntax_after_build.get(0).unwrap();
+        let with_grammar = syntax_with_grammar.get(0).unwrap();
+        assert!(!with_grammar.colors[0].is_empty());
+        assert_eq!(after_build.colors, with_grammar.colors);
+        assert_eq!(after_build.ignored_lens, with_grammar.ignored_lens);
+        assert_eq!(after_build.missing_grammars, with_grammar.missing_grammars);
     }
 
     #[test]

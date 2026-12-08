@@ -188,7 +188,7 @@ pub enum Version {
 }
 
 /// The syntax colors of the versions of a file. A version without colors has no lines.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FileColors {
     pub before: LinesColors,
     pub after: LinesColors,
@@ -274,19 +274,19 @@ impl Highlighting {
 
     /// Parse the versions of `file`.
     fn parse(&self, file: &FileDiff) -> ParsedFile {
-        let version = |path: &[u8], text: &Option<String>| {
+        let mut missing_grammars = BTreeSet::new();
+        let mut version = |path: &[u8], text: &Option<String>| {
             let text = text.as_deref()?;
             let language = self.language(path, text)?;
-            let parsed = syntax::parse(text, language, &self.loader).ok()?;
+            let parsed = syntax::parse(text, language, &self.loader, &mut missing_grammars).ok()?;
             let line_starts = iter::once(0)
                 .chain(text.match_indices('\n').map(|(index, _)| index + 1))
                 .collect();
             Some(ParsedVersion { parsed, line_starts })
         };
-        ParsedFile {
-            before: version(before_path(file), &file.texts.before),
-            after: version(&file.path, &file.texts.after),
-        }
+        let before = version(before_path(file), &file.texts.before);
+        let after = version(&file.path, &file.texts.after);
+        ParsedFile { before, after, missing_grammars }
     }
 
     /// The syntax of the lines of the hunks of `file`, whose versions are parsed whole: the other
@@ -350,6 +350,7 @@ impl Highlighting {
                 after: colors(Version::After),
             },
             ignored_lens,
+            missing_grammars: parsed.missing_grammars,
         }
     }
 
@@ -425,6 +426,9 @@ struct ParsedVersion {
 struct ParsedFile {
     before: Option<ParsedVersion>,
     after: Option<ParsedVersion>,
+    /// The grammars the parse of the versions needed that can't be loaded (see
+    /// [`syntax::parse()`]).
+    missing_grammars: BTreeSet<String>,
 }
 
 /// The path of `file` before the commit.
@@ -476,6 +480,9 @@ pub struct FileSyntax {
     /// punctuation starting a comment line, or a doctest prefix starting a line of a string, with
     /// the indentation before it (0 for the other lines, and those of a version not parsed).
     pub ignored_lens: Vec<Vec<usize>>,
+    /// The grammars the parse of the versions needed that can't be loaded: the syntax is computed
+    /// again for them once they are built.
+    pub missing_grammars: BTreeSet<String>,
 }
 
 /// By displayed file, hunk and line of a revision, the length of the start of the line that the
@@ -490,6 +497,8 @@ pub struct RevisionSyntax {
     /// The ignored starts of the lines, once each displayed file is parsed or known to have no
     /// grammar.
     pub ignored_lens: Option<Arc<IgnoredLens>>,
+    /// By displayed file, see [`FileSyntax::missing_grammars`].
+    pub missing_grammars: Vec<BTreeSet<String>>,
 }
 
 /// The syntax of the displayed files of each revision.
@@ -718,7 +727,7 @@ pub fn build_grammars(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use reedi_highlight::test_support::runtime_in;
     use reedi_highlight::test_support::rust_grammar;
     use reediif::model::Hunk;
@@ -874,7 +883,7 @@ mod tests {
 
     /// A highlighting with a runtime in `directory`, the Rust grammar of the tests, and a theme
     /// coloring only the keywords (red) and the comments (gray).
-    fn rust_highlighting(directory: &Path) -> Highlighting {
+    pub(crate) fn rust_highlighting(directory: &Path) -> Highlighting {
         let runtime = runtime_in(directory);
         runtime.write_built_in_files().unwrap();
         let themes = directory.join("themes");
@@ -894,7 +903,7 @@ mod tests {
 
     /// The file at `path`, whose versions are `before` and `after`, in a single hunk of all their
     /// lines.
-    fn file(path: &str, before: Option<&str>, after: Option<&str>) -> FileDiff {
+    pub(crate) fn file(path: &str, before: Option<&str>, after: Option<&str>) -> FileDiff {
         let lines_count = [before, after]
             .into_iter()
             .flatten()

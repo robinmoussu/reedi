@@ -7481,6 +7481,7 @@ mod tests {
             Arc::new(RevisionSyntax {
                 colors: files_colors,
                 ignored_lens: Some(Arc::default()),
+                ..RevisionSyntax::default()
             }),
         );
         syntax
@@ -7691,6 +7692,7 @@ mod tests {
                         after: vec![first_word_colored(Color::Yellow); 2],
                     }],
                     ignored_lens: Some(Arc::default()),
+                    ..RevisionSyntax::default()
                 }),
             );
             let mut rows = all_rows(None);
@@ -7969,6 +7971,7 @@ mod tests {
             Arc::new(RevisionSyntax {
                 colors: vec![FileColors::default(); commit.files.len()],
                 ignored_lens: Some(Arc::new(doc_ignored_lens(&commit.files))),
+                ..RevisionSyntax::default()
             }),
         );
         moved_lines_rows_with(&commit, paths, &syntax)
