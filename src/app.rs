@@ -344,11 +344,11 @@ pub enum Drawing {
 /// nearest to the cursor, alternately below and above it. The first screen is drawn as soon as the
 /// rows of the revisions loaded fill it. A movement first builds the rows it goes over or
 /// displays (`g` and `G` build those of the first and last revisions), waiting for their revisions
-/// to be loaded, and the events following it wait for it. Unless every key is drawn, the result
-/// is the same as if each event were applied once all the revisions are loaded: quitting quits at
-/// once, and `g` and `G` cancel the movements waiting before them. Once the first screen is drawn
-/// and all the revisions are loaded, the rows of the other revisions are built in the background,
-/// in the same order.
+/// to be loaded, and the events following it wait for it. A mouse event waits for the rows of the
+/// screen, whose cells it happens on. Unless every key is drawn, the result is the same as if each
+/// event were applied once all the revisions are loaded: quitting quits at once, and `g` and `G`
+/// cancel the movements waiting before them. Once the first screen is drawn and all the revisions
+/// are loaded, the rows of the other revisions are built in the background, in the same order.
 ///
 /// Like `less`, the alternate screen is used, and the screen is redrawn when its size changes.
 /// The rows are rewrapped in the background in the same order, the previous ones being displayed
@@ -802,15 +802,20 @@ pub fn run(
                 let event = match pending_events.pop_front() {
                     Some(event) => event,
                     None => match read_event(&mut sent_events, parsing, poll_interval)? {
-                        Some(event) => {
-                            if let Event::Key(_) = event {
-                                key_read.get_or_insert_with(Instant::now);
-                            }
-                            event
-                        }
+                        Some(event) => event,
                         None => continue,
                     },
                 };
+                // A mouse event happens on a cell of the screen: it waits for its rows.
+                if let Event::Mouse(_) = event
+                    && !is_screen_built
+                {
+                    pending_events.push_front(event);
+                    continue;
+                }
+                if let Event::Key(_) = event {
+                    key_read.get_or_insert_with(Instant::now);
+                }
                 if let Some(modal) = &error_modal {
                     if let (Some(warning), Event::Key(key)) = (modal.warning(), &event)
                         && key.is_press()
