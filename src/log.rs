@@ -2,21 +2,26 @@
 //! directory is dirty, otherwise the commits `git log $base..HEAD -p --reverse` displays, where
 //! `$base` is described by [`Base`].
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::mem;
 use std::panic;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::TryRecvError;
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use gix::ObjectId;
 use gix::attrs::StateRef;
@@ -59,6 +64,8 @@ use crate::model::Decoration;
 use crate::model::Index;
 use crate::model::NextCommit;
 use crate::model::Revision;
+use crate::model::Revisions;
+use crate::model::Side;
 use crate::model::WorkingDirectory;
 use crate::settings::CONTEXT;
 
@@ -203,76 +210,229 @@ fn unreadable(error: impl fmt::Display) -> LogError {
 /// The revisions to display: the fake commits with `--fake`, otherwise the commits of the
 /// repository containing `directory` (see the [module documentation](self)).
 pub fn displayed_revisions(cli: &Cli, directory: &Path) -> Result<Vec<Revision>, LogError> {
-    revisions_stream(cli, directory)?.collect()
+    revisions_stream(cli, directory)?.into_revisions()
 }
 
-/// The revisions of [`displayed_revisions()`], in order, as they are loaded by threads.
+/// The revisions of [`displayed_revisions()`], loaded by threads: a revision waited for first (see
+/// [`Self::request()`]), then those nearest to the focus (see [`Self::set_focus()`]).
 ///
-/// It ends after the first revision that can't be loaded. A panic of a thread loading the
+/// Loading fails at the first revision that can't be loaded. A panic of a thread loading the
 /// revisions is propagated.
 pub struct RevisionStream {
-    len: usize,
-    /// The revisions loaded by the threads, with their index.
-    receiver: Option<Receiver<(usize, Result<Revision, LogError>)>>,
+    revisions: Arc<Revisions>,
+    /// The revisions whose loading is not started, shared with the threads. `None` if they were
+    /// all loaded before the stream was made.
+    tasks: Option<Arc<Mutex<LoadTasks>>>,
+    /// Receives the index of each revision loaded, or the error of a revision that can't be.
+    receiver: Receiver<Result<usize, LogError>>,
+    /// The messages received by [`Self::wait()`], not returned by [`Self::try_loaded()`] yet.
+    received: Vec<Result<usize, LogError>>,
     threads: Vec<JoinHandle<()>>,
-    /// The revisions received before a revision preceding them, by index.
-    pending: BTreeMap<usize, Result<Revision, LogError>>,
-    next_index: usize,
+    loaded_count: usize,
 }
 
 impl RevisionStream {
     /// The stream of `revisions`, already loaded.
     fn loaded(revisions: Vec<Revision>) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        for index in 0..revisions.len() {
+            sender.send(Ok(index)).expect("the receiver is not dropped");
+        }
         Self {
-            len: revisions.len(),
-            receiver: None,
+            revisions: Arc::new(Revisions::from(revisions)),
+            tasks: None,
+            receiver,
+            received: Vec::new(),
             threads: Vec::new(),
-            pending: revisions.into_iter().map(Ok).enumerate().collect(),
-            next_index: 0,
+            loaded_count: 0,
         }
     }
 
     /// The number of revisions, including those not loaded yet.
     pub fn len(&self) -> usize {
-        self.len
+        self.revisions.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.revisions.is_empty()
+    }
+
+    /// The revisions, set as they are loaded.
+    pub fn revisions(&self) -> Arc<Revisions> {
+        Arc::clone(&self.revisions)
+    }
+
+    /// Whether [`Self::try_loaded()`] has returned all the revisions.
+    pub fn all_loaded(&self) -> bool {
+        self.loaded_count == self.len()
+    }
+
+    /// Load first the revisions nearest to the revision `revision_index`, alternately below and
+    /// above it.
+    pub fn set_focus(&self, revision_index: usize) {
+        if let Some(tasks) = &self.tasks {
+            lock(tasks).focus_index = revision_index;
+        }
+    }
+
+    /// Load the revision `revision_index` before any other, unless its loading is started: a
+    /// thread interrupts the commits it loads in a row for it. The revisions nearest to it are
+    /// loaded next.
+    pub fn request(&self, revision_index: usize) {
+        if let Some(tasks) = &self.tasks {
+            let mut tasks = lock(tasks);
+            tasks.requested_index = Some(revision_index);
+            tasks.focus_index = revision_index;
+        }
+    }
+
+    /// Wait for a revision to be loaded, at most `timeout`, unless they all are.
+    pub fn wait(&mut self, timeout: Duration) {
+        if self.all_loaded() || !self.received.is_empty() {
+            return;
+        }
+        match self.receiver.recv_timeout(timeout) {
+            Ok(message) => self.received.push(message),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => self.propagate_panic(),
+        }
+    }
+
+    /// The indexes of the revisions loaded since the previous call, without waiting.
+    ///
+    /// Fails if a revision can't be loaded.
+    pub fn try_loaded(&mut self) -> Result<Vec<usize>, LogError> {
+        let mut messages = mem::take(&mut self.received);
+        // The loading fails at the first error.
+        while !messages.iter().any(Result::is_err) && !self.all_loaded_with(&messages) {
+            match self.receiver.try_recv() {
+                Ok(message) => messages.push(message),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.propagate_panic(),
+            }
+        }
+        let indexes = messages.into_iter().collect::<Result<Vec<_>, _>>()?;
+        self.loaded_count += indexes.len();
+        Ok(indexes)
+    }
+
+    /// Whether all the revisions are loaded once `messages` are counted.
+    fn all_loaded_with(&self, messages: &[Result<usize, LogError>]) -> bool {
+        self.loaded_count + messages.len() >= self.len()
+    }
+
+    /// Wait for all the revisions to be loaded.
+    ///
+    /// Fails if a revision can't be loaded.
+    pub fn into_revisions(mut self) -> Result<Vec<Revision>, LogError> {
+        while !self.all_loaded() {
+            let message = match self.received.pop() {
+                Some(message) => message,
+                None => match self.receiver.recv() {
+                    Ok(message) => message,
+                    Err(_) => self.propagate_panic(),
+                },
+            };
+            message?;
+            self.loaded_count += 1;
+        }
+        // The threads hold the revisions until they end.
+        for thread in self.threads.drain(..) {
+            thread
+                .join()
+                .unwrap_or_else(|panic| panic::resume_unwind(panic));
+        }
+        let revisions = Arc::into_inner(self.revisions).expect("only the stream holds them");
+        Ok(revisions.into_vec().expect("all the revisions are loaded"))
+    }
+
+    /// Propagate the panic of a thread, once the threads stopped before loading all the revisions.
+    fn propagate_panic(&mut self) -> ! {
+        for thread in self.threads.drain(..) {
+            thread
+                .join()
+                .unwrap_or_else(|panic| panic::resume_unwind(panic));
+        }
+        unreachable!("the threads stopped without loading all the revisions");
     }
 }
 
-impl Iterator for RevisionStream {
-    type Item = Result<Revision, LogError>;
+/// The work of the threads loading the commits, not started yet.
+struct LoadTasks {
+    /// The commits whose loading is not started.
+    commit_indexes: BTreeSet<usize>,
+    /// See [`RevisionStream::set_focus()`].
+    focus_index: usize,
+    /// See [`RevisionStream::request()`].
+    requested_index: Option<usize>,
+    /// The side of the focus the next run is taken from, if it has commits left.
+    next_side: Side,
+    /// The number of commits of a run, at least, while there are enough commits left.
+    min_run_len: usize,
+}
 
-    /// Wait for the next revision.
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.next_index < self.len {
-            if let Some(revision) = self.pending.remove(&self.next_index) {
-                self.next_index = if revision.is_ok() {
-                    self.next_index + 1
-                } else {
-                    self.len
-                };
-                return Some(revision);
-            }
-            match self.receiver.as_ref().map(Receiver::recv) {
-                Some(Ok((index, revision))) => {
-                    self.pending.insert(index, revision);
-                }
-                // The threads stopped before sending the next revision: one of them panicked.
-                _ => {
-                    for thread in self.threads.drain(..) {
-                        thread
-                            .join()
-                            .unwrap_or_else(|panic| panic::resume_unwind(panic));
-                    }
-                    unreachable!("the threads stopped without sending all the revisions");
-                }
-            }
-        }
-        None
+impl LoadTasks {
+    /// Whether the commit requested is not started: a thread is to start it at once.
+    fn is_request_waiting(&self) -> bool {
+        self.requested_index
+            .is_some_and(|requested_index| self.commit_indexes.contains(&requested_index))
     }
+
+    /// Take the next commits a thread loads in a row: from the commit requested if it is not
+    /// started, otherwise from the nearest one to the focus (which is below it) on the side whose
+    /// turn it is, the following ones on that side not started yet. They are a share of the commits
+    /// left, so that the threads finish together, but at least `min_run_len` of them, up to
+    /// `MAX_RUN_LEN`.
+    fn take_run(&mut self) -> Vec<usize> {
+        let run_len = self
+            .commit_indexes
+            .len()
+            .div_ceil(RUN_SHARES_COUNT * threads_count())
+            .clamp(self.min_run_len, MAX_RUN_LEN);
+        let start = if self.is_request_waiting() {
+            self.requested_index
+                .map(|requested_index| (requested_index, Side::Below))
+        } else {
+            let below = self.commit_indexes.range(self.focus_index..).next();
+            let above = self.commit_indexes.range(..self.focus_index).next_back();
+            let start = match self.next_side {
+                Side::Below => below.map(|&index| (index, Side::Below)),
+                Side::Above => above.map(|&index| (index, Side::Above)),
+            }
+            .or(below.map(|&index| (index, Side::Below)))
+            .or(above.map(|&index| (index, Side::Above)));
+            self.next_side = match self.next_side {
+                Side::Below => Side::Above,
+                Side::Above => Side::Below,
+            };
+            start
+        };
+        let Some((start_index, side)) = start else {
+            return Vec::new();
+        };
+        let run: Vec<_> = match side {
+            Side::Below => (start_index..)
+                .take_while(|index| self.commit_indexes.contains(index))
+                .take(run_len)
+                .collect(),
+            Side::Above => (0..=start_index)
+                .rev()
+                .take_while(|index| self.commit_indexes.contains(index))
+                .take(run_len)
+                .collect(),
+        };
+        for index in &run {
+            self.commit_indexes.remove(index);
+        }
+        run
+    }
+}
+
+/// Lock `tasks`.
+fn lock(tasks: &Mutex<LoadTasks>) -> MutexGuard<'_, LoadTasks> {
+    tasks
+        .lock()
+        .expect("no thread panics while holding the lock")
 }
 
 /// The revisions of [`displayed_revisions()`], loaded in the background.
@@ -626,7 +786,9 @@ fn worktree_version(
 #[cfg(test)]
 fn commits_of(repository: &gix::Repository) -> Result<Vec<Commit>, LogError> {
     commits_stream_of(repository)?
-        .map(|revision| match revision? {
+        .into_revisions()?
+        .into_iter()
+        .map(|revision| match revision {
             Revision::Commit(commit) => Ok(commit),
             Revision::Index(_) | Revision::WorkingDirectory(_) => {
                 unreachable!("only commits are loaded")
@@ -659,38 +821,33 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
     if ids.is_empty() {
         return Err(LogError::NoCommits(base));
     }
-    let decorated: Vec<_> = ids
-        .into_iter()
-        .rev()
-        .map(|id| (id, decorations.remove(&id).unwrap_or_default()))
-        .enumerate()
-        .collect();
-    // The threads load the runs of consecutive commits in order, each taking the next one left, so
-    // that the blobs shared by consecutive commits are mostly read by the same thread. A run is a
-    // share of the commits left, so that the threads finish together, but at least an equal share
-    // of all the commits (up to `MIN_RUN_LEN`).
-    let len = decorated.len();
-    let min_run_len = len.div_ceil(threads_count()).min(MIN_RUN_LEN);
-    let commits_left = Arc::new(Mutex::new(decorated.into_iter()));
+    let commits: Arc<Vec<_>> = Arc::new(
+        ids.into_iter()
+            .rev()
+            .map(|id| (id, decorations.remove(&id).unwrap_or_default()))
+            .collect(),
+    );
+    // The threads load runs of consecutive commits (see `LoadTasks::take_run()`), so that the
+    // blobs shared by consecutive commits are mostly read by the same thread.
+    let len = commits.len();
+    let tasks = Arc::new(Mutex::new(LoadTasks {
+        commit_indexes: (0..len).collect(),
+        focus_index: 0,
+        requested_index: None,
+        next_side: Side::Below,
+        min_run_len: len.div_ceil(threads_count()).min(MIN_RUN_LEN),
+    }));
+    let revisions = Arc::new(Revisions::unloaded(len));
     let sync_repository = repository.clone().into_sync();
     let (sender, receiver) = mpsc::channel();
     let threads = (0..threads_count())
         .map(|_| {
-            let commits_left = Arc::clone(&commits_left);
+            let commits = Arc::clone(&commits);
+            let tasks = Arc::clone(&tasks);
+            let revisions = Arc::clone(&revisions);
             let sync_repository = sync_repository.clone();
             let sender = sender.clone();
             thread::spawn(move || {
-                let next_run = || {
-                    let mut commits_left = commits_left
-                        .lock()
-                        .expect("no thread panics while holding the lock");
-                    let run_len = commits_left
-                        .len()
-                        .div_ceil(RUN_SHARES_COUNT * threads_count())
-                        .clamp(min_run_len, MAX_RUN_LEN);
-                    let run: Vec<_> = commits_left.by_ref().take(run_len).collect();
-                    if run.is_empty() { None } else { Some(run) }
-                };
                 let mut repository = sync_repository.to_thread_local();
                 // The version of a file after a commit is the version before the next one: its
                 // blob is decompressed once.
@@ -698,21 +855,33 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
                 let mut attributes = match DiffAttributes::new(&repository) {
                     Ok(attributes) => attributes,
                     Err(error) => {
-                        if let Some(run) = next_run() {
-                            let (first_index, _) = run[0];
+                        if !lock(&tasks).take_run().is_empty() {
                             // The stream may have been dropped.
-                            let _ = sender.send((first_index, Err(error)));
+                            let _ = sender.send(Err(error));
                         }
                         return;
                     }
                 };
-                while let Some(run) = next_run() {
-                    for (index, (id, decorations)) in run {
-                        let commit = commit(&repository, id, decorations, &mut attributes);
-                        let is_error = commit.is_err();
+                loop {
+                    let mut run = lock(&tasks).take_run().into_iter();
+                    if run.len() == 0 {
+                        return;
+                    }
+                    while let Some(index) = run.next() {
+                        let (id, decorations) = &commits[index];
+                        let commit = commit(&repository, *id, decorations.clone(), &mut attributes);
+                        let loaded = commit.map(|commit| {
+                            revisions.set(index, Revision::Commit(commit));
+                            index
+                        });
+                        let is_error = loaded.is_err();
                         // The stream may have been dropped.
-                        if sender.send((index, commit.map(Revision::Commit))).is_err() || is_error {
+                        if sender.send(loaded).is_err() || is_error {
                             return;
+                        }
+                        let mut tasks = lock(&tasks);
+                        if tasks.is_request_waiting() {
+                            tasks.commit_indexes.extend(run.by_ref());
                         }
                     }
                 }
@@ -720,11 +889,12 @@ fn commits_stream_of(repository: &gix::Repository) -> Result<RevisionStream, Log
         })
         .collect();
     Ok(RevisionStream {
-        len,
-        receiver: Some(receiver),
+        revisions,
+        tasks: Some(tasks),
+        receiver,
+        received: Vec::new(),
         threads,
-        pending: BTreeMap::new(),
-        next_index: 0,
+        loaded_count: 0,
     })
 }
 
@@ -1189,40 +1359,87 @@ mod tests {
         assert_eq!(hashes(&commits), git.log_reverse("origin/topic..HEAD"));
     }
 
+    /// The stream of `len` revisions receiving `messages` from threads that ended, after
+    /// `threads` end.
+    fn stream_receiving(
+        len: usize,
+        messages: Vec<Result<usize, LogError>>,
+        threads: Vec<JoinHandle<()>>,
+    ) -> RevisionStream {
+        let (sender, receiver) = mpsc::channel();
+        for message in messages {
+            sender.send(message).unwrap();
+        }
+        RevisionStream {
+            revisions: Arc::new(Revisions::unloaded(len)),
+            tasks: None,
+            receiver,
+            received: Vec::new(),
+            threads,
+            loaded_count: 0,
+        }
+    }
+
     #[test]
-    fn revision_stream_ends_after_the_first_revision_that_cant_be_loaded() {
-        let revision = || Revision::Commit(fake::all().remove(0));
-        let stream = RevisionStream {
-            len: 3,
-            receiver: None,
-            threads: Vec::new(),
-            pending: BTreeMap::from([
-                (0, Ok(revision())),
-                (1, Err(LogError::NotARepository)),
-                (2, Ok(revision())),
-            ]),
-            next_index: 0,
-        };
-        let loaded: Vec<_> = stream.map(|revision| revision.is_ok()).collect();
-        assert_eq!(loaded, [true, false]);
+    fn loading_fails_with_a_revision_that_cant_be_loaded() {
+        let mut stream = stream_receiving(
+            /* len */ 2,
+            vec![Err(LogError::NotARepository)],
+            Vec::new(),
+        );
+        assert!(stream.try_loaded().is_err());
+        let stream = stream_receiving(
+            /* len */ 2,
+            vec![Err(LogError::NotARepository)],
+            Vec::new(),
+        );
+        assert!(stream.into_revisions().is_err());
     }
 
     #[test]
     #[should_panic(expected = "loading failed")]
     fn revision_stream_propagates_the_panic_of_a_thread_loading_the_revisions() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel::<Result<usize, LogError>>();
         let thread = thread::spawn(move || {
             let _sender = sender;
             panic!("loading failed");
         });
-        let stream = RevisionStream {
-            len: 1,
-            receiver: Some(receiver),
-            threads: vec![thread],
-            pending: BTreeMap::new(),
-            next_index: 0,
-        };
-        stream.count();
+        let mut stream = stream_receiving(/* len */ 1, Vec::new(), vec![thread]);
+        stream.receiver = receiver;
+        let _ = stream.into_revisions();
+    }
+
+    /// The tasks of the commits `commit_indexes`, not started, whose runs are as long as possible.
+    fn load_tasks(
+        commit_indexes: impl IntoIterator<Item = usize>,
+        focus_index: usize,
+    ) -> LoadTasks {
+        LoadTasks {
+            commit_indexes: commit_indexes.into_iter().collect(),
+            focus_index,
+            requested_index: None,
+            next_side: Side::Below,
+            min_run_len: MAX_RUN_LEN,
+        }
+    }
+
+    #[test]
+    fn runs_of_commits_not_started_start_from_the_focus_alternately_below_and_above_it() {
+        // The commit 6 is started.
+        let mut tasks = load_tasks([0, 1, 2, 3, 4, 5, 7], /* focus_index */ 4);
+        assert_eq!(tasks.take_run(), [4, 5]);
+        assert_eq!(tasks.take_run(), [3, 2, 1, 0]);
+        assert_eq!(tasks.take_run(), [7]);
+        assert!(tasks.take_run().is_empty());
+    }
+
+    #[test]
+    fn a_requested_commit_not_started_starts_the_next_run() {
+        let mut tasks = load_tasks(0..6, /* focus_index */ 0);
+        tasks.requested_index = Some(4);
+        assert!(tasks.is_request_waiting());
+        assert_eq!(tasks.take_run(), [4, 5]);
+        assert!(!tasks.is_request_waiting());
     }
 
     #[test]

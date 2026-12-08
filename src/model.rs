@@ -8,6 +8,9 @@ use reediif::model::FileContentType;
 use reediif::model::FileDiff;
 use reediif::model::LineKind;
 use std::fmt::Display;
+use std::iter;
+use std::ops;
+use std::sync::OnceLock;
 
 /// The start of the line that starts a conflict, written by git in the unmerged files.
 pub const CONFLICT_MARKER: &str = "<<<<<<<";
@@ -24,6 +27,71 @@ impl From<Commit> for Revision {
     fn from(commit: Commit) -> Self {
         Revision::Commit(commit)
     }
+}
+
+/// The displayed revisions, each of them set once it is loaded.
+#[derive(Debug)]
+pub struct Revisions(Box<[OnceLock<Revision>]>);
+
+impl Revisions {
+    /// `count` revisions, none of them loaded.
+    pub fn unloaded(count: usize) -> Self {
+        Self(iter::repeat_with(OnceLock::new).take(count).collect())
+    }
+
+    /// The number of revisions, including those not loaded yet.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The revision `index`, if it is loaded.
+    pub fn get(&self, index: usize) -> Option<&Revision> {
+        self.0[index].get()
+    }
+
+    /// Set the revision `index`, just loaded. Panics if it is already set.
+    pub fn set(&self, index: usize, revision: Revision) {
+        assert!(
+            self.0[index].set(revision).is_ok(),
+            "a revision is loaded once"
+        );
+    }
+
+    /// All the revisions, in order. Panics on a revision not loaded.
+    pub fn iter(&self) -> impl Iterator<Item = &Revision> {
+        (0..self.len()).map(|index| &self[index])
+    }
+
+    /// The revisions, if they are all loaded.
+    pub fn into_vec(self) -> Option<Vec<Revision>> {
+        self.0.into_iter().map(OnceLock::into_inner).collect()
+    }
+}
+
+impl From<Vec<Revision>> for Revisions {
+    fn from(revisions: Vec<Revision>) -> Self {
+        Self(revisions.into_iter().map(OnceLock::from).collect())
+    }
+}
+
+impl ops::Index<usize> for Revisions {
+    type Output = Revision;
+
+    /// Panics if the revision `index` is not loaded.
+    fn index(&self, index: usize) -> &Revision {
+        self.get(index).expect("the revision is loaded")
+    }
+}
+
+/// A side of a revision, in the displayed order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Above,
+    Below,
 }
 
 /// A commit and its diff.

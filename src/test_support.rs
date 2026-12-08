@@ -76,7 +76,7 @@ pub fn revisions_of(commits: &[Commit]) -> Vec<Revision> {
 pub fn rows_of_revisions(revisions: &[Revision], width: u16) -> DisplayedRows {
     view::rows(
         revisions,
-        &PairsCache::new(revisions),
+        &PairsCache::new(revisions.len()),
         width,
         fifty_fifty_left_width(width),
         &Theme::monochrome(),

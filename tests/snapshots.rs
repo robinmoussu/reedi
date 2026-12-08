@@ -8,6 +8,7 @@ use ratatui::backend::TestBackend;
 use reedi::fake;
 use reedi::model::Commit;
 use reedi::model::Revision;
+use reedi::model::Revisions;
 use reedi::test_support::backend_without_left_to_right_marks;
 use reedi::test_support::fifty_fifty_left_width;
 use reedi::test_support::rows_of_revisions;
@@ -29,9 +30,10 @@ fn screen(
     viewport: Viewport,
     error_modal: &ErrorModal,
 ) -> String {
-    let revisions = [Revision::Commit(commit)];
+    let revisions = vec![Revision::Commit(commit)];
     let theme = Theme::monochrome();
     let rows = rows_of_revisions(&revisions, width);
+    let revisions = Revisions::from(revisions);
     let mut viewport = viewport;
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal

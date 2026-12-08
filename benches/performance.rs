@@ -19,6 +19,7 @@ use reedi::cli::Cli;
 use reedi::date::DateDisplay;
 use reedi::log;
 use reedi::model::Revision;
+use reedi::model::Revisions;
 use reedi::test_git::Directory;
 use reedi::test_git::Git;
 use reedi::test_support::NOT_CANCELLED;
@@ -197,7 +198,7 @@ fn rows(
 
 /// Draw the first frame displaying `rows`, whose split rows have a left half `left_width` columns
 /// wide, on a new terminal of the size of `screen`.
-fn draw(revisions: &[Revision], rows: &DisplayedRows, left_width: u16, screen: Screen) {
+fn draw(revisions: &Revisions, rows: &DisplayedRows, left_width: u16, screen: Screen) {
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
     terminal
         .draw(|frame| {
@@ -227,11 +228,11 @@ fn startup(screen: Screen) {
         let left_width = left_width(screen.width);
         let rows = rows(
             &revisions,
-            &PairsCache::new(&revisions),
+            &PairsCache::new(revisions.len()),
             screen.width,
             left_width,
         );
-        draw(&revisions, &rows, left_width, screen);
+        draw(&Revisions::from(revisions), &rows, left_width, screen);
     });
 }
 
@@ -245,7 +246,7 @@ fn displayed_revisions() -> Vec<Revision> {
 #[divan::bench(args = WIDTHS, sample_count = 10, sample_size = 1)]
 fn rewrap(bencher: Bencher, width: u16) {
     let left_width = left_width(width);
-    let pairs_cache = PairsCache::new(&REVISIONS);
+    let pairs_cache = PairsCache::new(REVISIONS.len());
     rows(&REVISIONS, &pairs_cache, width, left_width);
     bencher.bench(|| {
         counted(Bench::Rewrap(width), || {
@@ -259,13 +260,14 @@ fn frame(bencher: Bencher, screen: Screen) {
     let left_width = left_width(screen.width);
     let rows = rows(
         &REVISIONS,
-        &PairsCache::new(&REVISIONS),
+        &PairsCache::new(REVISIONS.len()),
         screen.width,
         left_width,
     );
+    let revisions = Revisions::from(REVISIONS.clone());
     bencher.bench(|| {
         counted(Bench::Frame(screen), || {
-            draw(&REVISIONS, &rows, left_width, screen)
+            draw(&revisions, &rows, left_width, screen)
         })
     });
 }

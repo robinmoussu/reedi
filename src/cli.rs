@@ -57,8 +57,7 @@ pub struct Cli {
     /// When to use colors.
     #[arg(long = "color", value_name = "WHEN", default_value_t, value_enum)]
     pub color_mode: ColorChoice,
-    /// Keys and mouse events sent once the first screen is drawn, before those of the terminal
-    /// (see [`Events`]).
+    /// Keys and mouse events sent from the start, before those of the terminal (see [`Events`]).
     #[arg(long, hide = true)]
     pub send_keys: Option<Events>,
     /// Keys and mouse events sent after those of `--send-keys`, once the whole content is parsed

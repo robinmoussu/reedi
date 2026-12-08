@@ -649,6 +649,14 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
  - [x] each half of a split row is at least 20 columns wide, instead of the width the widest hunk
    needs: a hunk needing more shows "This hunk cannot be displayed" while its half is narrower
 
+ - [x] keys act as soon as what their result depends on is loaded, with a result that can't be
+   told apart (estimated percentage aside) from applying each of them once all the revisions are
+   loaded (`--draw-every-key` applies and draws each of them); the revisions the waiting keys need
+   are loaded first, then those nearest to the screen, alternately below and above it
+ - [x] the events of `--send-keys` are sent from the start, instead of once the first screen is
+   drawn
+ - [x] the `open` scenario replays `jq` instead of `q`, so that a screen is drawn before quitting
+
  - [x] the rows of the revisions on and around the screen are built first, and the keys act at
    once; the other rows are built in the background, outward from the cursor, alternately above and
    below it (when opening, when rewrapping, and after `g`/`G`)

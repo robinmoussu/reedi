@@ -50,14 +50,14 @@ working tree's generator (so that any revision runs on the same input): without 
 changes, and with both staged and unstaged changes. On each of them:
 
 - `reedi`, on 200×50 and 48×24 terminals, 5 runs of each scenario:
-  - `open`: opened, then `q` as soon as the first screen is drawn;
+  - `open`: opened, then `j` and `q`, so that a screen is drawn before quitting;
   - `scroll`: `j` down the screen and 2.5 screens further, then `q`;
   - `half-page`: `d` until the last row is displayed, then `q`;
 
   the keys of `scroll` and `half-page` are replayed once the whole content is parsed
   (`--send-keys-after-parse`), every key drawn (`--draw-every-key`). Measures: instructions, CPU
   time, wall time, peak memory (GNU `time`), times to the first full screen, to the first usable
-  screen (all the revisions received, the rows displayed wrapped), to the first complete screen
+  screen (all the revisions loaded, the rows displayed wrapped), to the first complete screen
   (the rows of all the revisions, wrapped), to the first colored screen (also with the
   syntax colors of the displayed revisions) and until the whole content is parsed, and longest
   refresh (`--timing`), the median of the 5 runs, except the longest refresh of `half-page`: for

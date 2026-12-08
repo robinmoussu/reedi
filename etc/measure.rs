@@ -57,7 +57,7 @@ const SEND_KEYS_AFTER_PARSE: &str = "--send-keys-after-parse";
 /// What `reedi` does in a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scenario {
-    /// Open, then quit as soon as the first screen is drawn.
+    /// Open, move the cursor down, then quit, every key drawn: the screen is drawn before quitting.
     Open,
     /// Move the cursor down the screen, scroll [`SCROLLED_HALF_SCREENS_COUNT`] half screens, then
     /// quit, once the whole content is parsed.
@@ -381,7 +381,7 @@ fn supports(binary: &Path, option: &str) -> bool {
 fn keys(scenario: Scenario, repository: &Path, (width, height): (u16, u16)) -> (String, bool) {
     let height = usize::from(height);
     match scenario {
-        Scenario::Open => ("q".to_string(), false),
+        Scenario::Open => ("jq".to_string(), false),
         Scenario::Scroll => (
             format!(
                 "{}q",

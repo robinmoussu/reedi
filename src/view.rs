@@ -58,6 +58,7 @@ use crate::model::Decoration;
 use crate::model::Index;
 use crate::model::NextCommit;
 use crate::model::Revision;
+use crate::model::Revisions;
 use crate::model::WorkingDirectory;
 use crate::settings::MAX_MOVE_DISTANCE;
 use crate::settings::MAX_PAIRING_DISTANCE;
@@ -1798,22 +1799,16 @@ impl<'a> Rows<'a> {
 
 /// The pairs of the lines of each hunk of the displayed revisions, and their moved lines, computed
 /// by the first wrap that needs them: they don't depend on the widths.
-#[derive(Default)]
 pub struct PairsCache(Vec<OnceLock<RevisionLayout>>);
 
 impl PairsCache {
-    /// No pairs computed yet for the hunks of `revisions`.
-    pub fn new(revisions: &[Revision]) -> Self {
-        let mut pairs_cache = Self::default();
-        for revision in revisions {
-            pairs_cache.push(revision);
-        }
-        pairs_cache
-    }
-
-    /// Make room for the pairs of the hunks of `revision`, displayed after the previous ones.
-    pub fn push(&mut self, _revision: &Revision) {
-        self.0.push(OnceLock::new());
+    /// No pairs computed yet for the hunks of `revisions_count` revisions.
+    pub fn new(revisions_count: usize) -> Self {
+        Self(
+            iter::repeat_with(OnceLock::new)
+                .take(revisions_count)
+                .collect(),
+        )
     }
 }
 
@@ -2572,7 +2567,7 @@ pub struct StickyFileNameCache(Option<(StickyFileNameKey, Vec<Content>)>);
 pub struct RowsView<'a> {
     pub rows: &'a DisplayedRows,
     /// The revisions displayed by `rows`, whose files give the sticky file name.
-    pub revisions: &'a [Revision],
+    pub revisions: &'a Revisions,
     pub viewport: Viewport,
     /// Width of the left half of the split rows.
     pub left_width: u16,
@@ -2798,13 +2793,13 @@ pub enum Percentage {
 /// 100 on the last row. `None` if there are no rows.
 ///
 /// Until the rows of all the revisions are built, it is estimated from the estimated numbers of
-/// lines of the revisions `lines_counts` (see [`estimated_lines_count()`]; the revisions missing
-/// at its end count as their average) and the line of the cursor row in its revision. It is exact
+/// lines of the revisions `lines_counts` (see [`estimated_lines_count()`]; the revisions not loaded
+/// count as the average of the others) and the line of the cursor row in its revision. It is exact
 /// on the last row.
 fn percentage(
     rows: &DisplayedRows,
     cursor_row_index: usize,
-    lines_counts: &[usize],
+    lines_counts: &[Option<usize>],
 ) -> Option<Percentage> {
     let cursor_row = rows.get(cursor_row_index)?;
     let is_last_row = cursor_row_index + 1 == rows.len()
@@ -2812,11 +2807,18 @@ fn percentage(
     if is_last_row || rows.all_built() {
         return cursor_percentage(cursor_row_index, rows.len()).map(Percentage::Exact);
     }
-    let average_lines_count = lines_counts.iter().sum::<usize>() / lines_counts.len().max(1);
+    let (known_lines_count, known_count) = lines_counts
+        .iter()
+        .flatten()
+        .fold((0, 0), |(sum, count), lines_count| {
+            (sum + lines_count, count + 1)
+        });
+    let average_lines_count = known_lines_count / known_count.max(1);
     let estimated_lines_count = |revision_index: usize| {
         lines_counts
             .get(revision_index)
             .copied()
+            .flatten()
             .unwrap_or(average_lines_count)
     };
     let revision_index = cursor_row.revision_index;
@@ -3034,7 +3036,7 @@ impl Widget for ErrorModalView<'_> {
 ///
 /// The summary is displayed as is, but for the left-to-right mark before it, so that its
 /// right-to-left text does not move the rest of the status bar.
-pub fn revision_status(revisions: &[Revision], index: usize, theme: &Theme) -> Line<'static> {
+pub fn revision_status(revisions: &Revisions, index: usize, theme: &Theme) -> Line<'static> {
     let text = match &revisions[index] {
         Revision::Commit(commit) => format!(
             "commit {}/{}: {} {LEFT_TO_RIGHT_MARK}{}",
@@ -3054,8 +3056,8 @@ pub fn revision_status(revisions: &[Revision], index: usize, theme: &Theme) -> L
             text
         }
         Revision::WorkingDirectory(working_directory) => {
-            let conflicts_count = revisions
-                .iter()
+            let conflicts_count = (0..revisions.len())
+                .filter_map(|revision_index| revisions.get(revision_index))
                 .find_map(|revision| match revision {
                     Revision::Index(index) => Some(working_directory.conflicts_count(index)),
                     _ => None,
@@ -3208,9 +3210,9 @@ pub fn previous_file(rows: &DisplayedRows, row_index: usize, count: usize) -> us
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     frame: &mut Frame,
-    revisions: &[Revision],
+    revisions: &Revisions,
     rows: &DisplayedRows,
-    lines_counts: &[usize],
+    lines_counts: &[Option<usize>],
     viewport: &mut Viewport,
     left_width: u16,
     mode: Mode,
@@ -3295,7 +3297,7 @@ mod tests {
     ) -> Result<DisplayedRows, RowsError> {
         rows(
             revisions,
-            &PairsCache::new(revisions),
+            &PairsCache::new(revisions.len()),
             width,
             fifty_fifty_left_width(width),
             theme,
@@ -3485,7 +3487,7 @@ mod tests {
         let revisions = revisions_of(commits);
         let rows = rows(
             &revisions,
-            &PairsCache::new(&revisions),
+            &PairsCache::new(revisions.len()),
             width,
             fifty_fifty_left_width(width),
             theme,
@@ -3494,6 +3496,7 @@ mod tests {
             &NOT_CANCELLED,
         )
         .unwrap();
+        let revisions = Revisions::from(revisions);
         let mut viewport = viewport;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -5279,7 +5282,11 @@ mod tests {
 
     /// The text of the status bar while the cursor is on the revision `index` of `revisions`.
     fn status_text(revisions: &[Revision], index: usize) -> String {
-        text(&revision_status(revisions, index, &Theme::monochrome()))
+        text(&revision_status(
+            &Revisions::from(revisions.to_vec()),
+            index,
+            &Theme::monochrome(),
+        ))
     }
 
     /// The index and the working directory, without files.
@@ -5347,7 +5354,11 @@ mod tests {
     fn status_bar_of_the_working_directory_counts_the_conflicts_left_in_the_error_style() {
         let revisions = revisions_with_conflicts(/* conflicts_count */ 2);
         for theme in &themes() {
-            let status = revision_status(&revisions, /* index */ 1, theme);
+            let status = revision_status(
+                &Revisions::from(revisions.to_vec()),
+                /* index */ 1,
+                theme,
+            );
             assert_eq!(text(&status), "working directory (2 conflicts left)");
             assert!(
                 styles_of(&status, "working directory")
@@ -6433,7 +6444,7 @@ mod tests {
             percentage(
                 &rows,
                 /* cursor_row_index */ 1,
-                /* lines_counts */ &[4, 12]
+                /* lines_counts */ &[Some(4), Some(12)]
             ),
             Some(Percentage::Estimated(25))
         );
@@ -6442,7 +6453,7 @@ mod tests {
             percentage(
                 &rows,
                 /* cursor_row_index */ 1,
-                /* lines_counts */ &[4]
+                /* lines_counts */ &[Some(4), None]
             ),
             Some(Percentage::Estimated(50))
         );
@@ -6455,7 +6466,7 @@ mod tests {
             percentage(
                 &rows,
                 /* cursor_row_index */ 1,
-                /* lines_counts */ &[4, 12]
+                /* lines_counts */ &[Some(4), Some(12)]
             ),
             Some(Percentage::Exact(100))
         );
@@ -6464,7 +6475,7 @@ mod tests {
             percentage(
                 &rows,
                 /* cursor_row_index */ 0,
-                /* lines_counts */ &[4, 12]
+                /* lines_counts */ &[Some(4), Some(12)]
             ),
             Some(Percentage::Exact(33))
         );
@@ -6721,11 +6732,11 @@ mod tests {
             )
             .unwrap()
         };
-        let pairs_cache = PairsCache::new(&revisions);
+        let pairs_cache = PairsCache::new(revisions.len());
         wrapped(&pairs_cache, /* width */ 200);
         assert_eq!(
             wrapped(&pairs_cache, /* width */ 80),
-            wrapped(&PairsCache::new(&revisions), /* width */ 80)
+            wrapped(&PairsCache::new(revisions.len()), /* width */ 80)
         );
     }
 
@@ -6767,7 +6778,7 @@ mod tests {
             .collect();
         let result = rows(
             &revisions,
-            &PairsCache::new(&revisions),
+            &PairsCache::new(revisions.len()),
             /* width */ 1,
             /* left_width */ 1,
             &Theme::monochrome(),
@@ -6787,7 +6798,7 @@ mod tests {
         let revisions = [Revision::Commit(fake::scrolloff_rename())];
         let result = rows(
             &revisions,
-            &PairsCache::new(&revisions),
+            &PairsCache::new(revisions.len()),
             /* width */ 110,
             /* left_width */ 55,
             &Theme::monochrome(),
@@ -7079,7 +7090,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         RowsView {
             rows,
-            revisions,
+            revisions: &Revisions::from(revisions.to_vec()),
             viewport,
             left_width: fifty_fifty_left_width(area.width),
             theme,
@@ -7486,7 +7497,7 @@ mod tests {
         let revisions = revisions_of(std::slice::from_ref(commit));
         rows(
             &revisions,
-            &PairsCache::new(&revisions),
+            &PairsCache::new(revisions.len()),
             width,
             fifty_fifty_left_width(width),
             theme,
@@ -7654,7 +7665,7 @@ mod tests {
             commit_of_a_modified_line(),
         ];
         let revisions = revisions_of(&commits);
-        let pairs_cache = PairsCache::new(&revisions);
+        let pairs_cache = PairsCache::new(revisions.len());
         let theme = Theme::dark();
         let dates = DateDisplay::for_snapshots();
         let all_rows = |syntax: Option<&RevisionsSyntax>| {
@@ -7984,7 +7995,7 @@ mod tests {
             .collect();
         rows(
             &revisions,
-            &PairsCache::new(&revisions),
+            &PairsCache::new(revisions.len()),
             /* width */ 240,
             fifty_fifty_left_width(240),
             &Theme::monochrome(),
