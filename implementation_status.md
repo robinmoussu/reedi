@@ -749,6 +749,25 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
    until then
  - [x] a missing compiler is warned about at startup (`Grammars cannot be built: no C/C++ compiler`)
 
+version 0.0.15: improved navigation
+-----------------------------------
+
+- [ ] `+`/`-`/double click on a separation line above `index`, displayed if there are unpushed
+  commits, show/hide them; the line is gray while they are hidden
+- [ ] during a rebase, `+`/`-`/double click on a separation line after the last revision show/hide
+  the todo list entries; the line is gray while they are hidden. Entries naming a commit look like
+  commits, with the action before the hash; the others show the action, their line and their
+  comments. Status bar: `todo $x/$y: …`
+- [ ] `+`/`-`/double click on hunks: the side is the one of the hunk the cursor is closer to (in
+  rows); `-` hides the lines between that edge and the cursor, at least `expand-context`, keeping
+  `default-hunk-context` context lines
+- [ ] `+`/`-`/double click on file names; the name and rule of a hidden file are gray; `+` resets
+  the context of its hunks
+- [ ] the gray of hidden content is a color setting
+- [ ] `f`/`F` also stops at commit boundaries
+
+- [ ] implement search
+
 version 0.0.x: merge and merge-conflict
 ---------------------------------------
 
@@ -819,12 +838,8 @@ version 0.0.x: editing (multiple commits)
 version 0.0.x: display more commits
 -----------------------------------
 
- - [ ] if they are hidden (like during "commit creation") make it possible to show the
-   not-yet-pushed commits
  - [ ] if they are hidden (the default outside of "commit creation") make it possible to show the
    index and the working directory (even if there is no diff)
- - [ ] during rebase, make it possible to show/hide future cherry-picks (after the index + working
-   directory)
  - [ ] make it possible to show/hide author/mail/date in the metadata of the index. When it’s not the
    current author and "now" (like it can be during rebase) this is shown by default
  - [ ] `--fake`/`--fake-dirty-directory` uses the dataset of the other option to show unpushed

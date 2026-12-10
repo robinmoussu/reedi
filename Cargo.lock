@@ -3330,7 +3330,7 @@ dependencies = [
 
 [[package]]
 name = "reedi"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "anstyle-query",
  "clap",
@@ -3365,14 +3365,14 @@ dependencies = [
 
 [[package]]
 name = "reedi-crossterm-compat"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "crossterm",
 ]
 
 [[package]]
 name = "reedi-gix-compat"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "gix",
  "gix-date",
@@ -3384,7 +3384,7 @@ dependencies = [
 
 [[package]]
 name = "reedi-highlight"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "cc",
  "gix",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "reediif"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "bstr",
  "foldhash 0.2.0",

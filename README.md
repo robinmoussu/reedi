@@ -206,6 +206,12 @@ Review mode:
 - moving page by page (`pagedown`/`pageup`, or `dd`/`uu`) always displays every row: none is
   hidden behind the sticky file name
 
+- `+`/`-` on the line above `index` show/hide the unpushed commits
+- during a rebase, `+`/`-` on the line after the last revision show/hide the commits left to rebase
+- `-`/`+` on a file name hide/show its hunks
+- `+`/`-` on a hunk show/hide `expand-context` lines of context above or below it
+- a double click toggles what `+`/`-` show
+
 - numbers before a move repeat that move by this amount
 - `${number}H` or `${number}L` move the cursor to the `number`th row from the top/bottom of the
   screen, outside the scrolloff margins
@@ -482,7 +488,7 @@ Settings
     - Command: mango
     - Selection: purple
     - Move: dark red
-- number of context lines: 3 by default
+- `default-hunk-context`: 3
 - Themes are the same as `delta`’s default:
   - dark: `Monokai Extended`
   - light: `GitHub`
@@ -493,6 +499,8 @@ Settings
 - embedded bidi support for RTL language on terminal that do not support it: auto (default), enable
   or disabled (using `unicode-bidi` + terminal detection for auto (and config suggestion for proper
   RTL support if auto is used and RTL languages are used))
+- `expand-context`: 10
+- `hidden-content-color`: gray
 
 Diff model
 ----------
