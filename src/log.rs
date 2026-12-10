@@ -67,7 +67,7 @@ use crate::model::Revision;
 use crate::model::Revisions;
 use crate::model::Side;
 use crate::model::WorkingDirectory;
-use crate::settings::CONTEXT;
+use crate::settings::DEFAULT_HUNK_CONTEXT;
 
 /// The files that may hold the message prepared for the next commit, relative to the git
 /// directory, in the order they are looked for: the message of a merge (also written by a
@@ -1246,7 +1246,7 @@ fn diff_of(
         before.as_ref().map(Version::state),
         after.as_ref().map(Version::state),
         diff_as,
-        CONTEXT,
+        DEFAULT_HUNK_CONTEXT,
     ))
 }
 
@@ -1308,7 +1308,7 @@ mod tests {
     use super::*;
     use crate::fake;
     use crate::model::Decoration;
-    use crate::settings::CONTEXT;
+    use crate::settings::DEFAULT_HUNK_CONTEXT;
     use crate::test_git::BRANCH;
     use crate::test_git::CONFLICTING_FILE;
     use crate::test_git::Git;
@@ -1615,7 +1615,7 @@ mod tests {
     /// The diff of a file from `before` to `after` (`None` if it doesn't exist in that version),
     /// computed like the diffs of the fake commits, from the content of the file.
     fn file_diff(before: Option<FileState>, after: Option<FileState>) -> FileDiff {
-        diff::file(before, after, DiffAs::Auto, CONTEXT)
+        diff::file(before, after, DiffAs::Auto, DEFAULT_HUNK_CONTEXT)
     }
 
     /// Each file has a different change, with the content git needs to detect it.
@@ -1742,7 +1742,7 @@ mod tests {
             /* before */ None,
             /* after */ state("forced.txt", content),
             DiffAs::Text,
-            CONTEXT,
+            DEFAULT_HUNK_CONTEXT,
         );
         assert_eq!(
             comparable_files(&single(&commits).files),

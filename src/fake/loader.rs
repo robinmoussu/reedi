@@ -27,7 +27,7 @@ use crate::model::Decoration;
 use crate::model::Index;
 use crate::model::NextCommit;
 use crate::model::WorkingDirectory;
-use crate::settings::CONTEXT;
+use crate::settings::DEFAULT_HUNK_CONTEXT;
 
 /// The name of the file of a fake commit holding everything but its files.
 pub const METADATA_FILE: &str = "metadata.toml";
@@ -352,7 +352,7 @@ fn file_diffs(
                 /* before */ state(&versions.before, &versions.before_path),
                 /* after */ state(&versions.after, &versions.after_path),
                 diff_as,
-                CONTEXT,
+                DEFAULT_HUNK_CONTEXT,
             )
         })
         .collect();
@@ -904,7 +904,7 @@ mod tests {
             /* before */ state(&Some(UNMERGED_BEFORE), "b.txt"),
             /* after */ state(&Some(UNMERGED_AFTER), "b.txt"),
             DiffAs::Auto,
-            CONTEXT,
+            DEFAULT_HUNK_CONTEXT,
         );
         let [file] = &working_directory.files[..] else {
             panic!("{} files instead of 1", working_directory.files.len());
