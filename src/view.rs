@@ -2106,7 +2106,7 @@ impl<'a> Rows<'a> {
     fn separator_style(&self, separator: Separator) -> Style {
         match separator {
             Separator::Shown => self.theme.revision_separator,
-            Separator::Hiding => self.theme.hidden_content,
+            Separator::Hiding => self.theme.hidden_revisions,
         }
     }
 }
@@ -9253,6 +9253,41 @@ mod tests {
         };
         assert_eq!(style_in(name, "a.txt"), theme.hidden_content);
         assert_eq!(rows[2].content, Content::Rule(theme.hidden_content));
+    }
+
+    /// The separation lines of the rows of a commit, above and below it, both displayed as
+    /// `separator` says.
+    fn separation_lines(separator: Separator, theme: &Theme) -> (Content, Content) {
+        let folding = RevisionFolding {
+            separator_above: Some(separator),
+            separator_below: Some(separator),
+            ..RevisionFolding::default()
+        };
+        let dates = DateDisplay::for_snapshots();
+        let mut rows = new_rows(/* width */ 80, theme, &dates);
+        rows.folding = &folding;
+        let commit = Revision::Commit(fake::small());
+        rows.revision(&commit).unwrap();
+        let rows = rows.rows;
+        (
+            rows.first().unwrap().content.clone(),
+            rows.last().unwrap().content.clone(),
+        )
+    }
+
+    #[test]
+    fn separation_lines_next_to_hidden_revisions_have_the_hidden_revisions_color() {
+        let theme = Theme::dark();
+        let hidden_revisions = Content::Rule(theme.hidden_revisions);
+        assert_eq!(
+            separation_lines(Separator::Hiding, &theme),
+            (hidden_revisions.clone(), hidden_revisions)
+        );
+        let separator = Content::Rule(theme.revision_separator);
+        assert_eq!(
+            separation_lines(Separator::Shown, &theme),
+            (separator.clone(), separator)
+        );
     }
 
     #[test]

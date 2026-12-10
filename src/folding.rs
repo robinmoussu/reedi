@@ -17,7 +17,7 @@ use crate::model::RevisionGroups;
 pub enum Separator {
     /// In the color of the separators.
     Shown,
-    /// In the color of hidden content: the revisions on its other side are hidden.
+    /// In the color of hidden revisions: the revisions on its other side are hidden.
     Hiding,
 }
 
