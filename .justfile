@@ -1,4 +1,5 @@
-# Targets measuring the performance of `reedi` (see `etc/profiling.md`).
+# Targets measuring the performance of `reedi` (see `etc/profiling.md`), and making a repository
+# to look at its display.
 
 repository := "target/performance-repository"
 # Built with frame pointers, without which perf loses the call stacks. They change `RUSTFLAGS`,
@@ -39,6 +40,10 @@ measure revision="":
 # Display the performance differences between the working tree and `base`.
 compare base="HEAD":
     CARGO_TARGET_DIR={{ scripts_target }} etc/compare.rs {{ base }}
+
+# Create in the empty `directory` a repository whose rebase stops, to look at its display.
+demo-rebase directory:
+    etc/demo-rebase.sh {{ directory }}
 
 # Make git use the hooks of `etc/hooks` (the `commit-msg` hook checks the performance).
 install-hooks:
