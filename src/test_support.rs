@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicBool;
 use ratatui::backend::Backend;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use reediif::diff;
+use reediif::diff::DiffAs;
 use reediif::model::FileDiff;
 
 use crate::config::UnknownSetting;
@@ -14,6 +16,7 @@ use crate::date::DateDisplay;
 use crate::fake;
 use crate::model::Commit;
 use crate::model::Revision;
+use crate::settings::DEFAULT_HUNK_CONTEXT;
 use crate::theme::Theme;
 use crate::view;
 use crate::view::DisplayedRows;
@@ -39,6 +42,28 @@ pub fn short_commits() -> [Commit; 3] {
         fake::rtl_summary(),
         fake::rtl_then_ltr_summary(),
     ]
+}
+
+/// A 40 lines long file `a.txt`, whose lines are `line <number>`, but the lines 10 and 30, in
+/// capitals after the change: two hunks of 7 lines before the change (lines 7 to 13 and 27 to 33),
+/// with 13 unchanged lines between them, 6 above the first and 7 below the last.
+pub fn file_with_two_hunks() -> FileDiff {
+    let before: String = (1..=40).map(|number| format!("line {number}\n")).collect();
+    let after = before
+        .replace("line 10\n", "LINE 10\n")
+        .replace("line 30\n", "LINE 30\n");
+    let state = |content: &'static str| {
+        Some(diff::FileState {
+            path: "a.txt".into(),
+            content: content.as_bytes(),
+        })
+    };
+    diff::file(
+        state(before.leak()),
+        state(after.leak()),
+        DiffAs::Text,
+        DEFAULT_HUNK_CONTEXT,
+    )
 }
 
 /// The only item of `items`.

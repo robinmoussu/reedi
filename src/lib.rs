@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod date;
 pub mod fake;
+pub mod folding;
 pub mod git;
 pub mod invisible;
 pub mod log;

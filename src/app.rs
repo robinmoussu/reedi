@@ -49,6 +49,11 @@ use reedi_crossterm_compat::SetPointerShape;
 
 use crate::config::UnknownSetting;
 use crate::date::DateDisplay;
+use crate::folding;
+use crate::folding::Edge;
+use crate::folding::FileFolding;
+use crate::folding::Foldings;
+use crate::folding::RevisionFolding;
 use crate::log;
 use crate::log::RevisionStream;
 use crate::model::Revisions;
@@ -72,6 +77,7 @@ use crate::view::Anchor;
 use crate::view::Content;
 use crate::view::DisplayedRows;
 use crate::view::ErrorModal;
+use crate::view::FoldTarget;
 use crate::view::Mode;
 use crate::view::PairsCache;
 use crate::view::Row;
@@ -87,6 +93,9 @@ const ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How often the syntax colors computed and the grammars built in the background are checked.
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The longest time between the two left presses on a row of a double click.
+const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(500);
 
 /// What a key press or a mouse event does in review mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +134,12 @@ enum Action {
     PreviousFile,
     /// A left click on the row of this index.
     SetCursor(usize),
+    /// `+`.
+    Expand,
+    /// `-`.
+    Collapse,
+    /// A double click, on the row of the cursor.
+    ToggleFolding,
     /// A digit of the number repeating the next command.
     Digit(u8),
     Quit,
@@ -260,7 +275,13 @@ fn navigate(
             height,
         ),
         Action::SetCursor(row_index) => viewport.cursor = row_index,
-        Action::Digit(_) | Action::Quit | Action::Suspend | Action::ClearScreen => {}
+        Action::Digit(_)
+        | Action::Quit
+        | Action::Suspend
+        | Action::ClearScreen
+        | Action::Expand
+        | Action::Collapse
+        | Action::ToggleFolding => {}
     }
 }
 
@@ -398,6 +419,11 @@ pub fn run(
     };
     let revisions = stream.revisions();
     let revisions = &*revisions;
+    let foldings = Foldings::new(
+        (0..revisions.len())
+            .map(|revision_index| folding::default_folding(revision_index, revisions.len()))
+            .collect(),
+    );
     let pairs_cache = PairsCache::new(revisions.len());
     // By revision, its estimated number of lines once loaded (see
     // [`view::estimated_lines_count()`]).
@@ -438,6 +464,7 @@ pub fn run(
             }));
             let rows_inputs = RowsInputs {
                 revisions,
+                foldings: &foldings,
                 pairs_cache: &pairs_cache,
                 theme: &settings.theme,
                 dates: &settings.dates,
@@ -450,8 +477,7 @@ pub fn run(
                 for &revision_index in &loaded_indexes {
                     lines_counts[revision_index] = Some(view::estimated_lines_count(
                         &revisions[revision_index],
-                        revision_index,
-                        revisions.len(),
+                        &foldings.get(revision_index),
                     ));
                 }
                 let all_loaded = stream.all_loaded();
@@ -532,6 +558,18 @@ pub fn run(
                     job.set_focus(focus_index);
                     let drained = drain(&job.built);
                     for built in drained.messages {
+                        // Rows built before a change of the folding are built again.
+                        if !foldings.is_current(built.revision_index, &built.folding) {
+                            if !job_rows_built(
+                                &displayed,
+                                rewrapped.as_ref(),
+                                job.widths,
+                                built.revision_index,
+                            ) {
+                                job.add(built.revision_index);
+                            }
+                            continue;
+                        }
                         let revision_rows = match built.rows {
                             Ok(revision_rows) => revision_rows,
                             Err(RowsError::TooNarrow(error)) => {
@@ -597,8 +635,11 @@ pub fn run(
                     pending_modals.extend(warnings);
                     for built in built_rows {
                         pending_rows[built.revision_index] = false;
-                        // Rows built for other widths are dropped, and built again if needed.
-                        if displayed.widths == built.widths {
+                        // Rows built for other widths, or before a change of the folding, are
+                        // dropped, and built again if needed.
+                        if displayed.widths == built.widths
+                            && foldings.is_current(built.revision_index, &built.folding)
+                        {
                             let revision_rows = match built.rows {
                                 Ok(result) => result,
                                 Err(RowsError::TooNarrow(error)) => {
@@ -830,18 +871,30 @@ pub fn run(
                 }
                 let builder = RowsBuilder::new(rows_inputs, syntax, rows_job.as_ref());
                 if let Event::Mouse(mouse_event) = event {
-                    if let Some(action) =
-                        mouse.apply(&mouse_event, &displayed.rows, viewport, widths, height)
-                    {
-                        waiting = navigate_or_wait(
-                            &mut displayed,
-                            action,
+                    match mouse.apply(&mouse_event, &displayed.rows, viewport, widths, height) {
+                        Some(Action::ToggleFolding) => fold(
+                            Action::ToggleFolding,
                             /* count */ None,
+                            &mut displayed,
+                            rewrapped.as_mut(),
                             &mut viewport,
-                            height,
                             &builder,
-                            &stream,
-                        )?;
+                            settings.expand_context,
+                            &mut lines_counts,
+                        )
+                        .map_err(not_built_error)?,
+                        Some(action) => {
+                            waiting = navigate_or_wait(
+                                &mut displayed,
+                                action,
+                                /* count */ None,
+                                &mut viewport,
+                                height,
+                                &builder,
+                                &stream,
+                            )?;
+                        }
+                        None => {}
                     }
                     if mouse.pointer_shape != displayed_pointer_shape {
                         execute!(io::stdout(), SetPointerShape(mouse.pointer_shape))?;
@@ -856,6 +909,17 @@ pub fn run(
                     }
                     // The next frame draws the whole screen.
                     Some((Action::ClearScreen, _)) => clear_screen(terminal)?,
+                    Some((action @ (Action::Expand | Action::Collapse), count)) => fold(
+                        action,
+                        count,
+                        &mut displayed,
+                        rewrapped.as_mut(),
+                        &mut viewport,
+                        &builder,
+                        settings.expand_context,
+                        &mut lines_counts,
+                    )
+                    .map_err(not_built_error)?,
                     Some((action, count)) => {
                         waiting = navigate_or_wait(
                             &mut displayed,
@@ -1063,6 +1127,164 @@ fn navigate_or_wait(
     }
 }
 
+/// The error of rows that can't be built at once, outside of a movement.
+fn not_built_error(error: NotBuilt) -> io::Error {
+    match error {
+        NotBuilt::TooNarrow(error) => io::Error::other(error),
+        NotBuilt::NotLoaded(_) => unreachable!("the revision of the cursor is loaded"),
+    }
+}
+
+/// Whether the rows of the revision `revision_index` are built in the rows wrapped for `widths`
+/// (`displayed`, or `rewrapped` if any): those the job building rows for `widths` builds.
+fn job_rows_built(
+    displayed: &WrappedRows,
+    rewrapped: Option<&WrappedRows>,
+    widths: Widths,
+    revision_index: usize,
+) -> bool {
+    [Some(displayed), rewrapped]
+        .into_iter()
+        .flatten()
+        .filter(|rows| rows.widths == widths)
+        .any(|rows| rows.rows.is_built(revision_index))
+}
+
+/// Apply `action` (`+`, `-` or a double click), with `count`, to what the cursor of `viewport` is
+/// on in `displayed`:
+/// - on the name of a file (or the rule below it), `+` shows its hunks with their own context
+///   lines, `-` hides them, and a double click does what `+` or `-` would change;
+/// - on a hunk, `+` displays `count` times `expand_context` more unchanged lines on the side the
+///   cursor is closer to (below on a tie), and `-` hides on that side the extra unchanged lines
+///   between the edge and the line of the cursor, at least `count` times `expand_context`; a
+///   double click on the first or last row of the hunk is `+` above or below it, elsewhere `-`.
+///
+/// The rows of the revision are built again at once with `builder`, its estimated number of lines
+/// updated in `lines_counts`, and those of `rewrapped` built again later. The cursor stays on its
+/// line, at the same screen position (unless the first or last row stops the screen): if `-`
+/// hides it, it goes to the nearest line left towards the changes.
+///
+/// Fails like [`WrappedRows::build_now()`].
+#[allow(clippy::too_many_arguments)]
+fn fold(
+    action: Action,
+    count: Option<usize>,
+    displayed: &mut WrappedRows,
+    rewrapped: Option<&mut WrappedRows>,
+    viewport: &mut Viewport,
+    builder: &RowsBuilder,
+    expand_context: usize,
+    lines_counts: &mut [Option<usize>],
+) -> Result<(), NotBuilt> {
+    let rows = &displayed.rows;
+    let cursor = viewport.cursor;
+    let Some(target) = view::fold_target(rows, cursor) else {
+        return Ok(());
+    };
+    let foldings = builder.inputs.foldings;
+    let revision_index = match target {
+        FoldTarget::FileName { revision_index, .. } | FoldTarget::Hunk { revision_index, .. } => {
+            revision_index
+        }
+    };
+    let revision = &builder.inputs.revisions[revision_index];
+    let files = view::displayed_files(revision);
+    let mut folding = (*foldings.get(revision_index)).clone();
+    let mut towards = None;
+    match target {
+        FoldTarget::FileName { file_index, .. } => {
+            let file_folding = folding.files.entry(file_index).or_default();
+            let shows = match action {
+                Action::Expand => true,
+                Action::Collapse => false,
+                _ => file_folding.hidden,
+            };
+            if shows {
+                *file_folding = FileFolding::default();
+            } else {
+                file_folding.hidden = true;
+            }
+        }
+        FoldTarget::Hunk {
+            file_index,
+            displayed_hunk_index,
+            row_indexes,
+            ..
+        } => {
+            let file = &files[file_index];
+            let before_lines_count = view::before_lines_count(file);
+            let extra_contexts = folding.extra_contexts(file_index, file.hunks.len());
+            let displayed_hunks =
+                folding::displayed_hunks(&file.hunks, &extra_contexts, before_lines_count);
+            let Some(displayed_hunk) = displayed_hunks.get(displayed_hunk_index) else {
+                return Ok(());
+            };
+            let (first, last) = (*row_indexes.start(), *row_indexes.end());
+            let closest = if cursor - first < last - cursor {
+                Edge::Top
+            } else {
+                Edge::Bottom
+            };
+            let (expands, edge) = match action {
+                Action::Expand => (true, closest),
+                Action::Collapse => (false, closest),
+                _ if cursor == first => (true, Edge::Top),
+                _ if cursor == last => (true, Edge::Bottom),
+                _ => (false, closest),
+            };
+            let lines_count = expand_context.saturating_mul(count.unwrap_or(1));
+            let file_extra_contexts =
+                &mut folding.files.entry(file_index).or_default().extra_contexts;
+            if expands {
+                folding::expand(
+                    &file.hunks,
+                    before_lines_count,
+                    displayed_hunk,
+                    edge,
+                    lines_count,
+                    file_extra_contexts,
+                );
+            } else {
+                // The lines between the edge and the line of the cursor, included.
+                let to_cursor_count = match edge {
+                    Edge::Top => rows[cursor].line_index - rows[first].line_index + 1,
+                    Edge::Bottom => rows[last].line_index - rows[cursor].line_index + 1,
+                };
+                folding::collapse(
+                    displayed_hunk,
+                    edge,
+                    lines_count.max(to_cursor_count),
+                    file_extra_contexts,
+                );
+                towards = Some(edge);
+            }
+        }
+    }
+    if !foldings.set(revision_index, folding) {
+        return Ok(());
+    }
+    let key = view::row_key(rows, cursor);
+    let screen_row = cursor.saturating_sub(viewport.top);
+    displayed.rebuild(revision_index, viewport, builder)?;
+    if let Some(rewrapped) = rewrapped {
+        rewrapped.rows.unbuild(revision_index);
+        if let Some(rows_job) = builder.rows_job
+            && rows_job.widths == rewrapped.widths
+        {
+            rows_job.add(revision_index);
+        }
+    }
+    lines_counts[revision_index] = Some(view::estimated_lines_count(
+        revision,
+        &foldings.get(revision_index),
+    ));
+    if let Some(row_index) = key.and_then(|key| view::find_row_key(&displayed.rows, key, towards)) {
+        viewport.cursor = row_index;
+        viewport.top = row_index.saturating_sub(screen_row);
+    }
+    Ok(())
+}
+
 /// Whether `event` only moves the cursor or the screen, or does nothing: a key release, a key
 /// press of a movement or of a digit, or a turn of the mouse wheel.
 fn is_movement(event: &Event) -> bool {
@@ -1141,6 +1363,7 @@ struct Widths {
 #[derive(Clone, Copy)]
 struct RowsInputs<'env> {
     revisions: &'env Revisions,
+    foldings: &'env Foldings,
     pairs_cache: &'env PairsCache,
     theme: &'env Theme,
     dates: &'env DateDisplay,
@@ -1166,6 +1389,8 @@ enum ColorEvent {
 struct BuiltRows {
     revision_index: usize,
     widths: Widths,
+    /// What is shown of the revision in the rows.
+    folding: Arc<RevisionFolding>,
     /// The syntax of the revision they are built with, if it was computed.
     syntax: Option<Arc<RevisionSyntax>>,
     /// See [`view::revision_rows()`].
@@ -1811,8 +2036,8 @@ fn drain<T>(receiver: &Receiver<T>) -> Drained<T> {
     }
 }
 
-/// Build the rows of the revision `revision_index` of `inputs` for `widths`, with its syntax in
-/// `syntax`, if any, until `cancellation` is set.
+/// Build the rows of the revision `revision_index` of `inputs` for `widths`, shown as its current
+/// folding says, with its syntax in `syntax`, if any, until `cancellation` is set.
 fn build_rows(
     inputs: RowsInputs,
     syntax: Option<&RevisionsSyntax>,
@@ -1821,10 +2046,11 @@ fn build_rows(
     cancellation: &AtomicBool,
 ) -> BuiltRows {
     let revision_syntax = syntax.and_then(|syntax| syntax.get(revision_index));
+    let folding = inputs.foldings.get(revision_index);
     let rows = view::revision_rows(
         &inputs.revisions[revision_index],
         revision_index,
-        inputs.revisions.len(),
+        &folding,
         inputs.pairs_cache,
         widths.width,
         widths.left_width,
@@ -1837,6 +2063,7 @@ fn build_rows(
     BuiltRows {
         revision_index,
         widths,
+        folding,
         syntax: revision_syntax,
         rows,
     }
@@ -2029,10 +2256,23 @@ impl WrappedRows {
         syntax: Option<Arc<RevisionSyntax>>,
         viewport: &mut Viewport,
     ) -> bool {
-        let old_len = self.rows.revision_rows(revision_index).len();
-        if old_len > 0 && syntax.is_none() {
+        if self.rows.is_built(revision_index) && syntax.is_none() {
             return false;
         }
+        self.replace(revision_index, rows, syntax, viewport);
+        true
+    }
+
+    /// Set the rows of the revision `revision_index` to `rows`, built with `syntax`, moving
+    /// `viewport` with the rows it is on.
+    fn replace(
+        &mut self,
+        revision_index: usize,
+        rows: Vec<Row>,
+        syntax: Option<Arc<RevisionSyntax>>,
+        viewport: &mut Viewport,
+    ) {
+        let old_len = self.rows.revision_rows(revision_index).len();
         let start = self.rows.revision_start(revision_index);
         let len = self.rows.len();
         let new_len = rows.len();
@@ -2050,30 +2290,25 @@ impl WrappedRows {
         };
         viewport.top = new_row_index(viewport.top);
         viewport.cursor = new_row_index(viewport.cursor);
-        true
     }
 
-    /// Build at once the rows of the revision `revision_index` with `builder`, unless they are
-    /// built, moving `viewport` with the rows it is on.
+    /// Build again at once with `builder` the rows of the revision `revision_index`, as its
+    /// current folding says, moving `viewport` with the rows it is on. A hidden revision has no
+    /// rows.
     ///
-    /// Fails if a text area outside of the hunks is too narrow to display a grapheme cluster of
-    /// its line, or if the revision is not loaded.
-    fn build_now(
+    /// Fails like [`Self::build_now()`].
+    fn rebuild(
         &mut self,
         revision_index: usize,
         viewport: &mut Viewport,
         builder: &RowsBuilder,
     ) -> Result<(), NotBuilt> {
-        if self.rows.is_built(revision_index) {
+        if builder.inputs.foldings.get(revision_index).hidden {
+            self.replace(revision_index, Vec::new(), None, viewport);
             return Ok(());
         }
         if builder.inputs.revisions.get(revision_index).is_none() {
             return Err(NotBuilt::NotLoaded(revision_index));
-        }
-        if let Some(rows_job) = builder.rows_job
-            && rows_job.widths == self.widths
-        {
-            rows_job.skip(revision_index);
         }
         let not_cancelled = AtomicBool::new(false);
         let built = build_rows(
@@ -2088,8 +2323,30 @@ impl WrappedRows {
             Err(RowsError::TooNarrow(error)) => return Err(NotBuilt::TooNarrow(error)),
             Err(RowsError::Cancelled) => unreachable!("the rows are not cancelled"),
         };
-        self.build(revision_index, rows, built.syntax, viewport);
+        self.replace(revision_index, rows, built.syntax, viewport);
         Ok(())
+    }
+
+    /// Build at once the rows of the revision `revision_index` with `builder`, unless they are
+    /// built, moving `viewport` with the rows it is on.
+    ///
+    /// Fails if a text area outside of the hunks is too narrow to display a grapheme cluster of
+    /// its line, or if the revision is shown and not loaded.
+    fn build_now(
+        &mut self,
+        revision_index: usize,
+        viewport: &mut Viewport,
+        builder: &RowsBuilder,
+    ) -> Result<(), NotBuilt> {
+        if self.rows.is_built(revision_index) {
+            return Ok(());
+        }
+        if let Some(rows_job) = builder.rows_job
+            && rows_job.widths == self.widths
+        {
+            rows_job.skip(revision_index);
+        }
+        self.rebuild(revision_index, viewport, builder)
     }
 
     /// Build at once with `builder` the missing revisions next to the revisions built around the
@@ -2341,6 +2598,9 @@ struct Mouse {
     /// rows are rewrapped, until they are wrapped for the applied ratio.
     drag_anchor: Option<Anchor>,
     pointer_shape: PointerShape,
+    /// The row of the last left press that set the cursor, and when it happened, until a double
+    /// click uses it.
+    last_left_press: Option<(usize, Instant)>,
 }
 
 impl Mouse {
@@ -2355,7 +2615,8 @@ impl Mouse {
     /// Pressing the left button on the separator of a split row starts dragging it: the separator
     /// follows the mouse until the button is released. The pointer has the
     /// [`PointerShape::ColResize`] shape over the separator and while dragging it. Pressing it
-    /// anywhere else on a row sets the cursor on that row.
+    /// anywhere else on a row sets the cursor on that row, unless it was pressed on the same row
+    /// less than `DOUBLE_CLICK_DELAY` before: it is then a double click.
     fn apply(
         &mut self,
         event: &MouseEvent,
@@ -2391,7 +2652,20 @@ impl Mouse {
             MouseEventKind::Down(MouseButton::Left)
                 if row < height && viewport.top + row < rows.len() =>
             {
-                Some(Action::SetCursor(viewport.top + row))
+                let row_index = viewport.top + row;
+                let now = Instant::now();
+                match self.last_left_press.take() {
+                    Some((pressed_row_index, pressed))
+                        if pressed_row_index == row_index
+                            && now - pressed <= DOUBLE_CLICK_DELAY =>
+                    {
+                        Some(Action::ToggleFolding)
+                    }
+                    _ => {
+                        self.last_left_press = Some((row_index, now));
+                        Some(Action::SetCursor(row_index))
+                    }
+                }
             }
             MouseEventKind::ScrollDown => Some(Action::ScrollDown),
             MouseEventKind::ScrollUp => Some(Action::ScrollUp),
@@ -2477,6 +2751,8 @@ fn action(event: &Event) -> Option<Action> {
             Some(Action::PreviousFile)
         }
         (KeyCode::Char(c @ '0'..='9'), KeyModifiers::NONE) => Some(Action::Digit(c as u8 - b'0')),
+        (KeyCode::Char('+'), KeyModifiers::NONE | KeyModifiers::SHIFT) => Some(Action::Expand),
+        (KeyCode::Char('-'), KeyModifiers::NONE) => Some(Action::Collapse),
         (KeyCode::Char('q'), KeyModifiers::NONE) => Some(Action::Quit),
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => Some(Action::Quit),
         (KeyCode::Char('z'), KeyModifiers::CONTROL) => Some(Action::Suspend),
@@ -2522,6 +2798,7 @@ mod tests {
     use crate::settings::SCROLLOFF;
     use crate::test_support::fifty_fifty_left_width;
     use crate::test_support::file_name_row_indexes;
+    use crate::test_support::file_with_two_hunks;
     use crate::test_support::header_row_indexes;
     use crate::test_support::revisions_of;
     use crate::test_support::rows_of;
@@ -2575,6 +2852,16 @@ mod tests {
     fn q_and_ctrl_c_quit() {
         assert_eq!(action(&key(KeyCode::Char('q'))), Some(Action::Quit));
         assert_eq!(action(&ctrl('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn plus_expands_and_minus_collapses() {
+        assert_eq!(action(&key(KeyCode::Char('+'))), Some(Action::Expand));
+        assert_eq!(
+            action(&press(KeyCode::Char('+'), KeyModifiers::SHIFT)),
+            Some(Action::Expand)
+        );
+        assert_eq!(action(&key(KeyCode::Char('-'))), Some(Action::Collapse));
     }
 
     #[test]
@@ -2646,8 +2933,14 @@ mod tests {
         let theme = Theme::monochrome();
         let dates = DateDisplay::for_snapshots();
         let pairs_cache = PairsCache::new(revisions.len());
+        let foldings = Foldings::new(
+            (0..revisions.len())
+                .map(|revision_index| folding::default_folding(revision_index, revisions.len()))
+                .collect(),
+        );
         test(RowsInputs {
             revisions,
+            foldings: &foldings,
             pairs_cache: &pairs_cache,
             theme: &theme,
             dates: &dates,
@@ -3282,6 +3575,46 @@ mod tests {
         assert_eq!(
             apply_at(
                 &mut Mouse::default(),
+                mouse_event(MouseEventKind::Down(LEFT), 0, 3),
+                &rows,
+                viewport
+            ),
+            Some(Action::SetCursor(5))
+        );
+    }
+
+    #[test]
+    fn second_left_press_on_the_same_row_is_a_double_click() {
+        let (rows, _) = rows_with_a_split_row();
+        let viewport = Viewport { cursor: 0, top: 2 };
+        let mut mouse = Mouse::default();
+        let mut press_at = |row| {
+            apply_at(
+                &mut mouse,
+                mouse_event(MouseEventKind::Down(LEFT), 0, row),
+                &rows,
+                viewport,
+            )
+        };
+        assert_eq!(press_at(3), Some(Action::SetCursor(5)));
+        assert_eq!(press_at(3), Some(Action::ToggleFolding));
+        // A third press starts another double click.
+        assert_eq!(press_at(3), Some(Action::SetCursor(5)));
+        assert_eq!(press_at(4), Some(Action::SetCursor(6)));
+    }
+
+    #[test]
+    fn left_presses_too_far_apart_are_not_a_double_click() {
+        let (rows, _) = rows_with_a_split_row();
+        let viewport = Viewport { cursor: 0, top: 2 };
+        let long_ago = Instant::now().checked_sub(DOUBLE_CLICK_DELAY * 2).unwrap();
+        let mut mouse = Mouse {
+            last_left_press: Some((5, long_ago)),
+            ..Mouse::default()
+        };
+        assert_eq!(
+            apply_at(
+                &mut mouse,
                 mouse_event(MouseEventKind::Down(LEFT), 0, 3),
                 &rows,
                 viewport
@@ -4877,5 +5210,202 @@ mod tests {
         };
         assert_eq!(next(Parsing::InProgress), None);
         assert_eq!(next(Parsing::Done), Some(key(KeyCode::Char('G'))));
+    }
+
+    /// Number of lines `+` displays in the tests: fewer than the lines around the hunks of
+    /// [`file_with_two_hunks()`].
+    const EXPAND_CONTEXT: usize = 4;
+
+    /// A commit whose only file is [`file_with_two_hunks()`].
+    fn commit_with_two_hunks() -> Revision {
+        let mut commit = fake::small();
+        commit.files = vec![file_with_two_hunks()];
+        Revision::Commit(commit)
+    }
+
+    /// Where the cursor is put before an action of [`folded()`]: on the row of a line of a hunk,
+    /// by its number before the change, or on the name of the first file.
+    #[derive(Clone, Copy)]
+    enum CursorOn {
+        Line(u32),
+        FileName,
+    }
+
+    /// Apply each of `actions` (with its count) to all the rows of `revisions`, after putting the
+    /// cursor where it says, with the screen at the top. Return the rows, the viewport and the
+    /// folding of the first revision.
+    fn folded(
+        revisions: &[Revision],
+        actions: &[(CursorOn, Action, Option<usize>)],
+    ) -> (DisplayedRows, Viewport, RevisionFolding) {
+        let all_revision_indexes: Vec<_> = (0..revisions.len()).collect();
+        let mut rows = partially_built(revisions, &all_revision_indexes);
+        let mut viewport = Viewport::default();
+        let mut lines_counts = vec![None; revisions.len()];
+        let folding = with_inputs_returning(revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
+            for &(cursor_on, action, count) in actions {
+                let cursor = match cursor_on {
+                    CursorOn::Line(number) => row_of_line(&rows.rows, number),
+                    CursorOn::FileName => file_name_row(&rows.rows),
+                };
+                viewport = Viewport { cursor, top: 0 };
+                fold(
+                    action,
+                    count,
+                    &mut rows,
+                    /* rewrapped */ None,
+                    &mut viewport,
+                    &builder,
+                    EXPAND_CONTEXT,
+                    &mut lines_counts,
+                )
+                .unwrap();
+            }
+            (*inputs.foldings.get(0)).clone()
+        });
+        (rows.rows, viewport, folding)
+    }
+
+    /// Return what `test` returns with the inputs of the rows of `revisions`.
+    fn with_inputs_returning<R>(revisions: &[Revision], test: impl FnOnce(RowsInputs) -> R) -> R {
+        with_loaded_inputs(&Revisions::from(revisions.to_vec()), test)
+    }
+
+    /// Index of the first row of `rows` displaying the line numbered `number` before the change.
+    fn row_of_line(rows: &DisplayedRows, number: u32) -> usize {
+        (0..rows.len())
+            .find(|&index| {
+                rows[index].line_numbers.before.map(|before| before.get()) == Some(number)
+            })
+            .unwrap_or_else(|| panic!("no row displays the line {number}"))
+    }
+
+    /// Index of the first row of the name of the first file of `rows`.
+    fn file_name_row(rows: &DisplayedRows) -> usize {
+        view::first_file_name_rows(rows).next().unwrap()
+    }
+
+    /// The numbers before the change of the lines displayed by `rows`.
+    fn displayed_numbers(rows: &DisplayedRows) -> Vec<u32> {
+        let mut numbers: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.line_numbers.before.map(|number| number.get()))
+            .collect();
+        numbers.dedup();
+        numbers
+    }
+
+    #[test]
+    fn minus_on_a_file_name_hides_its_hunks_and_plus_shows_them_with_their_own_context() {
+        let revisions = [commit_with_two_hunks()];
+        let rows = rows_of_revisions(&revisions, /* width */ 110);
+        let (hidden, viewport, folding) =
+            folded(&revisions, &[(CursorOn::FileName, Action::Collapse, None)]);
+        assert!(folding.is_file_hidden(0));
+        assert!(displayed_numbers(&hidden).is_empty());
+        // The cursor stays on the name.
+        assert_eq!(viewport.cursor, file_name_row(&rows));
+        // `+` on the name of a shown file resets the context of its hunks.
+        let (shown, _, folding) = folded(
+            &revisions,
+            &[
+                (CursorOn::Line(8), Action::Expand, None),
+                (CursorOn::FileName, Action::Collapse, None),
+                (CursorOn::FileName, Action::Expand, None),
+            ],
+        );
+        assert!(!folding.is_file_hidden(0));
+        assert_eq!(shown, rows);
+    }
+
+    #[test]
+    fn double_click_on_a_file_name_toggles_its_hunks() {
+        let revisions = [commit_with_two_hunks()];
+        let rows = rows_of_revisions(&revisions, /* width */ 110);
+        let double_click = (CursorOn::FileName, Action::ToggleFolding, None);
+        let (_, _, folding) = folded(&revisions, &[double_click]);
+        assert!(folding.is_file_hidden(0));
+        let (shown, _, _) = folded(&revisions, &[double_click, double_click]);
+        assert_eq!(shown, rows);
+    }
+
+    #[test]
+    fn plus_on_a_hunk_displays_more_lines_on_the_side_closer_to_the_cursor() {
+        let revisions = [commit_with_two_hunks()];
+        let rows = rows_of_revisions(&revisions, /* width */ 110);
+        // The line 8 is the second line of the first hunk (7 to 13).
+        let (expanded, viewport, _) =
+            folded(&revisions, &[(CursorOn::Line(8), Action::Expand, None)]);
+        assert_eq!(
+            displayed_numbers(&expanded)[..11],
+            [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        );
+        // The cursor stays on its line, at the same screen position.
+        assert_eq!(viewport.cursor, row_of_line(&expanded, 8));
+        assert_eq!(viewport.cursor - viewport.top, row_of_line(&rows, 8));
+        // The line 12 is closer to the bottom of the hunk.
+        let (expanded, _, _) = folded(&revisions, &[(CursorOn::Line(12), Action::Expand, None)]);
+        assert_eq!(row_of_line(&expanded, 17), row_of_line(&expanded, 13) + 4);
+        // A count displays as many times more lines, up to the start of the file.
+        let (_, _, folding) = folded(&revisions, &[(CursorOn::Line(8), Action::Expand, Some(2))]);
+        assert_eq!(folding.extra_contexts(0, 2)[0].above, 6);
+    }
+
+    #[test]
+    fn plus_merges_hunks_whose_lines_meet() {
+        let revisions = [commit_with_two_hunks()];
+        // 16 lines would go past the second hunk, 13 lines below the first.
+        let (expanded, _, folding) =
+            folded(&revisions, &[(CursorOn::Line(12), Action::Expand, Some(4))]);
+        assert_eq!(folding.extra_contexts(0, 2)[0].below, 13);
+        assert!(matches!(
+            view::fold_target(&expanded, row_of_line(&expanded, 30)),
+            Some(FoldTarget::Hunk { displayed_hunk_index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn minus_on_a_hunk_hides_the_extra_lines_from_its_edge_to_the_cursor() {
+        let revisions = [commit_with_two_hunks()];
+        // 8 lines below the first hunk: 14 to 21.
+        let expand = (CursorOn::Line(12), Action::Expand, Some(2));
+        // From the edge to the line 15: 7 lines.
+        let (collapsed, viewport, folding) = folded(
+            &revisions,
+            &[expand, (CursorOn::Line(15), Action::Collapse, None)],
+        );
+        assert_eq!(folding.extra_contexts(0, 2)[0].below, 1);
+        // The line of the cursor is hidden: it goes to the nearest line towards the changes.
+        assert_eq!(viewport.cursor, row_of_line(&collapsed, 14));
+        // From the edge to the line 20: 2 lines, fewer than `EXPAND_CONTEXT`.
+        let (collapsed, viewport, folding) = folded(
+            &revisions,
+            &[expand, (CursorOn::Line(20), Action::Collapse, None)],
+        );
+        assert_eq!(folding.extra_contexts(0, 2)[0].below, 4);
+        assert_eq!(viewport.cursor, row_of_line(&collapsed, 17));
+    }
+
+    #[test]
+    fn double_click_on_the_first_or_last_row_of_a_hunk_displays_more_lines_there() {
+        let revisions = [commit_with_two_hunks()];
+        let rows = rows_of_revisions(&revisions, /* width */ 110);
+        let double_click = |number| (CursorOn::Line(number), Action::ToggleFolding, None);
+        let (_, _, folding) = folded(&revisions, &[double_click(7), double_click(13)]);
+        assert_eq!(
+            folding.extra_contexts(0, 2)[0],
+            folding::ExtraContext { above: 4, below: 4 }
+        );
+        // Elsewhere, it hides lines.
+        let (collapsed, _, _) = folded(
+            &revisions,
+            &[
+                double_click(7),
+                (CursorOn::Line(5), Action::ToggleFolding, None),
+            ],
+        );
+        assert_eq!(collapsed, rows);
     }
 }

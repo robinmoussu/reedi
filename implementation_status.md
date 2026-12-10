@@ -758,12 +758,12 @@ version 0.0.15: improved navigation
   the todo list entries; the line is gray while they are hidden. Entries naming a commit look like
   commits, with the action before the hash; the others show the action, their line and their
   comments. Status bar: `todo $x/$y: …`
-- [ ] `+`/`-`/double click on hunks: the side is the one of the hunk the cursor is closer to (in
+- [-] `+`/`-`/double click on hunks: the side is the one of the hunk the cursor is closer to (in
   rows); `-` hides the lines between that edge and the cursor, at least `expand-context`, keeping
   `default-hunk-context` context lines
-- [ ] `+`/`-`/double click on file names; the name and rule of a hidden file are gray; `+` resets
+- [x] `+`/`-`/double click on file names; the name and rule of a hidden file are gray; `+` resets
   the context of its hunks
-- [ ] the gray of hidden content is a color setting
+- [x] the gray of hidden content is a color setting
 - [ ] `f`/`F` also stops at commit boundaries
 
 - [ ] implement search

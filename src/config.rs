@@ -5,6 +5,7 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -43,6 +44,8 @@ pub struct Config {
     pub syntax_theme: Option<SyntaxTheme>,
     /// Whether the missing grammars are fetched and built in the background.
     pub build_grammars: Option<bool>,
+    /// Number of unchanged lines `+` on a hunk displays, and `-` hides at least.
+    pub expand_context: Option<NonZeroUsize>,
 }
 
 /// A setting of the config file that reedi does not know, with its value.
@@ -265,6 +268,16 @@ mod tests {
         assert_eq!(build_grammars("build-grammars = false"), Some(false));
         assert_eq!(build_grammars(""), None);
         assert!(parse("build-grammars = \"no\"").is_err());
+    }
+
+    #[test]
+    fn expand_context_is_a_positive_integer() {
+        let expand_context = |text| parse(text).unwrap().config.expand_context;
+        assert_eq!(expand_context("expand-context = 20"), NonZeroUsize::new(20));
+        assert_eq!(expand_context(""), None);
+        assert!(parse("expand-context = 0").is_err());
+        assert!(parse("expand-context = -1").is_err());
+        assert!(parse("expand-context = \"10\"").is_err());
     }
 
     #[test]

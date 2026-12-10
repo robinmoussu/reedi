@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process;
 use std::process::ExitCode;
@@ -25,6 +26,7 @@ use reedi::date::DateFormat;
 use reedi::date::Environment;
 use reedi::git;
 use reedi::log;
+use reedi::settings::DEFAULT_EXPAND_CONTEXT;
 use reedi::settings::Settings;
 use reedi::state;
 use reedi::syntax;
@@ -124,7 +126,15 @@ fn settings(cli: &Cli) -> Result<(Settings, Option<UnknownSettings>), Box<dyn Er
         path: path.clone(),
         problem: Problem::Invalid(error.to_string()),
     })?;
-    let settings = Settings { theme, syntax, dates: dates(cli)? };
+    let settings = Settings {
+        theme,
+        syntax,
+        dates: dates(cli)?,
+        expand_context: file
+            .config
+            .expand_context
+            .map_or(DEFAULT_EXPAND_CONTEXT, NonZeroUsize::get),
+    };
     let unknown_settings = if file.unknown_settings.is_empty() {
         None
     } else {

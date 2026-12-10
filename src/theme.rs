@@ -162,6 +162,8 @@ pub struct Theme {
     pub status_bar: Style,
     /// The content of the status bar, after the mode.
     pub status_bar_content: Style,
+    /// The line standing for hidden content (`hidden-content-color`).
+    pub hidden_content: Style,
     pub line_markers: LineMarkers,
     /// The colorscheme of the theme, which chooses the theme of the syntax colors (see
     /// [`crate::syntax`]).
@@ -226,6 +228,7 @@ impl Theme {
             review_mode: Style::new().fg(Color::Black).bg(Color::Blue).bold(),
             status_bar: Style::new(),
             status_bar_content: Style::new().fg(Color::Indexed(248)),
+            hidden_content: Style::new().fg(Color::Indexed(248)),
             line_markers: LineMarkers::Blank,
         }
     }
@@ -267,6 +270,7 @@ impl Theme {
             cursor_shade: Shade::Darker,
             status_bar: Style::new().bg(Color::Indexed(252)),
             status_bar_content: Style::new().fg(Color::Indexed(240)),
+            hidden_content: Style::new().fg(Color::Indexed(240)),
             // The colors of git are the same.
             ..Self::dark()
         }
@@ -313,6 +317,7 @@ impl Theme {
             review_mode: Style::new().reversed().bold(),
             status_bar: Style::new(),
             status_bar_content: Style::new(),
+            hidden_content: Style::new().dim(),
             line_markers: LineMarkers::Signs,
         }
     }

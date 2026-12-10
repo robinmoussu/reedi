@@ -1,10 +1,12 @@
 //! Rendering of the revisions and of the status bar.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::iter;
 use std::ops;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::panic;
 use std::path::PathBuf;
 use std::slice;
@@ -50,6 +52,12 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::config::UnknownSetting;
 use crate::date::DateDisplay;
+use crate::folding;
+use crate::folding::DisplayedHunk;
+use crate::folding::Edge;
+use crate::folding::ExtraContext;
+use crate::folding::RevisionFolding;
+use crate::folding::Separator;
 use crate::invisible::FinalCr;
 use crate::invisible::Kind;
 use crate::log;
@@ -235,6 +243,36 @@ pub struct Row {
     /// Index, among the displayed files of the revision, of the file whose name or diff the row
     /// displays. `None` for the other rows.
     pub file_index: Option<NonMaxU32>,
+    /// The numbers of the line of a hunk the row displays (or displays the copies of).
+    pub line_numbers: RowLineNumbers,
+}
+
+/// The numbers of the line of a hunk a row displays, in each version of the file it is in. Both
+/// are `None` for the rows that display no line of a hunk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowLineNumbers {
+    pub before: Option<NonMaxU32>,
+    pub after: Option<NonMaxU32>,
+}
+
+impl RowLineNumbers {
+    /// The numbers `before` and `after`, those too large for a `u32` being dropped.
+    fn new(before: Option<usize>, after: Option<usize>) -> Self {
+        let number = |number: Option<usize>| {
+            number
+                .and_then(|number| u32::try_from(number).ok())
+                .and_then(NonMaxU32::new)
+        };
+        Self {
+            before: number(before),
+            after: number(after),
+        }
+    }
+
+    /// Whether the row displays a line of a hunk.
+    pub fn is_some(self) -> bool {
+        self.before.is_some() || self.after.is_some()
+    }
 }
 
 impl Row {
@@ -266,17 +304,20 @@ impl Row {
 }
 
 /// The rows of all the displayed revisions, stored by revision. The rows of a revision may not be
-/// built yet: it then has no rows (a built revision always has some).
+/// built yet: it then has no rows. A built revision has rows unless it is hidden.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DisplayedRows {
     /// By revision, its rows.
     revisions: Vec<Vec<Row>>,
+    /// By revision, whether its rows are built.
+    built: Vec<bool>,
     /// By revision, the index of its first row among all the rows, then the number of rows.
     starts: Vec<usize>,
 }
 
 impl DisplayedRows {
-    /// The rows whose rows of the revision `revision_index` are `revisions_rows[revision_index]`.
+    /// The rows whose rows of the revision `revision_index` are `revisions_rows[revision_index]`,
+    /// a revision without rows being not built.
     pub fn new(revisions_rows: Vec<Vec<Row>>) -> Self {
         let starts = iter::once(0)
             .chain(revisions_rows.iter().scan(0, |start, rows| {
@@ -284,7 +325,8 @@ impl DisplayedRows {
                 Some(*start)
             }))
             .collect();
-        Self { revisions: revisions_rows, starts }
+        let built = revisions_rows.iter().map(|rows| !rows.is_empty()).collect();
+        Self { revisions: revisions_rows, built, starts }
     }
 
     /// The rows of `revisions_count` revisions, none of them built.
@@ -319,11 +361,11 @@ impl DisplayedRows {
     }
 
     pub fn is_built(&self, revision_index: usize) -> bool {
-        !self.revision_rows(revision_index).is_empty()
+        self.built.get(revision_index).copied().unwrap_or(false)
     }
 
     pub fn all_built(&self) -> bool {
-        self.revisions.iter().all(|rows| !rows.is_empty())
+        self.built.iter().all(|&built| built)
     }
 
     /// The largest range of revisions whose rows are built that contains the revision
@@ -333,14 +375,14 @@ impl DisplayedRows {
         if !self.is_built(revision_index) {
             return revision_index..revision_index;
         }
-        let start = self.revisions[..revision_index]
+        let start = self.built[..revision_index]
             .iter()
-            .rposition(Vec::is_empty)
+            .rposition(|&built| !built)
             .map_or(0, |unbuilt_index| unbuilt_index + 1);
-        let end = self.revisions[revision_index..]
+        let end = self.built[revision_index..]
             .iter()
-            .position(Vec::is_empty)
-            .map_or(self.revisions.len(), |len| revision_index + len);
+            .position(|&built| !built)
+            .map_or(self.built.len(), |len| revision_index + len);
         start..end
     }
 
@@ -417,12 +459,25 @@ impl DisplayedRows {
     /// Replace the rows of the revision `revision_index` by `rows` (which builds them if they are
     /// not built yet), if it is displayed.
     pub fn replace_revision_rows(&mut self, revision_index: usize, rows: Vec<Row>) {
+        self.set_revision_rows(revision_index, rows, /* built */ true);
+    }
+
+    /// Remove the rows of the revision `revision_index`, which is no longer built, if it is
+    /// displayed.
+    pub fn unbuild(&mut self, revision_index: usize) {
+        self.set_revision_rows(revision_index, Vec::new(), /* built */ false);
+    }
+
+    /// Replace the rows of the revision `revision_index` by `rows`, built or not as `built` says, if
+    /// it is displayed.
+    fn set_revision_rows(&mut self, revision_index: usize, rows: Vec<Row>, built: bool) {
         let Some(revision_rows) = self.revisions.get_mut(revision_index) else {
             return;
         };
         let old_len = revision_rows.len();
         let new_len = rows.len();
         *revision_rows = rows;
+        self.built[revision_index] = built;
         if new_len != old_len {
             for start in &mut self.starts[revision_index + 1..] {
                 *start = *start + new_len - old_len;
@@ -1307,6 +1362,40 @@ fn path_component_parts(path: &str, style: Style) -> Vec<Part> {
         .collect()
 }
 
+/// The lines of the version of `file` before the change, without their newline (a carriage return
+/// before it is kept).
+fn before_lines(file: &FileDiff) -> Vec<&str> {
+    file.texts.before.as_deref().map_or_else(Vec::new, |text| {
+        text.split_inclusive('\n')
+            .map(|line| line.strip_suffix('\n').unwrap_or(line))
+            .collect()
+    })
+}
+
+/// A run of lines of a displayed hunk (see [`folding::Segment`]), with what its rows are built
+/// from.
+enum HunkSegment<'b> {
+    Hunk {
+        hunk: &'b Hunk,
+        pairs: Vec<Pair>,
+        emphasis: Cow<'b, [Vec<Range<usize>>]>,
+        moves: Option<HunkMoves<'b>>,
+    },
+    Context {
+        before_numbers: Range<usize>,
+        offset: isize,
+    },
+}
+
+/// What is shown of a revision displayed alone, while nothing is folded (see
+/// [`folding::default_folding()`]).
+static ONLY_REVISION_FOLDING: RevisionFolding = RevisionFolding {
+    hidden: false,
+    separator_above: None,
+    separator_below: Some(Separator::Shown),
+    files: BTreeMap::new(),
+};
+
 /// Why the rows could not be built.
 #[derive(Debug, PartialEq)]
 pub enum RowsError {
@@ -1328,9 +1417,8 @@ struct Rows<'a> {
     lines_count: usize,
     /// Index of the revision being added, given to each row added.
     revision_index: usize,
-    /// Index of the last revision, the only one followed by a separator: the separator between two
-    /// revisions belongs to the next one.
-    last_revision_index: usize,
+    /// What is shown of the revision being added.
+    folding: &'a RevisionFolding,
     /// Index of the file being added, given to each row added. `None` outside of files.
     file_index: Option<NonMaxU32>,
     width: u16,
@@ -1367,7 +1455,7 @@ impl<'a> Rows<'a> {
             rows: Vec::new(),
             lines_count: 0,
             revision_index: 0,
-            last_revision_index: 0,
+            folding: &ONLY_REVISION_FOLDING,
             file_index: None,
             width,
             left_width,
@@ -1391,6 +1479,7 @@ impl<'a> Rows<'a> {
             anchor_offset: AnchorOffset::Whole(0),
             revision_index: self.revision_index,
             file_index: self.file_index,
+            line_numbers: RowLineNumbers::default(),
         });
         self.lines_count += 1;
     }
@@ -1417,22 +1506,30 @@ impl<'a> Rows<'a> {
                 anchor_offset: AnchorOffset::Whole(start),
                 revision_index,
                 file_index,
+                line_numbers: RowLineNumbers::default(),
             }));
         self.lines_count += 1;
         Ok(())
     }
 
-    /// Add the lines of `hunk`, the `hunk_index`-th of its file, or an error message in their place
-    /// if they cannot be wrapped.
+    /// Add the lines of `displayed`, a displayed hunk of `hunks` (those of the file being added,
+    /// whose lines before the change are `before_lines`), or an error message in their place if
+    /// they cannot be wrapped.
     ///
     /// A carriage return ending a line is replaced if `final_cr` is [`FinalCr::Shown`], and
     /// hidden otherwise.
-    fn hunk(&mut self, hunk_index: usize, hunk: &Hunk, final_cr: FinalCr) -> Result<(), RowsError> {
+    fn displayed_hunk(
+        &mut self,
+        hunks: &[Hunk],
+        displayed: &DisplayedHunk,
+        before_lines: &[&str],
+        final_cr: FinalCr,
+    ) -> Result<(), RowsError> {
         if self.cancellation.load(Ordering::Relaxed) {
             return Err(RowsError::Cancelled);
         }
-        // Each pair of lines displayed side by side is a line (see `Row::line_index`), and so is
-        // `MISSING_NEWLINE`.
+        // Each pair of lines displayed side by side is a line (see `Row::line_index`), and so are
+        // `MISSING_NEWLINE` and each unchanged line of the extra context.
         let file_index = self
             .file_index
             .map(|file_index| usize::try_from(file_index.get()).expect("u32 fits in usize"));
@@ -1441,43 +1538,183 @@ impl<'a> Rows<'a> {
             .as_deref()
             .map_or(&[][..], |revision_syntax| revision_syntax.colors.as_slice());
         let revision_moves = self.moves.clone();
-        let (pairs, emphasis, moves, colors) = match (self.layout, file_index) {
-            (Some(layout), Some(file_index)) => (
-                layout.pairs[file_index][hunk_index].clone(),
-                Cow::Borrowed(layout.emphasis[file_index][hunk_index].as_slice()),
-                revision_moves.as_deref().map(|revision_moves| HunkMoves {
-                    moves: &revision_moves.moves,
-                    emphasis: &revision_moves.emphasis,
-                    line_numbers: &layout.line_numbers,
-                    colors: files_colors,
-                    files: self.files,
-                    file_index,
-                    hunk_index,
-                }),
-                files_colors.get(file_index),
-            ),
-            _ => {
-                let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
-                let emphasis = hunk_emphasis(hunk, &pairs);
-                (pairs, Cow::Owned(emphasis), None, None)
-            }
+        let colors = match (self.layout, file_index) {
+            (Some(_), Some(file_index)) => files_colors.get(file_index),
+            _ => None,
         };
-        let len = pairs.len() + usize::from(missing_newline_kind(hunk).is_some());
-        match self.paired_hunk_rows(hunk, pairs, &emphasis, moves, colors, final_cr) {
-            Ok(rows) => {
-                self.rows.extend(rows);
-                self.lines_count += len;
+        let segments: Vec<_> = folding::segments(hunks, displayed)
+            .into_iter()
+            .map(|segment| match segment {
+                folding::Segment::Hunk(hunk_index) => {
+                    let hunk = &hunks[hunk_index];
+                    let (pairs, emphasis, moves) = match (self.layout, file_index) {
+                        (Some(layout), Some(file_index)) => (
+                            layout.pairs[file_index][hunk_index].clone(),
+                            Cow::Borrowed(layout.emphasis[file_index][hunk_index].as_slice()),
+                            revision_moves.as_deref().map(|revision_moves| HunkMoves {
+                                moves: &revision_moves.moves,
+                                emphasis: &revision_moves.emphasis,
+                                line_numbers: &layout.line_numbers,
+                                colors: files_colors,
+                                files: self.files,
+                                file_index,
+                                hunk_index,
+                            }),
+                        ),
+                        _ => {
+                            let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
+                            let emphasis = hunk_emphasis(hunk, &pairs);
+                            (pairs, Cow::Owned(emphasis), None)
+                        }
+                    };
+                    HunkSegment::Hunk { hunk, pairs, emphasis, moves }
+                }
+                folding::Segment::Context { before_numbers, offset } => {
+                    HunkSegment::Context { before_numbers, offset }
+                }
+            })
+            .collect();
+        let number_width = segments
+            .iter()
+            .map(|segment| match segment {
+                HunkSegment::Hunk { hunk, moves, .. } => line_number_width(hunk).max(
+                    moves
+                        .as_ref()
+                        .map_or(0, |moves| moves.copies_number_width(hunk.lines.len())),
+                ),
+                HunkSegment::Context { before_numbers, offset } => {
+                    let last_before = before_numbers.end - 1;
+                    let last_after = last_before.saturating_add_signed(*offset);
+                    last_before.max(last_after).to_string().len()
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let lens: Vec<_> = segments
+            .iter()
+            .map(|segment| match segment {
+                HunkSegment::Hunk { hunk, pairs, .. } => {
+                    pairs.len() + usize::from(missing_newline_kind(hunk).is_some())
+                }
+                HunkSegment::Context { before_numbers, .. } => before_numbers.len(),
+            })
+            .collect();
+        let start_lines_count = self.lines_count;
+        let mut rows = Vec::new();
+        let mut is_too_narrow = false;
+        for (segment, len) in segments.into_iter().zip(&lens) {
+            let segment_rows = match segment {
+                HunkSegment::Hunk { hunk, pairs, emphasis, moves } => self.paired_hunk_rows(
+                    hunk,
+                    pairs,
+                    &emphasis,
+                    moves,
+                    colors,
+                    number_width,
+                    final_cr,
+                ),
+                HunkSegment::Context { before_numbers, offset } => self.context_rows(
+                    before_lines,
+                    before_numbers,
+                    offset,
+                    colors,
+                    number_width,
+                    final_cr,
+                ),
+            };
+            match segment_rows {
+                Ok(segment_rows) => rows.extend(segment_rows),
+                Err(_) => {
+                    is_too_narrow = true;
+                    break;
+                }
             }
-            Err(_) => {
-                self.text(
-                    &[Part::markup(HUNK_TOO_NARROW, self.theme.error)],
-                    Breaks::Words,
-                )?;
-                // The error message takes the index of the first line.
-                self.lines_count += len.saturating_sub(1);
-            }
+            self.lines_count += len;
+        }
+        self.lines_count = start_lines_count;
+        let len: usize = lens.iter().sum();
+        if is_too_narrow {
+            self.text(
+                &[Part::markup(HUNK_TOO_NARROW, self.theme.error)],
+                Breaks::Words,
+            )?;
+            // The error message takes the index of the first line.
+            self.lines_count += len.saturating_sub(1);
+        } else {
+            self.rows.extend(rows);
+            self.lines_count += len;
         }
         Ok(())
+    }
+
+    /// The rows displaying the unchanged lines `before_numbers` (their numbers before the change,
+    /// those after it being `offset` further) of the file being added, whose lines before the
+    /// change are `before_lines`, with their syntax colors from `colors`, and a line number column
+    /// `number_width` wide.
+    fn context_rows(
+        &self,
+        before_lines: &[&str],
+        before_numbers: Range<usize>,
+        offset: isize,
+        colors: Option<&FileColors>,
+        number_width: usize,
+        final_cr: FinalCr,
+    ) -> Result<Vec<Row>, TooNarrow> {
+        let left_width = usize::from(self.left_width);
+        let right_width = usize::from(self.width - self.left_width);
+        let half = |text: &str, version: Version, number: usize, width| {
+            let syntax_colors = colors.map_or(&[][..], |colors| colors.line(version, number));
+            let parts = emphasized_parts(text, &[], syntax_colors, Style::new(), Style::new());
+            half_rows(
+                &parts,
+                Some((
+                    number.to_string(),
+                    line_number_style(LineKind::Unchanged, self.theme),
+                )),
+                closing_border(HalfRowKind::Line(LineKind::Unchanged), self.theme),
+                Style::new(),
+                number_width,
+                width,
+                final_cr,
+                self.theme,
+            )
+        };
+        let mut rows = Vec::new();
+        for (index, before_number) in before_numbers.enumerate() {
+            let text = before_lines.get(before_number - 1).copied().unwrap_or("");
+            let after_number = before_number.saturating_add_signed(offset);
+            let left = half(text, Version::Before, before_number, left_width)?;
+            let right = half(text, Version::After, after_number, right_width)?;
+            let len = left.len().max(right.len());
+            let padded = |rows: Vec<(usize, Line<'static>)>| {
+                rows.into_iter()
+                    .map(|(start, line)| (Some(start), line))
+                    .chain(iter::repeat_with(|| {
+                        (None, filler(number_width, self.theme))
+                    }))
+                    .take(len)
+            };
+            let line_numbers = RowLineNumbers::new(Some(before_number), Some(after_number));
+            rows.extend(padded(left).zip(padded(right)).map(
+                |((left_start, left), (right_start, right))| Row {
+                    content: Content::Split { left, right },
+                    line_index: self.lines_count + index,
+                    anchor_offset: AnchorOffset::Split { left: left_start, right: right_start },
+                    revision_index: self.revision_index,
+                    file_index: self.file_index,
+                    line_numbers,
+                },
+            ));
+        }
+        Ok(rows)
+    }
+
+    /// Add the lines of `hunk`, alone in its file, without extra context lines (see
+    /// [`Self::displayed_hunk()`]).
+    #[cfg(test)]
+    fn hunk(&mut self, hunk: &Hunk, final_cr: FinalCr) -> Result<(), RowsError> {
+        let displayed = DisplayedHunk { hunk_indexes: 0..1, above: 0, below: 0 };
+        self.displayed_hunk(slice::from_ref(hunk), &displayed, &[], final_cr)
     }
 
     /// The rows displaying the lines of `hunk`, the removed and added lines being paired like
@@ -1487,7 +1724,8 @@ impl<'a> Rows<'a> {
         let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
         let emphasis = hunk_emphasis(hunk, &pairs);
         self.paired_hunk_rows(
-            hunk, pairs, &emphasis, /* moves */ None, /* colors */ None, final_cr,
+            hunk, pairs, &emphasis, /* moves */ None, /* colors */ None,
+            /* min_number_width */ 0, final_cr,
         )
     }
 
@@ -1504,8 +1742,12 @@ impl<'a> Rows<'a> {
     ///
     /// Each half has the syntax colors of its line in its version of the file, from `colors`.
     ///
+    /// The line number column is wide enough for the numbers of the hunk, and at least
+    /// `min_number_width` wide.
+    ///
     /// If a version of the file doesn't end with a newline, but the other one does, they are
     /// followed by `MISSING_NEWLINE`, in the half of this version.
+    #[allow(clippy::too_many_arguments)]
     fn paired_hunk_rows(
         &self,
         hunk: &Hunk,
@@ -1513,14 +1755,26 @@ impl<'a> Rows<'a> {
         emphasis: &[Vec<Range<usize>>],
         moves: Option<HunkMoves>,
         colors: Option<&FileColors>,
+        min_number_width: usize,
         final_cr: FinalCr,
     ) -> Result<Vec<Row>, TooNarrow> {
-        let number_width = line_number_width(hunk).max(
-            moves
-                .as_ref()
-                .map_or(0, |moves| moves.copies_number_width(hunk.lines.len())),
-        );
+        let number_width = line_number_width(hunk)
+            .max(
+                moves
+                    .as_ref()
+                    .map_or(0, |moves| moves.copies_number_width(hunk.lines.len())),
+            )
+            .max(min_number_width);
         let numbers = hunk.line_numbers();
+        let pairs_numbers: Vec<_> = pairs
+            .iter()
+            .map(|pair| {
+                RowLineNumbers::new(
+                    pair.before.and_then(|index| numbers[index].before),
+                    pair.after.and_then(|index| numbers[index].after),
+                )
+            })
+            .collect();
         let left_width = usize::from(self.left_width);
         let right_width = usize::from(self.width - self.left_width);
         let half = |index: Option<usize>, side: Side, width| {
@@ -1667,6 +1921,7 @@ impl<'a> Rows<'a> {
                 let line_index = self.lines_count + index;
                 let revision_index = self.revision_index;
                 let file_index = self.file_index;
+                let line_numbers = pairs_numbers.get(index).copied().unwrap_or_default();
                 padded(left)
                     .zip(padded(right))
                     .map(move |((left_start, left), (right_start, right))| Row {
@@ -1675,24 +1930,55 @@ impl<'a> Rows<'a> {
                         anchor_offset: AnchorOffset::Split { left: left_start, right: right_start },
                         revision_index,
                         file_index,
+                        line_numbers,
                     })
                     .collect::<Vec<_>>()
             })
             .collect())
     }
 
+    /// Add `file`, the displayed file `file_index`: its name and its hunks, or only its name in
+    /// the color of hidden content if they are hidden.
     fn file(&mut self, file_index: usize, file: &FileDiff) -> Result<(), RowsError> {
         let final_cr = final_cr(file);
         self.blank();
         self.file_index = u32::try_from(file_index).ok().and_then(NonMaxU32::new);
+        if self.folding.is_file_hidden(file_index) {
+            let hidden_content = self.theme.hidden_content;
+            let parts: Vec<_> = file_parts(file, self.theme)
+                .into_iter()
+                .map(|part| Part {
+                    style: hidden_content,
+                    replacements: hidden_content,
+                    ..part
+                })
+                .collect();
+            self.text(&parts, Breaks::Anywhere)?;
+            self.rule(hidden_content);
+            self.file_index = None;
+            return Ok(());
+        }
         self.text(&file_parts(file, self.theme), Breaks::Anywhere)?;
         self.rule(self.theme.file);
-        file.hunks.iter().enumerate().try_for_each(|(i, hunk)| {
-            if i > 0 {
-                self.blank();
-            }
-            self.hunk(i, hunk, final_cr)
-        })?;
+        let extra_contexts = self.folding.extra_contexts(file_index, file.hunks.len());
+        let before_lines = if extra_contexts
+            .iter()
+            .all(|extra| *extra == ExtraContext::default())
+        {
+            Vec::new()
+        } else {
+            before_lines(file)
+        };
+        let displayed = folding::displayed_hunks(&file.hunks, &extra_contexts, before_lines.len());
+        displayed
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, displayed)| {
+                if i > 0 {
+                    self.blank();
+                }
+                self.displayed_hunk(&file.hunks, displayed, &before_lines, final_cr)
+            })?;
         self.file_index = None;
         Ok(())
     }
@@ -1776,11 +2062,13 @@ impl<'a> Rows<'a> {
         self.diff(&working_directory.files)
     }
 
-    /// Add `revision`, including the separator above it, if it isn't the first revision, and the one
-    /// below it, if it is the last.
+    /// Add `revision`, including its separators (see [`RevisionFolding`]), unless it is hidden.
     fn revision(&mut self, revision: &'a Revision) -> Result<(), RowsError> {
-        if self.revision_index > 0 {
-            self.rule(self.theme.revision_separator);
+        if self.folding.hidden {
+            return Ok(());
+        }
+        if let Some(separator) = self.folding.separator_above {
+            self.rule(self.separator_style(separator));
         }
         match revision {
             Revision::Commit(commit) => self.commit(commit)?,
@@ -1790,10 +2078,17 @@ impl<'a> Rows<'a> {
             }
         }
         self.blank();
-        if self.revision_index == self.last_revision_index {
-            self.rule(self.theme.revision_separator);
+        if let Some(separator) = self.folding.separator_below {
+            self.rule(self.separator_style(separator));
         }
         Ok(())
+    }
+
+    fn separator_style(&self, separator: Separator) -> Style {
+        match separator {
+            Separator::Shown => self.theme.revision_separator,
+            Separator::Hiding => self.theme.hidden_content,
+        }
     }
 }
 
@@ -2432,7 +2727,7 @@ pub fn rows(
             let result = revision_rows(
                 &revisions[revision_index],
                 revision_index,
-                revisions.len(),
+                &folding::default_folding(revision_index, revisions.len()),
                 pairs_cache,
                 width,
                 left_width,
@@ -2467,13 +2762,13 @@ pub fn rows(
     Ok(DisplayedRows::new(revisions_rows))
 }
 
-/// The rows displaying `revision`, the revision `revision_index` among `revisions_count` displayed
-/// revisions (see [`rows()`]), and its number of lines.
+/// The rows displaying `revision`, the revision `revision_index`, shown as `folding` says (see
+/// [`rows()`]), and its number of lines.
 #[allow(clippy::too_many_arguments)]
 pub fn revision_rows(
     revision: &Revision,
     revision_index: usize,
-    revisions_count: usize,
+    folding: &RevisionFolding,
     pairs_cache: &PairsCache,
     width: u16,
     left_width: u16,
@@ -2486,19 +2781,18 @@ pub fn revision_rows(
     rows.pairs_cache = Some(pairs_cache);
     rows.syntax = syntax;
     rows.revision_index = revision_index;
-    rows.last_revision_index = revisions_count - 1;
+    rows.folding = folding;
     rows.revision(revision)?;
     Ok((rows.rows, rows.lines_count))
 }
 
-/// Estimated number of lines of `revision`, the revision `revision_index` among `revisions_count`
-/// displayed revisions (see [`Row::line_index`]), without building its rows: the removed and added
-/// lines between two unchanged lines are counted as if they were all paired.
-pub fn estimated_lines_count(
-    revision: &Revision,
-    revision_index: usize,
-    revisions_count: usize,
-) -> usize {
+/// Estimated number of lines of `revision`, shown as `folding` says (see [`Row::line_index`]),
+/// without building its rows: the removed and added lines between two unchanged lines are counted
+/// as if they were all paired.
+pub fn estimated_lines_count(revision: &Revision, folding: &RevisionFolding) -> usize {
+    if folding.hidden {
+        return 0;
+    }
     let body = match revision {
         Revision::Commit(commit) => commit.body.as_str(),
         Revision::Index(index) => index.body.as_str(),
@@ -2518,8 +2812,18 @@ pub fn estimated_lines_count(
         // By file, a blank line, its name and a rule, then its hunks, separated by blank lines.
         _ => files
             .iter()
-            .map(|file| {
+            .enumerate()
+            .map(|(file_index, file)| {
+                if folding.is_file_hidden(file_index) {
+                    return 3;
+                }
+                let extra_contexts = folding.extra_contexts(file_index, file.hunks.len());
+                let extra_lines_count: usize = extra_contexts
+                    .iter()
+                    .map(|extra| extra.above + extra.below)
+                    .sum();
                 3 + file.hunks.len().saturating_sub(1)
+                    + extra_lines_count
                     + file
                         .hunks
                         .iter()
@@ -2528,8 +2832,8 @@ pub fn estimated_lines_count(
             })
             .sum(),
     };
-    let separators_count =
-        usize::from(revision_index > 0) + usize::from(revision_index + 1 == revisions_count);
+    let separators_count = usize::from(folding.separator_above.is_some())
+        + usize::from(folding.separator_below.is_some());
     // The header, and the blank line ending the revision.
     separators_count + 1 + body_lines_count + diff_lines_count + 1
 }
@@ -3148,6 +3452,187 @@ pub fn previous_revision(rows: &DisplayedRows, row_index: usize, count: usize) -
     header_row(rows, revision.saturating_sub(revisions_back_count)).unwrap_or(row_index)
 }
 
+/// Number of lines of the version of `file` before the change.
+pub fn before_lines_count(file: &FileDiff) -> usize {
+    before_lines(file).len()
+}
+
+/// A row `+`, `-` and the double clicks act on, but the separator lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FoldTarget {
+    /// A row of the name, or the rule below it, of the displayed file `file_index` of the revision
+    /// `revision_index`.
+    FileName {
+        revision_index: usize,
+        file_index: usize,
+    },
+    /// A row of the displayed hunk `displayed_hunk_index` (see [`folding::displayed_hunks()`]) of
+    /// the displayed file `file_index` of the revision `revision_index`, whose rows are
+    /// `row_indexes`.
+    Hunk {
+        revision_index: usize,
+        file_index: usize,
+        displayed_hunk_index: usize,
+        row_indexes: RangeInclusive<usize>,
+    },
+}
+
+/// Whether `row` is the blank row separating two hunks.
+fn is_blank(row: &Row) -> bool {
+    matches!(&row.content, Content::Text(line) if line.spans.is_empty())
+}
+
+/// What `+`, `-` and the double clicks act on at the row `row_index` of `rows`, if anything (but
+/// the separator lines).
+pub fn fold_target(rows: &DisplayedRows, row_index: usize) -> Option<FoldTarget> {
+    let row = rows.get(row_index)?;
+    let file = row.file_index?;
+    let same_file = |index: usize| {
+        rows.get(index).is_some_and(|other| {
+            other.revision_index == row.revision_index && other.file_index == Some(file)
+        })
+    };
+    let file_start = (0..=row_index)
+        .rev()
+        .take_while(|&index| same_file(index))
+        .last()?;
+    let rule_index = (file_start..=row_index)
+        .chain(row_index + 1..)
+        .take_while(|&index| same_file(index))
+        .find(|&index| matches!(rows[index].content, Content::Rule(_)))?;
+    let revision_index = row.revision_index;
+    let file_index = usize::try_from(file.get()).expect("u32 fits in usize");
+    if row_index <= rule_index {
+        return Some(FoldTarget::FileName { revision_index, file_index });
+    }
+    if is_blank(row) {
+        return None;
+    }
+    let in_hunk = |index: usize| same_file(index) && !is_blank(&rows[index]);
+    let first = (rule_index + 1..=row_index)
+        .rev()
+        .take_while(|&index| in_hunk(index))
+        .last()?;
+    let last = (row_index..).take_while(|&index| in_hunk(index)).last()?;
+    let displayed_hunk_index = (rule_index + 1..first)
+        .filter(|&index| is_blank(&rows[index]))
+        .count();
+    Some(FoldTarget::Hunk {
+        revision_index,
+        file_index,
+        displayed_hunk_index,
+        row_indexes: first..=last,
+    })
+}
+
+/// What tells a row apart from the others of its revision, whatever is folded around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKey {
+    /// The `row_offset`-th row displaying the line of a hunk numbered `numbers`.
+    HunkLine {
+        revision_index: usize,
+        file_index: Option<NonMaxU32>,
+        numbers: RowLineNumbers,
+        row_offset: usize,
+    },
+    /// The `row_offset`-th row of a file that displays no line of a hunk (its name or its rule).
+    File {
+        revision_index: usize,
+        file_index: NonMaxU32,
+        row_offset: usize,
+    },
+    /// The `row_offset`-th row of the line `line_index` (outside the files).
+    Line {
+        revision_index: usize,
+        line_index: usize,
+        row_offset: usize,
+    },
+}
+
+/// The key of the row `row_index` of `rows`, if it exists.
+pub fn row_key(rows: &DisplayedRows, row_index: usize) -> Option<RowKey> {
+    let row = rows.get(row_index)?;
+    let revision_index = row.revision_index;
+    let offset_among = |is_same: &dyn Fn(&Row) -> bool| {
+        (0..row_index)
+            .rev()
+            .take_while(|&index| is_same(&rows[index]))
+            .count()
+    };
+    Some(match row.file_index {
+        Some(file_index) if row.line_numbers.is_some() => RowKey::HunkLine {
+            revision_index,
+            file_index: Some(file_index),
+            numbers: row.line_numbers,
+            row_offset: offset_among(&|other| {
+                other.revision_index == revision_index && other.line_numbers == row.line_numbers
+            }),
+        },
+        Some(file_index) => RowKey::File {
+            revision_index,
+            file_index,
+            row_offset: offset_among(&|other| {
+                other.revision_index == revision_index && other.file_index == Some(file_index)
+            }),
+        },
+        None => RowKey::Line {
+            revision_index,
+            line_index: row.line_index,
+            row_offset: offset_among(&|other| {
+                other.revision_index == revision_index && other.line_index == row.line_index
+            }),
+        },
+    })
+}
+
+/// The row of `rows` whose key is `key`. A line of a hunk no longer displayed is replaced by the
+/// nearest line displayed below it if `towards` is [`Edge::Top`] (the lines above it were hidden),
+/// above it if it is [`Edge::Bottom`], and the nearest one otherwise.
+pub fn find_row_key(rows: &DisplayedRows, key: RowKey, towards: Option<Edge>) -> Option<usize> {
+    let (revision_index, row_offset) = match key {
+        RowKey::HunkLine { revision_index, row_offset, .. }
+        | RowKey::File { revision_index, row_offset, .. }
+        | RowKey::Line { revision_index, row_offset, .. } => (revision_index, row_offset),
+    };
+    let start = rows.first_row_index(revision_index)?;
+    let revision_rows = rows.revision_rows(revision_index);
+    let matching_rows = |is_same: &dyn Fn(&Row) -> bool| -> Option<usize> {
+        let first = revision_rows.iter().position(is_same)?;
+        let count = revision_rows[first..]
+            .iter()
+            .take_while(|row| is_same(row))
+            .count();
+        Some(start + first + row_offset.min(count - 1))
+    };
+    match key {
+        RowKey::HunkLine { file_index, numbers, .. } => {
+            let in_file = |row: &Row| row.file_index == file_index && row.line_numbers.is_some();
+            matching_rows(&|row| in_file(row) && row.line_numbers == numbers).or_else(|| {
+                let before = numbers.before?.get();
+                let distance = |row: &Row| {
+                    let other = row.line_numbers.before?.get();
+                    match towards {
+                        Some(Edge::Top) if other < before => None,
+                        Some(Edge::Bottom) if other > before => None,
+                        _ => Some(other.abs_diff(before)),
+                    }
+                };
+                let nearest = revision_rows
+                    .iter()
+                    .filter(|row| in_file(row))
+                    .filter_map(|row| Some((distance(row)?, row.line_numbers)))
+                    .min_by_key(|(distance, _)| *distance)?
+                    .1;
+                matching_rows(&|row| in_file(row) && row.line_numbers == nearest)
+            })
+        }
+        RowKey::File { file_index, .. } => {
+            matching_rows(&|row| row.file_index == Some(file_index) && !row.line_numbers.is_some())
+        }
+        RowKey::Line { line_index, .. } => matching_rows(&|row| row.line_index == line_index),
+    }
+}
+
 /// Indexes of the first row of the name of each file of `rows`, in all the displayed revisions.
 pub fn first_file_name_rows(rows: &DisplayedRows) -> impl Iterator<Item = usize> {
     let file_of = |row: &Row| (row.revision_index, row.file_index);
@@ -3275,12 +3760,14 @@ mod tests {
 
     use super::*;
     use crate::fake;
+    use crate::folding::FileFolding;
     use crate::test_support::NOT_CANCELLED;
     use crate::test_support::backend_without_left_to_right_marks;
     use crate::test_support::fifty_fifty_left_width;
     use crate::test_support::file_at;
     use crate::test_support::file_at_mut;
     use crate::test_support::file_name_row_indexes;
+    use crate::test_support::file_with_two_hunks;
     use crate::test_support::header_row_indexes;
     use crate::test_support::revisions_of;
     use crate::test_support::rows_of;
@@ -3346,6 +3833,7 @@ mod tests {
             anchor_offset: AnchorOffset::Whole(0),
             revision_index: 0,
             file_index: None,
+            line_numbers: RowLineNumbers::default(),
         }
     }
 
@@ -4542,8 +5030,7 @@ mod tests {
         let theme = Theme::monochrome();
         let dates = DateDisplay::for_snapshots();
         let mut rows = new_rows(/* width */ 12, &theme, &dates);
-        rows.hunk(/* hunk_index */ 0, &hunk, FinalCr::Hidden)
-            .unwrap();
+        rows.hunk(&hunk, FinalCr::Hidden).unwrap();
         // The pair of lines, and the line displaying `MISSING_NEWLINE`.
         assert_eq!(rows.lines_count, 2);
     }
@@ -4787,11 +5274,7 @@ mod tests {
             &Theme::monochrome(),
             &DateDisplay::for_snapshots(),
         )
-        .hunk(
-            /* hunk_index */ 0,
-            &file_at(&commit, "src/config.rs").hunks[0],
-            FinalCr::Hidden,
-        )
+        .hunk(&file_at(&commit, "src/config.rs").hunks[0], FinalCr::Hidden)
         .unwrap_err();
         assert!(matches!(
             error,
@@ -7701,7 +8184,7 @@ mod tests {
             let (revision_rows, _) = super::revision_rows(
                 &revisions[revision_index],
                 revision_index,
-                revisions.len(),
+                &folding::default_folding(revision_index, revisions.len()),
                 &pairs_cache,
                 /* width */ 80,
                 fifty_fifty_left_width(80),
@@ -8642,5 +9125,213 @@ mod tests {
         let halves = hunk_halves(&commits, &theme);
         assert_eq!(halves[0].0.style.bg, theme.removed_line.bg);
         assert_eq!(halves[1].1.style.bg, theme.added_line.bg);
+    }
+
+    /// The rows of `file`, the only displayed file of its revision, shown as `file_folding` says.
+    fn folded_file_rows(file: &FileDiff, file_folding: FileFolding, theme: &Theme) -> Vec<Row> {
+        let dates = DateDisplay::for_snapshots();
+        let folding = RevisionFolding {
+            files: BTreeMap::from([(0, file_folding)]),
+            ..RevisionFolding::default()
+        };
+        let mut rows = new_rows(/* width */ 80, theme, &dates);
+        rows.folding = &folding;
+        rows.file(/* file_index */ 0, file).unwrap();
+        rows.rows
+    }
+
+    /// The numbers before the change of the lines displayed by `rows`, by displayed hunk.
+    fn displayed_before_numbers(rows: &[Row]) -> Vec<Vec<u32>> {
+        rows.iter()
+            .fold(Vec::new(), |mut hunks: Vec<Vec<u32>>, row| {
+                if is_blank(row) || hunks.is_empty() {
+                    hunks.push(Vec::new());
+                }
+                if let Some(number) = row.line_numbers.before {
+                    hunks.last_mut().unwrap().push(number.get());
+                }
+                hunks
+            })
+            .into_iter()
+            .filter(|numbers| !numbers.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn hidden_file_displays_only_its_name_and_rule_in_the_hidden_content_color() {
+        let file = file_with_two_hunks();
+        let theme = Theme::dark();
+        let hidden = FileFolding { hidden: true, ..FileFolding::default() };
+        let rows = folded_file_rows(&file, hidden, &theme);
+        let texts: Vec<_> = rows.iter().map(text_of_row).collect();
+        assert_eq!(
+            texts,
+            [
+                (String::new(), String::new()),
+                ("a.txt".to_string(), String::new()),
+                (String::new(), String::new())
+            ]
+        );
+        let Content::Text(name) = &rows[1].content else {
+            panic!("the name is a text");
+        };
+        assert_eq!(style_in(name, "a.txt"), theme.hidden_content);
+        assert_eq!(rows[2].content, Content::Rule(theme.hidden_content));
+    }
+
+    #[test]
+    fn extra_context_lines_are_displayed_around_their_hunk() {
+        let file = file_with_two_hunks();
+        let extra_contexts = BTreeMap::from([
+            (0, ExtraContext { above: 2, below: 0 }),
+            (1, ExtraContext { above: 0, below: 4 }),
+        ]);
+        let rows = folded_file_rows(
+            &file,
+            FileFolding { hidden: false, extra_contexts },
+            &Theme::monochrome(),
+        );
+        assert_eq!(
+            displayed_before_numbers(&rows),
+            [(5..=13).collect::<Vec<_>>(), (27..=37).collect::<Vec<_>>()]
+        );
+        // The extra lines are unchanged lines, numbered in both versions.
+        assert_eq!(
+            row_starting_with(&rows, "│  5 │"),
+            ("│  5 │ line 5".to_string(), "│  5 │ line 5".to_string())
+        );
+    }
+
+    #[test]
+    fn hunks_whose_extra_context_lines_meet_are_displayed_as_one() {
+        let file = file_with_two_hunks();
+        let extra_contexts = BTreeMap::from([
+            (0, ExtraContext { above: 0, below: 10 }),
+            (1, ExtraContext { above: 6, below: 0 }),
+        ]);
+        let rows = folded_file_rows(
+            &file,
+            FileFolding { hidden: false, extra_contexts },
+            &Theme::monochrome(),
+        );
+        assert_eq!(
+            displayed_before_numbers(&rows),
+            [(7..=33).collect::<Vec<_>>()]
+        );
+    }
+
+    /// The rows of the revision displaying only `file`, its file 0.
+    fn single_file_rows(file: &FileDiff) -> DisplayedRows {
+        let mut commit = short_commit();
+        commit.files = vec![file.clone()];
+        DisplayedRows::new(vec![commit_rows(
+            &commit,
+            /* width */ 80,
+            &Theme::monochrome(),
+        )])
+    }
+
+    #[test]
+    fn fold_targets_are_the_file_names_and_the_hunks() {
+        let rows = single_file_rows(&file_with_two_hunks());
+        let name_row_index = (0..rows.len())
+            .find(|&index| text_of_row(&rows[index]).0 == "a.txt")
+            .unwrap();
+        let file_name = FoldTarget::FileName { revision_index: 0, file_index: 0 };
+        assert_eq!(fold_target(&rows, name_row_index), Some(file_name.clone()));
+        // The rule below the name.
+        assert_eq!(fold_target(&rows, name_row_index + 1), Some(file_name));
+        // The header is not in a file.
+        assert_eq!(fold_target(&rows, 0), None);
+        let blank_row_index = (name_row_index + 2..rows.len())
+            .find(|&index| is_blank(&rows[index]))
+            .unwrap();
+        let first_hunk = (name_row_index + 2)..=(blank_row_index - 1);
+        for row_index in first_hunk.clone() {
+            assert_eq!(
+                fold_target(&rows, row_index),
+                Some(FoldTarget::Hunk {
+                    revision_index: 0,
+                    file_index: 0,
+                    displayed_hunk_index: 0,
+                    row_indexes: first_hunk.clone(),
+                })
+            );
+        }
+        // The blank row between the hunks.
+        assert_eq!(fold_target(&rows, blank_row_index), None);
+        assert!(matches!(
+            fold_target(&rows, blank_row_index + 1),
+            Some(FoldTarget::Hunk { displayed_hunk_index: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn row_key_finds_the_same_line_once_rows_are_inserted_above() {
+        let file = file_with_two_hunks();
+        let rows = single_file_rows(&file);
+        let row_index = (0..rows.len())
+            .find(|&index| rows[index].line_numbers.before.map(|number| number.get()) == Some(30))
+            .unwrap();
+        let key = row_key(&rows, row_index).unwrap();
+        let mut commit = short_commit();
+        let mut expanded = file.clone();
+        // A line inserted above the hunks.
+        expanded.hunks[0]
+            .lines
+            .insert(0, line(LineKind::Unchanged, "line 6"));
+        expanded.hunks[0].before_first_line -= 1;
+        expanded.hunks[0].after_first_line -= 1;
+        commit.files = vec![expanded];
+        let new_rows = DisplayedRows::new(vec![commit_rows(
+            &commit,
+            /* width */ 80,
+            &Theme::monochrome(),
+        )]);
+        assert_eq!(
+            find_row_key(&new_rows, key, /* towards */ None),
+            Some(row_index + 1)
+        );
+    }
+
+    #[test]
+    fn row_key_of_a_hidden_line_finds_the_nearest_line_towards_the_changes() {
+        let file = file_with_two_hunks();
+        let extra_contexts = BTreeMap::from([(0, ExtraContext { above: 3, below: 0 })]);
+        let expanded = single_file_rows_folded(&file, extra_contexts);
+        let row_of_line = |rows: &DisplayedRows, number: u32| {
+            (0..rows.len())
+                .find(|&index| {
+                    rows[index].line_numbers.before.map(|number| number.get()) == Some(number)
+                })
+                .unwrap()
+        };
+        // The line 5 is one of the extra lines above the first hunk.
+        let key = row_key(&expanded, row_of_line(&expanded, 5)).unwrap();
+        let rows = single_file_rows(&file);
+        assert_eq!(
+            find_row_key(&rows, key, Some(Edge::Top)),
+            Some(row_of_line(&rows, 7))
+        );
+    }
+
+    /// The rows of the revision displaying only `file`, its file 0, with `extra_contexts`.
+    fn single_file_rows_folded(
+        file: &FileDiff,
+        extra_contexts: BTreeMap<usize, ExtraContext>,
+    ) -> DisplayedRows {
+        let mut commit = short_commit();
+        commit.files = vec![file.clone()];
+        let theme = Theme::monochrome();
+        let dates = DateDisplay::for_snapshots();
+        let folding = RevisionFolding {
+            files: BTreeMap::from([(0, FileFolding { hidden: false, extra_contexts })]),
+            ..RevisionFolding::default()
+        };
+        let mut rows = new_rows(/* width */ 80, &theme, &dates);
+        rows.folding = &folding;
+        let revision = Revision::Commit(commit);
+        rows.revision(&revision).unwrap();
+        DisplayedRows::new(vec![rows.rows])
     }
 }
