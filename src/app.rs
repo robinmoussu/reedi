@@ -1721,6 +1721,8 @@ struct ColorTasks {
     remaining_files_count: usize,
     /// The revisions whose rows are to be built, in the order they are requested.
     rows_requests: VecDeque<usize>,
+    /// The revisions whose rows are being built.
+    rows_in_progress: BTreeSet<usize>,
     /// The widths the rows are built for, once known.
     widths: Option<Widths>,
     /// The only revisions whose colors are computed, if they are restricted (see
@@ -1728,12 +1730,17 @@ struct ColorTasks {
     restriction: Option<Range<usize>>,
 }
 
-/// The syntax computed by a cancelled [`ColorJob`].
-struct ComputedSyntax {
+/// What a cancelled [`ColorJob`] leaves to the next one: the syntax it computed, and the rows
+/// requested from it that it didn't send.
+struct CancelledJob {
     /// See [`ColorTasks::files_syntax`].
     files_syntax: Vec<Vec<Option<FileSyntax>>>,
     /// See [`ColorTasks::waiting`].
     waiting: BTreeMap<usize, (IgnoredLens, BTreeSet<String>)>,
+    /// See [`ColorTasks::take_unsent_rows_requests()`].
+    rows_requests: VecDeque<usize>,
+    /// See [`ColorTasks::widths`].
+    widths: Option<Widths>,
 }
 
 /// A task of the threads of a [`ColorJob`].
@@ -1775,6 +1782,15 @@ impl ColorTasks {
             .collect()
     }
 
+    /// Take the revisions whose rows are requested but not sent: those being built, then the
+    /// others in the order they are requested.
+    fn take_unsent_rows_requests(&mut self) -> VecDeque<usize> {
+        let mut rows_requests: VecDeque<_> =
+            mem::take(&mut self.rows_in_progress).into_iter().collect();
+        rows_requests.append(&mut self.rows_requests);
+        rows_requests
+    }
+
     /// Take the next task: the rows requested first, else the next displayed file of the revision
     /// nearest to the revision `focus_index` (the one below it on a tie), among those of the
     /// restriction, if any.
@@ -1782,6 +1798,7 @@ impl ColorTasks {
         if let Some(widths) = self.widths
             && let Some(revision_index) = self.rows_requests.pop_front()
         {
+            self.rows_in_progress.insert(revision_index);
             return Some(ColorTask::Rows { revision_index, widths });
         }
         let allowed = self.restriction.clone().unwrap_or(0..usize::MAX);
@@ -1843,28 +1860,44 @@ fn set_syntax_without_files(
 impl ColorJob {
     /// Start computing, in threads of `scope`, the syntax of the displayed files of each loaded
     /// revision of `inputs` (see [`Self::add_revisions()`] for the others) with `highlighting`,
-    /// those of the revisions nearest to the focus (see
-    /// [`Self::set_focus()`]) first, setting it in `syntax` (made for these revisions), and
-    /// building the rows requested with [`Self::request_rows()`]. The moved lines of a revision
-    /// with a file of a language whose grammar is among `pending_grammars` wait for it (see
-    /// [`Self::settle()`]). The syntax computed by the previous job, if any (`previous`, with the
-    /// grammars built since), is kept, but that of the files whose missing grammars include one
-    /// of these grammars.
+    /// those of the revisions nearest to the focus (see [`Self::set_focus()`]) first, setting it
+    /// in `syntax` (made for these revisions), and building the rows requested with
+    /// [`Self::request_rows()`]. The moved lines of a revision with a file of a language whose
+    /// grammar is among `pending_grammars` wait for it (see [`Self::settle()`]). The syntax
+    /// computed by the previous job, if any (`previous`, with the grammars built since), is kept,
+    /// but that of the files whose missing grammars include one of these grammars; the rows
+    /// requested from it and not sent are built for its widths.
     fn spawn<'scope, 'env>(
         scope: &'scope Scope<'scope, 'env>,
         inputs: RowsInputs<'env>,
         highlighting: Arc<Highlighting>,
         syntax: &'env RevisionsSyntax,
         pending_grammars: BTreeSet<String>,
-        previous: Option<(ComputedSyntax, &BTreeSet<String>)>,
+        previous: Option<(CancelledJob, &BTreeSet<String>)>,
     ) -> Self {
         let revisions = inputs.revisions;
         let no_grammars = BTreeSet::new();
-        let (mut previous_files_syntax, mut previous_waiting, built_grammars) = match previous {
-            Some((computed, built_grammars)) => {
-                (computed.files_syntax, computed.waiting, built_grammars)
-            }
-            None => (Vec::new(), BTreeMap::new(), &no_grammars),
+        let (
+            mut previous_files_syntax,
+            mut previous_waiting,
+            rows_requests,
+            widths,
+            built_grammars,
+        ) = match previous {
+            Some((cancelled, built_grammars)) => (
+                cancelled.files_syntax,
+                cancelled.waiting,
+                cancelled.rows_requests,
+                cancelled.widths,
+                built_grammars,
+            ),
+            None => (
+                Vec::new(),
+                BTreeMap::new(),
+                VecDeque::new(),
+                None,
+                &no_grammars,
+            ),
         };
         let mut waiting = BTreeMap::new();
         let files_syntax: Vec<Vec<Option<FileSyntax>>> = (0..revisions.len())
@@ -1945,8 +1978,9 @@ impl ColorJob {
                 pending_grammars: pending_grammars.clone(),
                 waiting,
                 remaining_files_count,
-                rows_requests: VecDeque::new(),
-                widths: None,
+                rows_requests,
+                rows_in_progress: BTreeSet::new(),
+                widths,
                 restriction: None,
             }),
             changed: Condvar::new(),
@@ -2016,13 +2050,25 @@ impl ColorJob {
                             }
                             ColorEvent::WholeContentParsed
                         }
-                        ColorTask::Rows { revision_index, widths } => ColorEvent::Rows(build_rows(
-                            inputs,
-                            Some(syntax),
-                            revision_index,
-                            widths,
-                            &queue.cancellation,
-                        )),
+                        ColorTask::Rows { revision_index, widths } => {
+                            let built = build_rows(
+                                inputs,
+                                Some(syntax),
+                                revision_index,
+                                widths,
+                                &queue.cancellation,
+                            );
+                            let mut tasks = queue.lock_tasks();
+                            // The rows not sent are requested from the next job.
+                            if queue.cancellation.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            tasks.rows_in_progress.remove(&revision_index);
+                            // Sent with the lock held, so that the rows requested are either sent
+                            // or taken by `ColorJob::cancel()`.
+                            let _ = sender.send(ColorEvent::Rows(built));
+                            continue;
+                        }
                     };
                     // The job may have been dropped.
                     let _ = sender.send(event);
@@ -2073,14 +2119,17 @@ impl ColorJob {
         added_files_count > 0
     }
 
-    /// Cancel the job, and take the syntax it computed.
-    fn cancel(&self) -> ComputedSyntax {
+    /// Cancel the job, and take what it leaves to the next one: after it, the job only sends the
+    /// events sent before.
+    fn cancel(&self) -> CancelledJob {
         self.queue.cancellation.store(true, Ordering::Relaxed);
         let mut tasks = self.queue.lock_tasks();
         self.queue.changed.notify_all();
-        ComputedSyntax {
+        CancelledJob {
             files_syntax: mem::take(&mut tasks.files_syntax),
             waiting: mem::take(&mut tasks.waiting),
+            rows_requests: tasks.take_unsent_rows_requests(),
+            widths: tasks.widths,
         }
     }
 
@@ -2399,15 +2448,26 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
             None
         };
         if let Some(highlighting) = new_highlighting {
-            let computed = self.job.cancel();
+            let cancelled = self.job.cancel();
             self.highlighting = Arc::new(highlighting);
-            self.job = ColorJob::spawn(
+            let job = ColorJob::spawn(
                 self.scope,
                 self.inputs,
                 Arc::clone(&self.highlighting),
                 self.syntax,
                 self.waited_grammars(),
-                Some((computed, &built_grammars)),
+                Some((cancelled, &built_grammars)),
+            );
+            let replaced = mem::replace(&mut self.job, job);
+            // The new job parses the files again: only the rows are kept.
+            built_rows.extend(
+                drain(&replaced.events)
+                    .messages
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        ColorEvent::Rows(rows) => Some(rows),
+                        ColorEvent::WholeContentParsed => None,
+                    }),
             );
         } else if self.pending_grammars.len() != pending_grammars_count {
             self.job.settle(&self.waited_grammars(), self.syntax);
@@ -5497,6 +5557,7 @@ mod tests {
             pending_grammars: BTreeSet::new(),
             waiting: BTreeMap::new(),
             rows_requests: rows_requests.iter().copied().collect(),
+            rows_in_progress: BTreeSet::new(),
             widths: Some(Widths { width: 80, left_width: 40 }),
             restriction,
         }
@@ -5564,9 +5625,11 @@ mod tests {
         let syntax_with_grammar = RevisionsSyntax::new(revisions.len());
         with_loaded_inputs(&revisions, |inputs| {
             thread::scope(|scope| {
-                let computed = ComputedSyntax {
+                let computed = CancelledJob {
                     files_syntax: vec![Vec::new()],
                     waiting: BTreeMap::new(),
+                    rows_requests: VecDeque::new(),
+                    widths: None,
                 };
                 let job = ColorJob::spawn(
                     scope,
@@ -5628,6 +5691,54 @@ mod tests {
             });
         });
         assert!(!syntax.get(0).unwrap().colors[0].is_empty());
+    }
+
+    #[test]
+    fn unsent_rows_requests_are_those_being_built_then_those_waiting() {
+        let mut tasks = color_tasks(&[4, 1, 3], /* restriction */ None);
+        assert!(matches!(
+            tasks.take_next(/* focus_index */ 0),
+            Some(ColorTask::Rows { revision_index: 4, .. })
+        ));
+        assert_eq!(tasks.take_unsent_rows_requests(), [4, 1, 3]);
+        assert!(tasks.take_unsent_rows_requests().is_empty());
+    }
+
+    #[test]
+    fn rows_requested_from_a_cancelled_job_are_built_by_the_next_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = Arc::new(syntax::tests::rust_highlighting(directory.path()));
+        let revisions = Revisions::from(revisions_of(&short_commits()));
+        let syntax = RevisionsSyntax::new(revisions.len());
+        let widths = Widths { width: 80, left_width: 40 };
+        with_loaded_inputs(&revisions, |inputs| {
+            thread::scope(|scope| {
+                let spawn = |previous| {
+                    ColorJob::spawn(
+                        scope,
+                        inputs,
+                        Arc::clone(&highlighting),
+                        &syntax,
+                        /* pending_grammars */ BTreeSet::new(),
+                        previous,
+                    )
+                };
+                let job = spawn(None);
+                // Without widths, the rows wait.
+                job.request_rows(1);
+                let cancelled = job.cancel();
+                let no_grammars = BTreeSet::new();
+                let job = spawn(Some((cancelled, &no_grammars)));
+                job.set_widths(widths);
+                let built = iter::from_fn(|| job.events.recv_timeout(Duration::from_secs(10)).ok())
+                    .find_map(|event| match event {
+                        ColorEvent::Rows(rows) => Some(rows),
+                        ColorEvent::WholeContentParsed => None,
+                    })
+                    .unwrap();
+                assert_eq!((built.revision_index, built.widths), (1, widths));
+            });
+        });
     }
 
     #[test]
