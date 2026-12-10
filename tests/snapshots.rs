@@ -44,6 +44,7 @@ fn screen(
                 &rows,
                 /* lines_counts */ &[],
                 &mut viewport,
+                /* pinned_screen_row */ None,
                 fifty_fifty_left_width(width),
                 Mode::Review,
                 /* pending_count */ None,

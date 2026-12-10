@@ -209,6 +209,7 @@ fn draw(revisions: &Revisions, rows: &DisplayedRows, left_width: u16, screen: Sc
                 rows,
                 /* lines_counts */ &[],
                 &mut Viewport::default(),
+                /* pinned_screen_row */ None,
                 left_width,
                 Mode::Review,
                 /* pending_count */ None,

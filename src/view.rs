@@ -3741,7 +3741,7 @@ pub fn previous_file_or_revision(rows: &DisplayedRows, row_index: usize, count: 
 /// `pending_count` while there is one, then the position of the cursor in percent, estimated
 /// with `lines_counts` until the rows of all the revisions are built (see [`percentage()`]).
 ///
-/// `viewport` is first scrolled, if needed, to display the cursor on the screen.
+/// `viewport` is first scrolled like [`Viewport::fit_or_pin()`] with `pinned_screen_row`.
 /// `sticky_file_name_cache` must be used only with `revisions` and `theme`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
@@ -3750,6 +3750,7 @@ pub fn draw(
     rows: &DisplayedRows,
     lines_counts: &[Option<usize>],
     viewport: &mut Viewport,
+    pinned_screen_row: Option<usize>,
     left_width: u16,
     mode: Mode,
     pending_count: Option<usize>,
@@ -3760,8 +3761,14 @@ pub fn draw(
     let [content, status_bar] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(STATUS_BAR_HEIGHT)])
             .areas(frame.area());
-    viewport.fit(rows.len(), content.height.into());
+    let empty_rows_above_count =
+        viewport.fit_or_pin(pinned_screen_row, rows.len(), content.height.into());
     let viewport = *viewport;
+    let [_, rows_area] = Layout::vertical([
+        Constraint::Length(u16::try_from(empty_rows_above_count).unwrap_or(u16::MAX)),
+        Constraint::Min(0),
+    ])
+    .areas(content);
     frame.render_widget(
         RowsView {
             rows,
@@ -3771,7 +3778,7 @@ pub fn draw(
             theme,
             sticky_file_name_cache,
         },
-        content,
+        rows_area,
     );
     let content = if let Some(count) = pending_count {
         pending_count_status(count, theme)
@@ -3969,6 +3976,34 @@ mod tests {
         render_with_error_modal(commits, width, height, viewport, None, theme)
     }
 
+    #[test]
+    fn rows_of_a_pinned_cursor_are_drawn_below_the_empty_rows_above_the_first_row() {
+        let commits = [fake::small()];
+        let draw_lines = |pinned_screen_row| {
+            let (buffer, _) = draw_pinned_with(
+                &commits,
+                /* width */ 110,
+                /* height */ 30,
+                Viewport::default(),
+                pinned_screen_row,
+                /* pending_count */ None,
+                /* error_modal */ None,
+                &Theme::monochrome(),
+            );
+            let screen = backend_without_left_to_right_marks(&buffer).to_string();
+            screen.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        let unpinned = draw_lines(None);
+        let pinned = draw_lines(Some(3));
+        assert!(
+            pinned[..3]
+                .iter()
+                .all(|line| line.trim_matches(['"', ' ']).is_empty())
+        );
+        // The rows, without the status bar.
+        assert_eq!(pinned[3..29], unpinned[..26]);
+    }
+
     /// The screen displaying `commits` and `error_modal`, without the left-to-right marks.
     fn render_with_error_modal(
         commits: &[Commit],
@@ -4023,6 +4058,30 @@ mod tests {
         error_modal: Option<&ErrorModal>,
         theme: &Theme,
     ) -> (Buffer, Viewport) {
+        draw_pinned_with(
+            commits,
+            width,
+            height,
+            viewport,
+            /* pinned_screen_row */ None,
+            pending_count,
+            error_modal,
+            theme,
+        )
+    }
+
+    /// Like [`draw_with()`], with the cursor pinned on `pinned_screen_row`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pinned_with(
+        commits: &[Commit],
+        width: u16,
+        height: u16,
+        viewport: Viewport,
+        pinned_screen_row: Option<usize>,
+        pending_count: Option<usize>,
+        error_modal: Option<&ErrorModal>,
+        theme: &Theme,
+    ) -> (Buffer, Viewport) {
         let revisions = revisions_of(commits);
         let rows = rows(
             &revisions,
@@ -4046,6 +4105,7 @@ mod tests {
                     &rows,
                     /* lines_counts */ &[],
                     &mut viewport,
+                    pinned_screen_row,
                     fifty_fifty_left_width(width),
                     Mode::Review,
                     pending_count,

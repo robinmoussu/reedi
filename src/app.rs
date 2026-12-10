@@ -406,6 +406,9 @@ pub fn run(
     let mut mouse = Mouse::default();
     let mut displayed_pointer_shape = PointerShape::Default;
     let mut viewport = Viewport::default();
+    // The row of the screen the cursor stays on until the next move (see
+    // [`Viewport::fit_or_pin()`]).
+    let mut pinned_screen_row = None;
     let mut sticky_file_name_cache = StickyFileNameCache::default();
     let mut count = Count::default();
     // The events read while a movement waits for its revisions, in order.
@@ -679,11 +682,14 @@ pub fn run(
                         }
                     }
                 }
-                if rows_changed || size != Some(screen) {
-                    viewport.resize(displayed.rows.len(), height);
-                    size = Some(screen);
+                if size != Some(screen) {
+                    pinned_screen_row = None;
                 }
-                viewport.fit(displayed.rows.len(), height);
+                if (rows_changed || size != Some(screen)) && pinned_screen_row.is_none() {
+                    viewport.resize(displayed.rows.len(), height);
+                }
+                size = Some(screen);
+                viewport.fit_or_pin(pinned_screen_row, displayed.rows.len(), height);
                 if let Some(movement) = waiting
                     && revisions.get(movement.revision_index).is_some()
                 {
@@ -695,6 +701,7 @@ pub fn run(
                             &mut displayed,
                             rewrapped.as_mut(),
                             &mut viewport,
+                            &mut pinned_screen_row,
                             height,
                             &builder,
                             settings.expand_context,
@@ -794,6 +801,7 @@ pub fn run(
                             rows,
                             &lines_counts,
                             &mut viewport,
+                            pinned_screen_row,
                             widths.left_width,
                             Mode::Review,
                             count.pending(),
@@ -908,7 +916,16 @@ pub fn run(
                 }
                 let builder = RowsBuilder::new(rows_inputs, syntax, rows_job.as_ref());
                 if let Event::Mouse(mouse_event) = event {
-                    match mouse.apply(&mouse_event, &displayed.rows, viewport, widths, height) {
+                    let empty_rows_above_count =
+                        viewport.fit_or_pin(pinned_screen_row, displayed.rows.len(), height);
+                    match mouse.apply(
+                        &mouse_event,
+                        &displayed.rows,
+                        viewport,
+                        empty_rows_above_count,
+                        widths,
+                        height,
+                    ) {
                         Some(Action::ToggleFolding) => {
                             waiting = fold_or_wait(
                                 Action::ToggleFolding,
@@ -916,6 +933,7 @@ pub fn run(
                                 &mut displayed,
                                 rewrapped.as_mut(),
                                 &mut viewport,
+                                &mut pinned_screen_row,
                                 height,
                                 &builder,
                                 settings.expand_context,
@@ -924,6 +942,13 @@ pub fn run(
                             )?;
                         }
                         Some(action) => {
+                            unpin_before(
+                                action,
+                                &mut pinned_screen_row,
+                                &mut viewport,
+                                displayed.rows.len(),
+                                height,
+                            );
                             waiting = navigate_or_wait(
                                 &mut displayed,
                                 action,
@@ -956,6 +981,7 @@ pub fn run(
                             &mut displayed,
                             rewrapped.as_mut(),
                             &mut viewport,
+                            &mut pinned_screen_row,
                             height,
                             &builder,
                             settings.expand_context,
@@ -964,6 +990,13 @@ pub fn run(
                         )?;
                     }
                     Some((action, count)) => {
+                        unpin_before(
+                            action,
+                            &mut pinned_screen_row,
+                            &mut viewport,
+                            displayed.rows.len(),
+                            height,
+                        );
                         waiting = navigate_or_wait(
                             &mut displayed,
                             action,
@@ -979,6 +1012,29 @@ pub fn run(
             }
         })
     })
+}
+
+/// Stop keeping the cursor on `pinned_screen_row` (see [`Viewport::fit_or_pin()`]) before
+/// `action` moves it, then scroll like [`Viewport::fit()`] the `len` rows on a screen `height` rows
+/// tall. A click setting the cursor on a row of the screen moves the pin to that row instead: the
+/// screen does not move.
+fn unpin_before(
+    action: Action,
+    pinned_screen_row: &mut Option<usize>,
+    viewport: &mut Viewport,
+    len: usize,
+    height: usize,
+) {
+    match (action, *pinned_screen_row) {
+        (_, None) => {}
+        (Action::SetCursor(row_index), Some(screen_row)) => {
+            *pinned_screen_row = (screen_row + row_index).checked_sub(viewport.cursor);
+        }
+        (_, Some(_)) => {
+            *pinned_screen_row = None;
+            viewport.fit(len, height);
+        }
+    }
 }
 
 /// The indexes of the revisions whose rows are displayed on a screen `height` rows tall (without
@@ -1190,6 +1246,7 @@ fn fold_or_wait(
     displayed: &mut WrappedRows,
     rewrapped: Option<&mut WrappedRows>,
     viewport: &mut Viewport,
+    pinned_screen_row: &mut Option<usize>,
     height: usize,
     builder: &RowsBuilder,
     expand_context: usize,
@@ -1202,6 +1259,7 @@ fn fold_or_wait(
         displayed,
         rewrapped,
         viewport,
+        pinned_screen_row,
         height,
         builder,
         expand_context,
@@ -1237,7 +1295,7 @@ fn job_rows_built(
 ///   shows them, `-` hides them, and a double click does what `+` or `-` would change; the cursor
 ///   stays on the line, which is then `scrolloff` rows from the side of the screen they are shown
 ///   on, or at the same screen position once they are hidden (unless the first row stops the
-///   screen);
+///   screen), and pinned there (see [`Viewport::fit_or_pin()`]);
 /// - on the name of a file (or the rule below it), `+` shows its hunks with their own context
 ///   lines, `-` hides them, and a double click does what `+` or `-` would change;
 /// - on a hunk, `+` displays `count` times `expand_context` more unchanged lines on the side the
@@ -1259,6 +1317,7 @@ fn fold(
     displayed: &mut WrappedRows,
     rewrapped: Option<&mut WrappedRows>,
     viewport: &mut Viewport,
+    pinned_screen_row: &mut Option<usize>,
     height: usize,
     builder: &RowsBuilder,
     expand_context: usize,
@@ -1273,6 +1332,7 @@ fn fold(
             displayed,
             rewrapped,
             viewport,
+            pinned_screen_row,
             height,
             builder,
             lines_counts,
@@ -1507,6 +1567,7 @@ fn fold_group(
     displayed: &mut WrappedRows,
     mut rewrapped: Option<&mut WrappedRows>,
     viewport: &mut Viewport,
+    pinned_screen_row: &mut Option<usize>,
     height: usize,
     builder: &RowsBuilder,
     lines_counts: &mut [Option<usize>],
@@ -1532,7 +1593,8 @@ fn fold_group(
     {
         return Err(NotBuilt::NotLoaded(revision_index));
     }
-    let screen_row = viewport.cursor.saturating_sub(viewport.top);
+    let screen_row =
+        pinned_screen_row.unwrap_or_else(|| viewport.cursor.saturating_sub(viewport.top));
     for revision_index in 0..inputs.revisions.len() {
         let files = inputs.foldings.get(revision_index).files.clone();
         let folding = folding::group_folding(revision_index, groups, shown, files);
@@ -1578,11 +1640,13 @@ fn fold_group(
     };
     viewport.cursor = line_row_index;
     let scrolloff = viewport::scrolloff(height);
-    viewport.top = match group {
-        _ if !shows => line_row_index.saturating_sub(screen_row),
-        HideableGroup::UnpushedCommits => line_row_index.saturating_sub(scrolloff),
-        HideableGroup::TodoEntries => (line_row_index + scrolloff + 1).saturating_sub(height),
+    let line_screen_row = match group {
+        _ if !shows => screen_row.min(line_row_index),
+        HideableGroup::UnpushedCommits => scrolloff,
+        HideableGroup::TodoEntries => height.saturating_sub(scrolloff + 1),
     };
+    *pinned_screen_row = Some(line_screen_row);
+    viewport.top = line_row_index.saturating_sub(line_screen_row);
     Ok(())
 }
 
@@ -3163,8 +3227,9 @@ impl Mouse {
         self.dragged_ratio.unwrap_or(self.ratio)
     }
 
-    /// Apply `event` to `rows`, displayed from the row `viewport.top` with `widths`, on a screen
-    /// `height` rows tall (without the status bar). Return the action triggered by the wheel or
+    /// Apply `event` to `rows`, displayed from the row `viewport.top` with `widths`, after
+    /// `empty_rows_above_count` empty rows on a screen `height` rows tall (without the status bar)
+    /// (see [`Viewport::fit_or_pin()`]). Return the action triggered by the wheel or
     /// by a left click on a row, if any.
     ///
     /// Pressing the left button on the separator of a split row starts dragging it: the separator
@@ -3177,18 +3242,24 @@ impl Mouse {
         event: &MouseEvent,
         rows: &DisplayedRows,
         viewport: Viewport,
+        empty_rows_above_count: usize,
         widths: Widths,
         height: usize,
     ) -> Option<Action> {
-        let row = usize::from(event.row);
-        let header_rows_count =
-            view::sticky_header(rows, viewport, height).map_or(0, |header| header.rule_row + 1);
+        let rows_height = height.saturating_sub(empty_rows_above_count);
+        // The row of the screen under the rows, unless it is empty.
+        let row = usize::from(event.row)
+            .checked_sub(empty_rows_above_count)
+            .filter(|&row| row < rows_height);
+        let header_rows_count = view::sticky_header(rows, viewport, rows_height)
+            .map_or(0, |header| header.rule_row + 1);
+        let row_index = row.map(|row| viewport.top + row);
         let is_on_separator = event.column == widths.left_width
-            && row >= header_rows_count
-            && row < height
-            && rows
-                .get(viewport.top + row)
+            && row.is_some_and(|row| row >= header_rows_count)
+            && row_index
+                .and_then(|row_index| rows.get(row_index))
                 .is_some_and(|row| matches!(row.content, Content::Split { .. }));
+        let row_index = row_index.filter(|&row_index| row_index < rows.len());
         let action = match event.kind {
             MouseEventKind::Down(MouseButton::Left) if is_on_separator => {
                 self.dragged_ratio = Some(self.ratio);
@@ -3204,10 +3275,7 @@ impl Mouse {
                 self.dragged_ratio = None;
                 None
             }
-            MouseEventKind::Down(MouseButton::Left)
-                if row < height && viewport.top + row < rows.len() =>
-            {
-                let row_index = viewport.top + row;
+            MouseEventKind::Down(MouseButton::Left) if let Some(row_index) = row_index => {
                 let now = Instant::now();
                 match self.last_left_press.take() {
                     Some((pressed_row_index, pressed))
@@ -3986,11 +4054,31 @@ mod tests {
         rows: &DisplayedRows,
         viewport: Viewport,
     ) -> Option<Action> {
+        apply_below(
+            mouse, event, rows, viewport, /* empty_rows_above_count */ 0,
+        )
+    }
+
+    /// Like [`apply_at()`], with `rows` displayed after `empty_rows_above_count` empty rows.
+    fn apply_below(
+        mouse: &mut Mouse,
+        event: MouseEvent,
+        rows: &DisplayedRows,
+        viewport: Viewport,
+        empty_rows_above_count: usize,
+    ) -> Option<Action> {
         let widths = Widths {
             width: MOUSE_SCREEN_WIDTH,
             left_width: displayed_left_width(mouse),
         };
-        mouse.apply(&event, rows, viewport, widths, MOUSE_SCREEN_HEIGHT)
+        mouse.apply(
+            &event,
+            rows,
+            viewport,
+            empty_rows_above_count,
+            widths,
+            MOUSE_SCREEN_HEIGHT,
+        )
     }
 
     fn displayed_left_width(mouse: &Mouse) -> u16 {
@@ -4148,6 +4236,22 @@ mod tests {
             ),
             Some(Action::SetCursor(5))
         );
+    }
+
+    #[test]
+    fn left_click_below_empty_rows_sets_the_cursor_on_the_row_under_it() {
+        let (rows, _) = rows_with_a_split_row();
+        let press_at = |row| {
+            apply_below(
+                &mut Mouse::default(),
+                mouse_event(MouseEventKind::Down(LEFT), 0, row),
+                &rows,
+                Viewport::default(),
+                /* empty_rows_above_count */ 2,
+            )
+        };
+        assert_eq!(press_at(3), Some(Action::SetCursor(1)));
+        assert_eq!(press_at(1), None);
     }
 
     #[test]
@@ -5920,6 +6024,7 @@ mod tests {
                     &mut rows,
                     /* rewrapped */ None,
                     &mut viewport,
+                    /* pinned_screen_row */ &mut None,
                     HEIGHT,
                     &builder,
                     EXPAND_CONTEXT,
@@ -6098,18 +6203,19 @@ mod tests {
     type CursorRow = fn(&DisplayedRows) -> usize;
 
     /// Apply each of `actions` to the rows of `revisions`, built on a screen `height` rows tall,
-    /// after putting the cursor where it says, from the screen at startup. Return the rows and
-    /// the viewport after each action.
+    /// after moving the cursor where it says, from the screen at startup. Return the rows, the
+    /// viewport and the number of empty rows above the first row, as displayed after each action.
     fn folded_groups(
         revisions: &Revisions,
         height: usize,
         actions: &[(CursorRow, Action)],
-    ) -> Vec<(DisplayedRows, Viewport)> {
+    ) -> Vec<(DisplayedRows, Viewport, usize)> {
         let mut rows = WrappedRows::new(
             DisplayedRows::unbuilt(revisions.len()),
             fifty_fifty(/* width */ 110),
         );
         let mut viewport = Viewport::default();
+        let mut pinned_screen_row = None;
         let mut lines_counts = vec![None; revisions.len()];
         with_loaded_inputs(revisions, |inputs| {
             let builder =
@@ -6121,20 +6227,33 @@ mod tests {
             actions
                 .iter()
                 .map(|&(cursor_row, action)| {
-                    viewport.cursor = cursor_row(&rows.rows);
+                    let cursor = cursor_row(&rows.rows);
+                    if cursor != viewport.cursor {
+                        unpin_before(
+                            Action::Down,
+                            &mut pinned_screen_row,
+                            &mut viewport,
+                            rows.rows.len(),
+                            height,
+                        );
+                        viewport.cursor = cursor;
+                    }
                     fold(
                         action,
                         /* count */ None,
                         &mut rows,
                         /* rewrapped */ None,
                         &mut viewport,
+                        &mut pinned_screen_row,
                         height,
                         &builder,
                         EXPAND_CONTEXT,
                         &mut lines_counts,
                     )
                     .unwrap();
-                    (rows.rows.clone(), viewport)
+                    let empty_rows_above_count =
+                        viewport.fit_or_pin(pinned_screen_row, rows.rows.len(), height);
+                    (rows.rows.clone(), viewport, empty_rows_above_count)
                 })
                 .collect()
         })
@@ -6160,7 +6279,7 @@ mod tests {
     #[test]
     fn plus_on_the_line_above_the_index_shows_the_unpushed_commits_above_it() {
         let revisions = revisions_with_groups();
-        let [(shown, viewport), (hidden, hidden_viewport)] = folded_groups(
+        let [(shown, viewport, _), (hidden, hidden_viewport, _)] = folded_groups(
             &revisions,
             HEIGHT,
             &[
@@ -6176,6 +6295,69 @@ mod tests {
         assert_eq!(viewport.cursor - viewport.top, viewport::scrolloff(HEIGHT));
         assert_eq!(displayed_revisions(&hidden), [2, 3]);
         assert_eq!(hidden_viewport, Viewport::default());
+    }
+
+    /// A screen taller than all the rows of [`revisions_with_groups()`].
+    const TALL_HEIGHT: usize = 200;
+
+    #[test]
+    fn plus_on_the_line_above_a_short_index_leaves_empty_rows_after_the_last_row() {
+        let revisions = revisions_with_groups();
+        let [(shown, viewport, empty_rows_above_count)] =
+            folded_groups(&revisions, TALL_HEIGHT, &[(first_row, Action::Expand)])
+                .try_into()
+                .unwrap();
+        assert_eq!(viewport.cursor, shown.revision_start(2));
+        assert_eq!(empty_rows_above_count, 0);
+        assert_eq!(
+            viewport.cursor - viewport.top,
+            viewport::scrolloff(TALL_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn plus_on_the_line_below_a_short_log_leaves_empty_rows_before_the_first_row() {
+        let revisions = revisions_with_groups();
+        let [(shown, viewport, empty_rows_above_count)] =
+            folded_groups(&revisions, TALL_HEIGHT, &[(last_row, Action::Expand)])
+                .try_into()
+                .unwrap();
+        assert_eq!(viewport.cursor, shown.revision_start(4));
+        assert_eq!(viewport.top, 0);
+        assert_eq!(
+            TALL_HEIGHT - 1 - (empty_rows_above_count + viewport.cursor),
+            viewport::scrolloff(TALL_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn next_move_unpins_the_line_and_scrolls_the_empty_rows_away() {
+        let mut viewport = Viewport { cursor: 8, top: 3 };
+        let mut pinned_screen_row = Some(5);
+        unpin_before(
+            Action::Down,
+            &mut pinned_screen_row,
+            &mut viewport,
+            /* len */ 10,
+            /* height */ 20,
+        );
+        assert_eq!(pinned_screen_row, None);
+        assert_eq!(viewport, Viewport { cursor: 8, top: 0 });
+    }
+
+    #[test]
+    fn click_keeps_the_screen_of_a_pinned_line() {
+        let mut viewport = Viewport { cursor: 8, top: 3 };
+        let mut pinned_screen_row = Some(5);
+        unpin_before(
+            Action::SetCursor(6),
+            &mut pinned_screen_row,
+            &mut viewport,
+            /* len */ 10,
+            /* height */ 20,
+        );
+        assert_eq!(pinned_screen_row, Some(3));
+        assert_eq!(viewport, Viewport { cursor: 8, top: 3 });
     }
 
     /// Three unpushed commits, only the last one loaded, then the index and the working
@@ -6221,6 +6403,7 @@ mod tests {
                 &mut rows,
                 /* rewrapped */ None,
                 &mut viewport,
+                /* pinned_screen_row */ &mut None,
                 height,
                 &builder,
                 EXPAND_CONTEXT,
@@ -6254,7 +6437,7 @@ mod tests {
         let revisions = revisions_with_groups();
         // Small enough for the rows not to fit on the screen.
         let height = 7;
-        let [(shown, viewport), (hidden, hidden_viewport)] = folded_groups(
+        let [(shown, viewport, _), (hidden, hidden_viewport, _)] = folded_groups(
             &revisions,
             height,
             &[

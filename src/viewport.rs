@@ -72,6 +72,27 @@ impl Viewport {
             .min(len.saturating_sub(height));
     }
 
+    /// Scroll like [`Viewport::fit()`], or, with a `pinned_screen_row`, so that the cursor is on
+    /// that row of the screen, even if the screen then displays empty rows before the first row or
+    /// after the last of `len` rows. Return the number of empty rows before the first row.
+    pub fn fit_or_pin(
+        &mut self,
+        pinned_screen_row: Option<usize>,
+        len: usize,
+        height: usize,
+    ) -> usize {
+        match pinned_screen_row {
+            Some(screen_row) => {
+                self.top = self.cursor.saturating_sub(screen_row);
+                screen_row.saturating_sub(self.cursor)
+            }
+            None => {
+                self.fit(len, height);
+                0
+            }
+        }
+    }
+
     /// Keep the cursor on the screen, `height` rows tall, after it is resized or the `len` rows are
     /// replaced: a cursor below the screen moves up to its last row, and the screen scrolls up if
     /// there are empty rows after the last row. Otherwise nothing moves, even inside the scrolloff
@@ -409,6 +430,40 @@ mod tests {
         let mut viewport = Viewport { cursor: 9, top: 3 };
         viewport.fit(/* len */ 10, /* height */ 20);
         assert_eq!(viewport.top, 0);
+    }
+
+    #[test]
+    fn pinned_cursor_stays_on_its_screen_row_with_empty_rows_after_the_last_row() {
+        let mut viewport = Viewport { cursor: 8, top: 0 };
+        let empty_rows_above_count = viewport.fit_or_pin(
+            /* pinned_screen_row */ Some(3),
+            /* len */ 10,
+            /* height */ 20,
+        );
+        assert_eq!(empty_rows_above_count, 0);
+        assert_eq!(viewport, Viewport { cursor: 8, top: 5 });
+    }
+
+    #[test]
+    fn pinned_cursor_stays_on_its_screen_row_with_empty_rows_before_the_first_row() {
+        let mut viewport = Viewport { cursor: 2, top: 0 };
+        let empty_rows_above_count = viewport.fit_or_pin(
+            /* pinned_screen_row */ Some(14),
+            /* len */ 5,
+            /* height */ 20,
+        );
+        assert_eq!(empty_rows_above_count, 12);
+        assert_eq!(viewport, Viewport { cursor: 2, top: 0 });
+    }
+
+    #[test]
+    fn unpinned_cursor_fits() {
+        let mut viewport = Viewport { cursor: 8, top: 5 };
+        let empty_rows_above_count = viewport.fit_or_pin(
+            /* pinned_screen_row */ None, /* len */ 10, /* height */ 20,
+        );
+        assert_eq!(empty_rows_above_count, 0);
+        assert_eq!(viewport, Viewport { cursor: 8, top: 0 });
     }
 
     #[test]
