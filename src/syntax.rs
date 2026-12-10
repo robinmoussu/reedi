@@ -289,9 +289,10 @@ impl Highlighting {
         ParsedFile { before, after, missing_grammars }
     }
 
-    /// The syntax of the lines of the hunks of `file`, whose versions are parsed whole: the other
-    /// lines have no colors, nor any line without theme. The parsed versions are not kept.
-    pub fn hunk_syntax(&self, file: &FileDiff) -> FileSyntax {
+    /// The syntax of the lines of `file`, whose versions are parsed whole: all the lines get colors,
+    /// since `+` displays more lines around the hunks, unless there is no theme. The parsed versions
+    /// are not kept.
+    pub fn file_syntax(&self, file: &FileDiff) -> FileSyntax {
         let parsed = self.parse(file);
         let colors = |version: Version| {
             let (parsed_version, text) = match version {
@@ -303,20 +304,9 @@ impl Highlighting {
             else {
                 return Vec::new();
             };
-            let mut lines = vec![Vec::new(); parsed_version.line_starts.len()];
-            for hunk in &file.hunks {
-                let numbers: Vec<_> = hunk
-                    .line_numbers()
-                    .iter()
-                    .filter_map(|numbers| match version {
-                        Version::Before => numbers.before,
-                        Version::After => numbers.after,
-                    })
-                    .collect();
-                if let (Some(&first), Some(&last)) = (numbers.first(), numbers.last()) {
-                    self.color_lines(parsed_version, text, theme, first..last + 1, &mut lines);
-                }
-            }
+            let lines_count = parsed_version.line_starts.len();
+            let mut lines = vec![Vec::new(); lines_count];
+            self.color_lines(parsed_version, text, theme, 1..lines_count + 1, &mut lines);
             lines
         };
         let ignored_lens = file
@@ -472,7 +462,7 @@ impl<T: ?Sized> PerRevision<T> {
     }
 }
 
-/// What the parse of the versions of a file gives for the lines of its hunks.
+/// What the parse of the versions of a file gives for its lines.
 #[derive(Debug, Clone, Default)]
 pub struct FileSyntax {
     pub colors: FileColors,
@@ -492,7 +482,7 @@ pub type IgnoredLens = Vec<Vec<Vec<usize>>>;
 /// What the parse of the displayed files of a revision gives.
 #[derive(Debug, Default)]
 pub struct RevisionSyntax {
-    /// By displayed file, the syntax colors of the lines of its hunks.
+    /// By displayed file, the syntax colors of its lines.
     pub colors: Vec<FileColors>,
     /// The ignored starts of the lines, once each displayed file is parsed or known to have no
     /// grammar.
@@ -920,9 +910,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The syntax colors of the lines of the hunks of `file`, with `highlighting`.
-    fn hunk_colors(highlighting: &Highlighting, file: &FileDiff) -> FileColors {
-        highlighting.hunk_syntax(file).colors
+    /// The syntax colors of the lines of `file`, with `highlighting`.
+    fn file_colors(highlighting: &Highlighting, file: &FileDiff) -> FileColors {
+        highlighting.file_syntax(file).colors
     }
 
     #[test]
@@ -946,7 +936,7 @@ pub(crate) mod tests {
             ..modified(RUST_PATH, Vec::new())
         };
         assert_eq!(
-            highlighting.hunk_syntax(&file).ignored_lens,
+            highlighting.file_syntax(&file).ignored_lens,
             [[7, 0, 0, 3, 2]]
         );
     }
@@ -955,7 +945,7 @@ pub(crate) mod tests {
     fn colors_of_a_span_over_several_lines_are_split_by_line() {
         let directory = tempfile::tempdir().unwrap();
         let highlighting = rust_highlighting(directory.path());
-        let colors = hunk_colors(
+        let colors = file_colors(
             &highlighting,
             &file(RUST_PATH, None, Some("fn a() {}\n/* b\nc */\n")),
         );
@@ -966,7 +956,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_lines_of_the_hunks_have_colors() {
+    fn lines_outside_the_hunks_have_colors_too() {
         let directory = tempfile::tempdir().unwrap();
         let highlighting = rust_highlighting(directory.path());
         let text = RUST_FUNCTION.repeat(3);
@@ -975,10 +965,10 @@ pub(crate) mod tests {
             hunks: vec![unchanged(/* first_line */ 2, /* len */ 1)],
             ..file(RUST_PATH, None, Some(&text))
         };
-        let colors = hunk_colors(&highlighting, &file);
-        assert_eq!(colors.line(Version::After, 1), []);
-        assert_eq!(colors.line(Version::After, 2), [(0..2, Color::Red)]);
-        assert_eq!(colors.line(Version::After, 3), []);
+        let colors = file_colors(&highlighting, &file);
+        for number in 1..=3 {
+            assert_eq!(colors.line(Version::After, number), [(0..2, Color::Red)]);
+        }
     }
 
     #[test]
@@ -989,7 +979,7 @@ pub(crate) mod tests {
             change: FileChange::Renamed { from: "notes.txt".into() },
             ..file(RUST_PATH, Some(RUST_FUNCTION), Some(RUST_FUNCTION))
         };
-        let colors = hunk_colors(&highlighting, &renamed);
+        let colors = file_colors(&highlighting, &renamed);
         assert_eq!(colors.line(Version::Before, 1), []);
         assert_eq!(colors.line(Version::After, 1), [(0..2, Color::Red)]);
     }
@@ -998,7 +988,7 @@ pub(crate) mod tests {
     fn file_of_an_unknown_language_has_no_colors() {
         let directory = tempfile::tempdir().unwrap();
         let highlighting = rust_highlighting(directory.path());
-        let colors = hunk_colors(
+        let colors = file_colors(
             &highlighting,
             &file("data/palette.xyz", None, Some("fn a\n")),
         );

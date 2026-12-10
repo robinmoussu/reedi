@@ -1654,7 +1654,7 @@ impl ColorJob {
                     let event = match task {
                         ColorTask::File { revision_index, file_index } => {
                             let files = view::displayed_files(&revisions[revision_index]);
-                            let file_syntax = highlighting.hunk_syntax(&files[file_index]);
+                            let file_syntax = highlighting.file_syntax(&files[file_index]);
                             let mut tasks = queue.lock_tasks();
                             // The syntax computed is taken once the job is cancelled.
                             if queue.cancellation.load(Ordering::Relaxed) {
@@ -5053,7 +5053,7 @@ mod tests {
         let mut files_syntax: Vec<_> = commit
             .files
             .iter()
-            .map(|file| highlighting.hunk_syntax(file))
+            .map(|file| highlighting.file_syntax(file))
             .collect();
         files_syntax[0] = FileSyntax {
             missing_grammars: built_grammars.clone(),
