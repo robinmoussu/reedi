@@ -194,7 +194,7 @@ Review mode:
   margins unless the first/last row is displayed. The screen doesn't move
 - `J`/`K` or `ctrl+down`/`ctrl+up` jump to the next/previous revision (and move the cursor row to
   the top of the screen)
-- `f`/`F` jump to the next/previous file (and move the cursor row to the top of the screen)
+- `f`/`F` jump to the next/previous file or revision (and move the cursor row to the top of the screen)
 - `[`/`]` jumps to the next/previous merge conflict
 
 - `ctrl+e`/`ctrl+y` or mouse wheel move the screen one row down/up

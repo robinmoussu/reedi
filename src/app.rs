@@ -134,9 +134,9 @@ enum Action {
     /// `K` or `ctrl+up`.
     PreviousRevision,
     /// `f`.
-    NextFile,
+    NextFileOrRevision,
     /// `F`.
-    PreviousFile,
+    PreviousFileOrRevision,
     /// A left click on the row of this index.
     SetCursor(usize),
     /// `+`.
@@ -269,13 +269,13 @@ fn navigate(
             len,
             height,
         ),
-        Action::NextFile => viewport.jump_and_scroll_to_top_margin(
-            view::next_file(rows, viewport.cursor, repeat_count),
+        Action::NextFileOrRevision => viewport.jump_and_scroll_to_top_margin(
+            view::next_file_or_revision(rows, viewport.cursor, repeat_count),
             len,
             height,
         ),
-        Action::PreviousFile => viewport.jump_and_scroll_to_top_margin(
-            view::previous_file(rows, viewport.cursor, repeat_count),
+        Action::PreviousFileOrRevision => viewport.jump_and_scroll_to_top_margin(
+            view::previous_file_or_revision(rows, viewport.cursor, repeat_count),
             len,
             height,
         ),
@@ -1605,8 +1605,8 @@ fn is_movement(event: &Event) -> bool {
                     | Action::ScreenBottom
                     | Action::NextRevision
                     | Action::PreviousRevision
-                    | Action::NextFile
-                    | Action::PreviousFile
+                    | Action::NextFileOrRevision
+                    | Action::PreviousFileOrRevision
                     | Action::Digit(_)
             )
         ),
@@ -2826,11 +2826,11 @@ impl WrappedRows {
     }
 
     /// Build at once with `builder` the missing revisions after those built around the cursor of
-    /// `viewport`, until `count` files start below the cursor in them, or the last revision is
-    /// built.
+    /// `viewport`, until `count` rows where `f` stops (see [`view::starts_file_or_revision()`])
+    /// are below the cursor in them, or the last revision is built.
     ///
     /// Fails like [`Self::build_now()`], once the revisions before the one failing are built.
-    fn build_files_below(
+    fn build_stops_below(
         &mut self,
         count: usize,
         viewport: &mut Viewport,
@@ -2842,7 +2842,7 @@ impl WrappedRows {
                 .built_block(view::revision_index(&self.rows, viewport.cursor));
             let end = self.rows.revision_start(block.end);
             let enough = (viewport.cursor + 1..end)
-                .filter(|&row_index| view::starts_file_name(&self.rows, row_index))
+                .filter(|&row_index| view::starts_file_or_revision(&self.rows, row_index))
                 .nth(count - 1)
                 .is_some();
             if enough || block.end == self.rows.revisions_count() {
@@ -2853,11 +2853,12 @@ impl WrappedRows {
     }
 
     /// Build at once with `builder` the missing revisions before those built around the cursor of
-    /// `viewport`, until `count` files start above the cursor in them, or the first revision is
-    /// built, moving `viewport` with the rows it is on.
+    /// `viewport`, until `count` rows where `F` stops (see [`view::starts_file_or_revision()`])
+    /// are above the cursor in them, or the first revision is built, moving `viewport` with the
+    /// rows it is on.
     ///
     /// Fails like [`Self::build_now()`], once the revisions before the one failing are built.
-    fn build_files_above(
+    fn build_stops_above(
         &mut self,
         count: usize,
         viewport: &mut Viewport,
@@ -2870,7 +2871,7 @@ impl WrappedRows {
             let start = self.rows.revision_start(block.start);
             let enough = (start..viewport.cursor)
                 .rev()
-                .filter(|&row_index| view::starts_file_name(&self.rows, row_index))
+                .filter(|&row_index| view::starts_file_or_revision(&self.rows, row_index))
                 .nth(count - 1)
                 .is_some();
             if enough || block.start == 0 {
@@ -2960,13 +2961,17 @@ impl WrappedRows {
                         repeat_count,
                     ))
                 }
-                Action::NextFile => {
-                    self.build_files_below(repeat_count, viewport, builder)?;
-                    Some(view::next_file(&self.rows, viewport.cursor, repeat_count))
+                Action::NextFileOrRevision => {
+                    self.build_stops_below(repeat_count, viewport, builder)?;
+                    Some(view::next_file_or_revision(
+                        &self.rows,
+                        viewport.cursor,
+                        repeat_count,
+                    ))
                 }
-                Action::PreviousFile => {
-                    self.build_files_above(repeat_count, viewport, builder)?;
-                    Some(view::previous_file(
+                Action::PreviousFileOrRevision => {
+                    self.build_stops_above(repeat_count, viewport, builder)?;
+                    Some(view::previous_file_or_revision(
                         &self.rows,
                         viewport.cursor,
                         repeat_count,
@@ -3201,9 +3206,9 @@ fn action(event: &Event) -> Option<Action> {
         | (KeyCode::Down, KeyModifiers::CONTROL) => Some(Action::NextRevision),
         (KeyCode::Char('K'), KeyModifiers::NONE | KeyModifiers::SHIFT)
         | (KeyCode::Up, KeyModifiers::CONTROL) => Some(Action::PreviousRevision),
-        (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Action::NextFile),
+        (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Action::NextFileOrRevision),
         (KeyCode::Char('F'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            Some(Action::PreviousFile)
+            Some(Action::PreviousFileOrRevision)
         }
         (KeyCode::Char(c @ '0'..='9'), KeyModifiers::NONE) => Some(Action::Digit(c as u8 - b'0')),
         (KeyCode::Char('+'), KeyModifiers::NONE | KeyModifiers::SHIFT) => Some(Action::Expand),
@@ -3634,7 +3639,7 @@ mod tests {
     }
 
     #[test]
-    fn navigate_next_file_builds_the_revisions_until_the_file() {
+    fn navigate_next_file_or_revision_builds_the_revisions_until_the_next_stop() {
         let commits = [
             fake::file_changes(),
             fake::file_changes(),
@@ -3647,12 +3652,11 @@ mod tests {
         navigated_building(
             &revisions,
             &mut rows,
-            Action::NextFile,
+            Action::NextFileOrRevision,
             &mut viewport,
             /* height */ 1,
         );
-        assert_eq!(rows.rows[viewport.cursor].revision_index, 1);
-        assert!(view::starts_file_name(&rows.rows, viewport.cursor));
+        assert_eq!(view::header_row(&rows.rows, 1), Some(viewport.cursor));
         assert!(!rows.rows.is_built(2));
     }
 
@@ -4304,17 +4308,23 @@ mod tests {
     }
 
     #[test]
-    fn f_goes_to_the_next_file() {
-        assert_eq!(action(&key(KeyCode::Char('f'))), Some(Action::NextFile));
+    fn f_goes_to_the_next_file_or_revision() {
+        assert_eq!(
+            action(&key(KeyCode::Char('f'))),
+            Some(Action::NextFileOrRevision)
+        );
     }
 
     #[test]
-    fn shift_f_goes_to_the_previous_file() {
+    fn shift_f_goes_to_the_previous_file_or_revision() {
         assert_eq!(
             action(&press(KeyCode::Char('F'), KeyModifiers::SHIFT)),
-            Some(Action::PreviousFile)
+            Some(Action::PreviousFileOrRevision)
         );
-        assert_eq!(action(&key(KeyCode::Char('F'))), Some(Action::PreviousFile));
+        assert_eq!(
+            action(&key(KeyCode::Char('F'))),
+            Some(Action::PreviousFileOrRevision)
+        );
     }
 
     #[test]
@@ -4443,8 +4453,8 @@ mod tests {
             (shift('L'), Action::ScreenBottom),
             (shift('J'), Action::NextRevision),
             (shift('K'), Action::PreviousRevision),
-            (key(KeyCode::Char('f')), Action::NextFile),
-            (shift('F'), Action::PreviousFile),
+            (key(KeyCode::Char('f')), Action::NextFileOrRevision),
+            (shift('F'), Action::PreviousFileOrRevision),
             (
                 press(KeyCode::Down, KeyModifiers::CONTROL),
                 Action::NextRevision,
@@ -5355,7 +5365,7 @@ mod tests {
         assert_eq!(
             navigated(
                 &rows,
-                Action::NextFile,
+                Action::NextFileOrRevision,
                 None,
                 Viewport { cursor: name_rows[0], top: 0 }
             ),
@@ -5373,7 +5383,7 @@ mod tests {
         assert_eq!(
             navigated(
                 &rows,
-                Action::NextFile,
+                Action::NextFileOrRevision,
                 /* count */ Some(2),
                 Viewport { cursor: name_rows[0], top: 0 }
             )
@@ -5392,7 +5402,12 @@ mod tests {
             top: name_rows[1],
         };
         assert_eq!(
-            navigated(&rows, Action::PreviousFile, None, below_the_second_file),
+            navigated(
+                &rows,
+                Action::PreviousFileOrRevision,
+                None,
+                below_the_second_file
+            ),
             Viewport {
                 cursor: name_rows[1],
                 top: name_rows[1] - SCROLLOFF
@@ -5409,7 +5424,7 @@ mod tests {
         assert_eq!(
             navigated(
                 &rows,
-                Action::PreviousFile,
+                Action::PreviousFileOrRevision,
                 /* count */ Some(2),
                 Viewport {
                     cursor: name_rows[2] - 1,
@@ -5441,8 +5456,8 @@ mod tests {
             Action::Down,
             Action::Last,
             Action::NextRevision,
-            Action::NextFile,
-            Action::PreviousFile,
+            Action::NextFileOrRevision,
+            Action::PreviousFileOrRevision,
             Action::HalfPageDown,
         ] {
             let mut viewport = Viewport::default();

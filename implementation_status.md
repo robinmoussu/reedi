@@ -764,7 +764,7 @@ version 0.0.15: improved navigation
 - [x] `+`/`-`/double click on file names; the name and rule of a hidden file are gray; `+` resets
   the context of its hunks
 - [x] the gray of hidden content is a color setting
-- [ ] `f`/`F` also stops at commit boundaries
+- [x] `f`/`F` also stops at commit boundaries
 
 - [ ] implement search
 
