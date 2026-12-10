@@ -50,13 +50,27 @@ pub fn rebased_branch(git_dir: &Path) -> io::Result<Option<FullName>> {
         .and_then(|content| FullName::try_from(gix::bstr::BString::from(content)).ok()))
 }
 
-/// The todo list of `git rebase --merge`, relative to the git directory. `git rebase --apply` has
-/// none.
+/// The todo list of `git rebase --merge`, relative to the git directory.
 const TODO_LIST_FILE: &str = "rebase-merge/git-rebase-todo";
+
+/// The directory of the patches of `git rebase --apply` (and of `git am`), relative to the git
+/// directory.
+const APPLY_DIRECTORY: &str = "rebase-apply";
+
+/// The file of [`APPLY_DIRECTORY`] that `git rebase --apply` writes, but not `git am`.
+const REBASING_FILE: &str = "rebasing";
+
+/// The files of [`APPLY_DIRECTORY`] holding the number of the patch being applied, and of the last
+/// one.
+const NEXT_FILE: &str = "next";
+const LAST_FILE: &str = "last";
+
+/// The command of the todo list applying a commit as it is.
+const PICK: &str = "pick";
 
 /// The commands of the todo list that apply a commit, by full and abbreviated name.
 const COMMIT_COMMANDS: [&str; 10] = [
-    "pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f",
+    PICK, "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f",
 ];
 
 /// An entry of the todo list of a rebase in progress.
@@ -74,18 +88,63 @@ pub struct TodoItem {
 }
 
 /// The entries of the todo list of the rebase in progress in the repository whose git directory is
-/// `git_dir`, whose comment lines start with `comment_prefix`. Empty if no rebase with a todo list
-/// is in progress.
+/// `git_dir`, whose comment lines start with `comment_prefix`, or for `git rebase --apply`, its
+/// patches not applied yet (see [`remaining_patches()`]). Empty if no rebase is in progress.
 ///
-/// Fails if the todo list cannot be read.
+/// Fails if the todo list or the patches cannot be read.
 pub fn todo_list(git_dir: &Path, comment_prefix: &str) -> io::Result<Vec<TodoItem>> {
     match fs::read(git_dir.join(TODO_LIST_FILE)) {
         Ok(content) => Ok(parsed_todo_list(
             &String::from_utf8_lossy(&content),
             comment_prefix,
         )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => remaining_patches(git_dir),
         Err(error) => Err(error),
+    }
+}
+
+/// The patches of the `git rebase --apply` in progress in the repository whose git directory is
+/// `git_dir` that follow the one being applied, as `pick` entries naming the commit each one comes
+/// from. Empty if no such rebase is in progress.
+///
+/// Fails if a file of the rebase cannot be read, or if a number of patches is invalid.
+fn remaining_patches(git_dir: &Path) -> io::Result<Vec<TodoItem>> {
+    let directory = git_dir.join(APPLY_DIRECTORY);
+    if !directory.join(REBASING_FILE).try_exists()? {
+        return Ok(Vec::new());
+    }
+    let patch_number = |file: &str| -> io::Result<usize> {
+        fs::read_to_string(directory.join(file))?
+            .trim()
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    };
+    let next = patch_number(NEXT_FILE)?;
+    let last = patch_number(LAST_FILE)?;
+    (next + 1..=last)
+        .map(|number| {
+            let patch = fs::read(directory.join(format!("{number:04}")))?;
+            Ok(patch_item(&patch))
+        })
+        .collect()
+}
+
+/// The `pick` entry of the `patch` of `git rebase --apply`, naming the commit of its first line
+/// (`From $hash $date`), if any.
+fn patch_item(patch: &[u8]) -> TodoItem {
+    let first_line = patch
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let commit = String::from_utf8_lossy(first_line)
+        .strip_prefix("From ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_string);
+    TodoItem {
+        action: PICK.to_string(),
+        commit,
+        rest: String::new(),
+        comments: Vec::new(),
     }
 }
 
@@ -187,6 +246,51 @@ mod tests {
                 item("break", None, "", &[]),
             ]
         );
+    }
+
+    /// A rebase stopped at the 2nd of 4 patches, whose last one has no `From` line.
+    #[test]
+    fn remaining_patches_follow_the_one_being_applied() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let directory = git_dir.path().join(APPLY_DIRECTORY);
+        fs::create_dir(&directory).unwrap();
+        for (file, content) in [
+            (REBASING_FILE, ""),
+            (NEXT_FILE, "2\n"),
+            (LAST_FILE, "4\n"),
+            ("0001", "From 1111111 Mon Sep 17 00:00:00 2001\n"),
+            ("0002", "From 2222222 Mon Sep 17 00:00:00 2001\n"),
+            (
+                "0003",
+                "From 3333333 Mon Sep 17 00:00:00 2001\nSubject: Third\n",
+            ),
+            ("0004", "Subject: Fourth\n"),
+        ] {
+            fs::write(directory.join(file), content).unwrap();
+        }
+        assert_eq!(
+            todo_list(git_dir.path(), "#").unwrap(),
+            [
+                item("pick", Some("3333333"), "", &[]),
+                item("pick", None, "", &[]),
+            ]
+        );
+    }
+
+    /// `git am` applies patches in the same directory, without rebasing.
+    #[test]
+    fn patches_applied_by_git_am_are_no_todo_entries() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let directory = git_dir.path().join(APPLY_DIRECTORY);
+        fs::create_dir(&directory).unwrap();
+        for (file, content) in [
+            (NEXT_FILE, "1\n"),
+            (LAST_FILE, "2\n"),
+            ("0002", "From 2222222 Mon Sep 17 00:00:00 2001\n"),
+        ] {
+            fs::write(directory.join(file), content).unwrap();
+        }
+        assert!(todo_list(git_dir.path(), "#").unwrap().is_empty());
     }
 
     #[test]

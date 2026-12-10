@@ -1,6 +1,7 @@
 //! The revisions displayed by `reedi`: the commits `git log $base..HEAD -p --reverse` displays,
 //! where `$base` is described by [`Base`], then the index and the working directory if the working
-//! directory is dirty, then the entries of the todo list of the rebase in progress.
+//! directory is dirty, then the entries of the todo list of the rebase in progress (for
+//! `git rebase --apply`, its patches not applied yet).
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -2334,6 +2335,42 @@ mod tests {
             (entry.action.as_str(), entry.summary.as_str()),
             ("exec", "true")
         );
+    }
+
+    /// The rebase stops at the conflict of the first patch: the two others remain.
+    #[test]
+    fn during_an_apply_rebase_the_remaining_patches_are_displayed_like_picked_commits() {
+        let git = Git::with_upstream();
+        git.write("a.txt", b"topic\n");
+        git.commit_all(b"Conflicting");
+        git.write("second.txt", b"second\n");
+        let second = git.commit_all(b"Second");
+        git.write("third.txt", b"third\n");
+        let third = git.commit_all(b"Third");
+        git.switch_to_new_branch("other", Some("@{upstream}"));
+        git.write("a.txt", b"other\n");
+        git.commit_all(b"Other");
+        git.switch_to(BRANCH);
+        let rebase = git.run(&[
+            "rebase",
+            "--apply",
+            "--no-rebase-merges",
+            "--no-update-refs",
+            "other",
+        ]);
+        assert!(!rebase.status.success());
+        let cli = Cli::parse_from(["reedi"]);
+        let revisions = displayed_revisions(&cli, git.path()).unwrap();
+        let picked: Vec<_> = revisions
+            .iter()
+            .filter_map(|revision| match revision {
+                Revision::Commit(commit) => {
+                    Some((commit.hash.to_string(), commit.todo_action.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(picked, [(second, Some("pick")), (third, Some("pick"))]);
     }
 
     /// The repository has neither upstream nor remote.
