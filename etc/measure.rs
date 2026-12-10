@@ -439,7 +439,7 @@ fn keys(scenario: Scenario, repository: &Path, (width, height): (u16, u16)) -> (
             true,
         ),
         Scenario::HalfPage => {
-            let revisions = reedi::log::displayed_revisions(
+            let revisions = reedi::log::revisions_shown_at_startup(
                 &reedi::cli::Cli::parse_from(["reedi"]),
                 repository,
             )

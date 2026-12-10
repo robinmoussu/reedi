@@ -752,9 +752,9 @@ version 0.0.14: line-diff, word-diff and syntax highlighting
 version 0.0.15: improved navigation
 -----------------------------------
 
-- [ ] `+`/`-`/double click on a separation line above `index`, displayed if there are unpushed
+- [x] `+`/`-`/double click on a separation line above `index`, displayed if there are unpushed
   commits, show/hide them; the line is gray while they are hidden
-- [ ] during a rebase, `+`/`-`/double click on a separation line after the last revision show/hide
+- [x] during a rebase, `+`/`-`/double click on a separation line after the last revision show/hide
   the todo list entries; the line is gray while they are hidden. Entries naming a commit look like
   commits, with the action before the hash; the others show the action, their line and their
   comments. Status bar: `todo $x/$y: …`

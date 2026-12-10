@@ -9,6 +9,9 @@ use std::sync::Mutex;
 use reediif::model::Hunk;
 use reediif::model::LineKind;
 
+use crate::model::HideableGroup;
+use crate::model::RevisionGroups;
+
 /// How a separator line between revisions is displayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Separator {
@@ -77,6 +80,86 @@ pub fn default_folding(revision_index: usize, revisions_count: usize) -> Revisio
         separator_above: (revision_index > 0).then_some(Separator::Shown),
         separator_below: (revision_index + 1 == revisions_count).then_some(Separator::Shown),
         ..RevisionFolding::default()
+    }
+}
+
+/// Whether the revisions of each hideable group (see [`RevisionGroups::hideable()`]) are shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShownGroups {
+    pub unpushed_commits: bool,
+    pub todo_entries: bool,
+}
+
+impl ShownGroups {
+    /// Whether the revisions of `group` are shown.
+    pub fn is_shown(self, group: HideableGroup) -> bool {
+        match group {
+            HideableGroup::UnpushedCommits => self.unpushed_commits,
+            HideableGroup::TodoEntries => self.todo_entries,
+        }
+    }
+
+    /// `self`, the revisions of `group` being shown if `is_shown`.
+    pub fn with(self, group: HideableGroup, is_shown: bool) -> Self {
+        match group {
+            HideableGroup::UnpushedCommits => Self { unpushed_commits: is_shown, ..self },
+            HideableGroup::TodoEntries => Self { todo_entries: is_shown, ..self },
+        }
+    }
+}
+
+/// What is shown of the revision `revision_index` of `groups`, while the hideable groups `shown`
+/// are shown, its files being shown as `files` says: a separator between the displayed revisions,
+/// above the first one if it hides unpushed commits, and below the last one. A separator next to
+/// hidden revisions is displayed as [`Separator::Hiding`].
+pub fn group_folding(
+    revision_index: usize,
+    groups: &RevisionGroups,
+    shown: ShownGroups,
+    files: BTreeMap<usize, FileFolding>,
+) -> RevisionFolding {
+    let is_hidden = |group| groups.hideable(group).is_some() && !shown.is_shown(group);
+    if groups
+        .hideable_group_of(revision_index)
+        .is_some_and(is_hidden)
+    {
+        return RevisionFolding {
+            hidden: true,
+            files,
+            ..RevisionFolding::default()
+        };
+    }
+    // The hideable groups are the first and the last revisions.
+    let first_displayed_index = if is_hidden(HideableGroup::UnpushedCommits) {
+        groups.uncommitted.start
+    } else {
+        0
+    };
+    let displayed_end = if is_hidden(HideableGroup::TodoEntries) {
+        groups.todo_entries.start
+    } else {
+        groups.todo_entries.end
+    };
+    let separator_style = |group| {
+        if is_hidden(group) {
+            Separator::Hiding
+        } else {
+            Separator::Shown
+        }
+    };
+    let separator_above = if revision_index != first_displayed_index {
+        Some(Separator::Shown)
+    } else if is_hidden(HideableGroup::UnpushedCommits) {
+        Some(Separator::Hiding)
+    } else {
+        None
+    };
+    RevisionFolding {
+        hidden: false,
+        separator_above,
+        separator_below: (revision_index + 1 == displayed_end)
+            .then_some(separator_style(HideableGroup::TodoEntries)),
+        files,
     }
 }
 
@@ -471,5 +554,82 @@ mod tests {
         assert_eq!(extra_contexts[&0], ExtraContext { above: 6, below: 5 });
         collapse(&displayed, Edge::Bottom, 10, &mut extra_contexts);
         assert_eq!(extra_contexts[&0], ExtraContext { above: 6, below: 0 });
+    }
+
+    /// The separators and whether each revision is hidden, by revision of `groups`, while `shown`
+    /// are shown.
+    fn group_separators(
+        groups: &RevisionGroups,
+        shown: ShownGroups,
+    ) -> Vec<(bool, Option<Separator>, Option<Separator>)> {
+        (0..groups.todo_entries.end)
+            .map(|revision_index| {
+                let folding = group_folding(revision_index, groups, shown, BTreeMap::new());
+                (
+                    folding.hidden,
+                    folding.separator_above,
+                    folding.separator_below,
+                )
+            })
+            .collect()
+    }
+
+    /// Uncommitted changes, with commits above them and todo entries below them.
+    fn all_groups() -> RevisionGroups {
+        RevisionGroups::new(
+            /* commits_count */ 2, /* uncommitted_count */ 2,
+            /* todo_entries_count */ 1,
+        )
+    }
+
+    #[test]
+    fn hidden_groups_leave_gray_separators_next_to_the_displayed_revisions() {
+        use Separator::*;
+        assert_eq!(
+            group_separators(&all_groups(), ShownGroups::default()),
+            [
+                (true, None, None),
+                (true, None, None),
+                (false, Some(Hiding), None),
+                (false, Some(Shown), Some(Hiding)),
+                (true, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn shown_groups_are_separated_like_the_other_revisions() {
+        use Separator::*;
+        let shown = ShownGroups {
+            unpushed_commits: true,
+            todo_entries: true,
+        };
+        assert_eq!(
+            group_separators(&all_groups(), shown),
+            [
+                (false, None, None),
+                (false, Some(Shown), None),
+                (false, Some(Shown), None),
+                (false, Some(Shown), None),
+                (false, Some(Shown), Some(Shown)),
+            ]
+        );
+    }
+
+    #[test]
+    fn commits_without_uncommitted_changes_are_always_shown() {
+        use Separator::*;
+        let groups = RevisionGroups::new(
+            /* commits_count */ 2, /* uncommitted_count */ 0,
+            /* todo_entries_count */ 1,
+        );
+        assert_eq!(
+            group_separators(&groups, ShownGroups::default()),
+            [
+                (false, None, None),
+                (false, Some(Shown), Some(Hiding)),
+                (true, None, None),
+            ]
+        );
     }
 }

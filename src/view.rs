@@ -67,6 +67,7 @@ use crate::model::Index;
 use crate::model::NextCommit;
 use crate::model::Revision;
 use crate::model::Revisions;
+use crate::model::TodoEntry;
 use crate::model::WorkingDirectory;
 use crate::settings::MAX_MOVE_DISTANCE;
 use crate::settings::MAX_PAIRING_DISTANCE;
@@ -778,24 +779,29 @@ fn next_commit_target(next_commit: &NextCommit, theme: &Theme) -> Option<Part> {
     }
 }
 
-/// `$hash $commit_subject $author $date ($tags, $branches)`
+/// `$hash $commit_subject $author $date ($tags, $branches)`, after `$action ` for a commit of the
+/// todo list of the rebase in progress.
 ///
 /// The trailing whitespace of each field is the one ending the field.
 fn header_parts(commit: &Commit, theme: &Theme, dates: &DateDisplay) -> Vec<Part> {
     let date = dates.display(commit.date);
     let space = || Part::markup(" ", Style::new());
-    [
-        Part::content(&commit.short_hash().to_string(), theme.hash),
-        space(),
-        Part::content(&commit.subject, Style::new()),
-        space(),
-        Part::content(&commit.author, theme.author),
-        space(),
-        Part::content(&date, theme.date),
-    ]
-    .into_iter()
-    .chain(decoration_parts(&commit.decorations, theme))
-    .collect()
+    let action = commit
+        .todo_action
+        .iter()
+        .flat_map(|action| [Part::content(action, theme.hash), space()]);
+    action
+        .chain([
+            Part::content(&commit.short_hash().to_string(), theme.hash),
+            space(),
+            Part::content(&commit.subject, Style::new()),
+            space(),
+            Part::content(&commit.author, theme.author),
+            space(),
+            Part::content(&date, theme.date),
+        ])
+        .chain(decoration_parts(&commit.decorations, theme))
+        .collect()
 }
 
 /// The line number column of a diff row: `│ $line$closing_border`, with `$line` displayed with its
@@ -1098,6 +1104,7 @@ pub fn displayed_files(revision: &Revision) -> &[FileDiff] {
         Revision::Commit(commit) => &commit.files,
         Revision::Index(index) => &index.files,
         Revision::WorkingDirectory(working_directory) => &working_directory.files,
+        Revision::TodoEntry(_) => &[],
     }
 }
 
@@ -2051,6 +2058,17 @@ impl<'a> Rows<'a> {
         self.diff(&index.files)
     }
 
+    /// `$action $summary`, then the comments of the entry as body.
+    fn todo_entry(&mut self, entry: &'a TodoEntry) -> Result<(), RowsError> {
+        let mut header = vec![Part::content(&entry.action, self.theme.hash)];
+        if !entry.summary.is_empty() {
+            header.push(Part::markup(" ", Style::new()));
+            header.push(Part::content(&entry.summary, Style::new()));
+        }
+        self.text(&header, Breaks::Words)?;
+        Ok(self.body(&entry.body)?)
+    }
+
     fn working_directory(
         &mut self,
         working_directory: &'a WorkingDirectory,
@@ -2076,6 +2094,7 @@ impl<'a> Rows<'a> {
             Revision::WorkingDirectory(working_directory) => {
                 self.working_directory(working_directory)?
             }
+            Revision::TodoEntry(entry) => self.todo_entry(entry)?,
         }
         self.blank();
         if let Some(separator) = self.folding.separator_below {
@@ -2797,6 +2816,7 @@ pub fn estimated_lines_count(revision: &Revision, folding: &RevisionFolding) -> 
         Revision::Commit(commit) => commit.body.as_str(),
         Revision::Index(index) => index.body.as_str(),
         Revision::WorkingDirectory(_) => "",
+        Revision::TodoEntry(entry) => entry.body.as_str(),
     };
     // A blank line, then the lines of the body.
     let body_lines_count = if body.is_empty() {
@@ -2807,6 +2827,7 @@ pub fn estimated_lines_count(revision: &Revision, folding: &RevisionFolding) -> 
     let files = displayed_files(revision);
     let diff_lines_count = match revision {
         Revision::Commit(commit) if commit.is_merge() => 0,
+        Revision::TodoEntry(_) => 0,
         // A blank line, then `NO_CHANGES`.
         _ if files.is_empty() => 2,
         // By file, a blank line, its name and a rule, then its hunks, separated by blank lines.
@@ -3106,8 +3127,10 @@ fn percentage(
     lines_counts: &[Option<usize>],
 ) -> Option<Percentage> {
     let cursor_row = rows.get(cursor_row_index)?;
+    // The revisions after the last one displayed are hidden once they are built.
     let is_last_row = cursor_row_index + 1 == rows.len()
-        && cursor_row.revision_index + 1 == rows.revisions_count();
+        && (cursor_row.revision_index + 1..rows.revisions_count())
+            .all(|revision_index| rows.is_built(revision_index));
     if is_last_row || rows.all_built() {
         return cursor_percentage(cursor_row_index, rows.len()).map(Percentage::Exact);
     }
@@ -3341,13 +3364,35 @@ impl Widget for ErrorModalView<'_> {
 /// The summary is displayed as is, but for the left-to-right mark before it, so that its
 /// right-to-left text does not move the rest of the status bar.
 pub fn revision_status(revisions: &Revisions, index: usize, theme: &Theme) -> Line<'static> {
+    let todo_entries = &revisions.groups().todo_entries;
+    let todo_position = || {
+        format!(
+            "todo {}/{}",
+            index - todo_entries.start + 1,
+            todo_entries.len()
+        )
+    };
     let text = match &revisions[index] {
-        Revision::Commit(commit) => format!(
-            "commit {}/{}: {} {LEFT_TO_RIGHT_MARK}{}",
-            index + 1,
-            revisions.len(),
-            commit.short_hash(),
-            commit.subject
+        Revision::Commit(commit) => match &commit.todo_action {
+            Some(action) => format!(
+                "{}: {action} {} {LEFT_TO_RIGHT_MARK}{}",
+                todo_position(),
+                commit.short_hash(),
+                commit.subject
+            ),
+            None => format!(
+                "commit {}/{}: {} {LEFT_TO_RIGHT_MARK}{}",
+                index + 1,
+                revisions.groups().commits.len(),
+                commit.short_hash(),
+                commit.subject
+            ),
+        },
+        Revision::TodoEntry(entry) => format!(
+            "{}: {} {LEFT_TO_RIGHT_MARK}{}",
+            todo_position(),
+            entry.action,
+            entry.summary
         ),
         Revision::Index(index) => {
             let mut text = match next_commit_target(&index.next_commit, theme) {
@@ -3408,37 +3453,35 @@ pub fn pending_count_status(count: usize, theme: &Theme) -> Line<'static> {
 /// displayed revisions. It is below the separator line of the revision, if any.
 pub fn header_row(rows: &DisplayedRows, revision_index: usize) -> Option<usize> {
     let first_row_index = rows.first_row_index(revision_index)?;
-    if revision_index == 0 {
-        Some(first_row_index)
-    } else {
-        // The first row of the other revisions is the separator line above their header.
+    if matches!(rows[first_row_index].content, Content::Rule(_)) {
         Some(first_row_index + 1)
+    } else {
+        Some(first_row_index)
     }
 }
 
 /// Row of the header of the revision `count` revisions after the one displayed by the row
-/// `row_index` of `rows`, or of the last revision if there are not enough of them. It is
-/// `row_index` if it belongs to the last revision, or if the rows of that revision are not built.
+/// `row_index` of `rows`, or of the last revision if there are not enough of them, the revisions
+/// without rows after it (hidden, or not built) being skipped. It is `row_index` if no revision
+/// after its own has rows up to there.
 ///
 /// The separator line between two revisions is the first line of the next revision: it belongs
 /// to the revision below it.
 pub fn next_revision(rows: &DisplayedRows, row_index: usize, count: usize) -> usize {
-    let last_revision_index = rows.revisions_count().saturating_sub(1);
     let revision = revision_index(rows, row_index);
-    if revision >= last_revision_index {
-        return row_index;
-    }
-    header_row(
-        rows,
-        revision.saturating_add(count).min(last_revision_index),
-    )
-    .unwrap_or(row_index)
+    let last_revision_index = rows.revisions_count().saturating_sub(1);
+    let target_index = revision.saturating_add(count).min(last_revision_index);
+    (revision + 1..=target_index)
+        .rev()
+        .find_map(|revision_index| header_row(rows, revision_index))
+        .unwrap_or(row_index)
 }
 
 /// Row of the header of the revision `count` revisions before the one displayed by the row
 /// `row_index` of `rows`, where the revision displayed by `row_index` itself counts as the first
 /// one if `row_index` is below its header. It is the header of the first revision if there are
-/// not enough of them, and `row_index` if it is on or above the header of the first revision.
+/// not enough of them, the revisions without rows before it (hidden, or not built) being
+/// skipped, and `row_index` if it is on or above the header of the first revision with rows.
 pub fn previous_revision(rows: &DisplayedRows, row_index: usize, count: usize) -> usize {
     let revision = revision_index(rows, row_index);
     let Some(header_row_index) = header_row(rows, revision) else {
@@ -3449,7 +3492,9 @@ pub fn previous_revision(rows: &DisplayedRows, row_index: usize, count: usize) -
     } else {
         count
     };
-    header_row(rows, revision.saturating_sub(revisions_back_count)).unwrap_or(row_index)
+    (revision.saturating_sub(revisions_back_count)..=revision)
+        .find_map(|revision_index| header_row(rows, revision_index))
+        .unwrap_or(row_index)
 }
 
 /// Number of lines of the version of `file` before the change.
@@ -5778,6 +5823,71 @@ mod tests {
             Revision::Index(index),
             Revision::WorkingDirectory(WorkingDirectory { files: Vec::new() }),
         ]
+    }
+
+    /// A todo entry running `make test`, with a comment.
+    fn exec_entry() -> Revision {
+        Revision::TodoEntry(TodoEntry {
+            action: "exec".to_string(),
+            summary: "make test".to_string(),
+            body: "# Runs the tests.\n".to_string(),
+        })
+    }
+
+    /// The fake commit [`fake::small()`] as a todo entry picking it.
+    fn picked_commit() -> Revision {
+        Revision::Commit(Commit {
+            todo_action: Some("pick".to_string()),
+            ..fake::small()
+        })
+    }
+
+    #[test]
+    fn todo_entry_displays_its_action_its_line_and_its_comments() {
+        assert_eq!(
+            revision_texts(&exec_entry())[..3],
+            ["exec make test", "", "# Runs the tests."]
+        );
+    }
+
+    #[test]
+    fn todo_entry_naming_a_commit_displays_the_action_before_the_hash() {
+        let commit = fake::small();
+        assert!(revision_texts(&picked_commit())[0].starts_with(&format!(
+            "pick {} {}",
+            commit.short_hash(),
+            commit.subject
+        )));
+    }
+
+    #[test]
+    fn status_bar_of_a_todo_entry_counts_the_todo_entries() {
+        let commit = fake::small();
+        let revisions = [
+            Revision::Commit(fake::small()),
+            picked_commit(),
+            exec_entry(),
+        ];
+        assert_eq!(
+            status_text(&revisions, /* index */ 0),
+            format!(
+                "commit 1/1: {} {LEFT_TO_RIGHT_MARK}{}",
+                commit.short_hash(),
+                commit.subject
+            )
+        );
+        assert_eq!(
+            status_text(&revisions, /* index */ 1),
+            format!(
+                "todo 1/2: pick {} {LEFT_TO_RIGHT_MARK}{}",
+                commit.short_hash(),
+                commit.subject
+            )
+        );
+        assert_eq!(
+            status_text(&revisions, /* index */ 2),
+            format!("todo 2/2: exec {LEFT_TO_RIGHT_MARK}make test")
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::iter;
 use std::iter::Peekable;
 use std::mem;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,8 +55,11 @@ use crate::folding::Edge;
 use crate::folding::FileFolding;
 use crate::folding::Foldings;
 use crate::folding::RevisionFolding;
+use crate::folding::ShownGroups;
 use crate::log;
 use crate::log::RevisionStream;
+use crate::model::HideableGroup;
+use crate::model::Revision;
 use crate::model::Revisions;
 use crate::model::Side;
 use crate::settings::Settings;
@@ -84,6 +88,7 @@ use crate::view::Row;
 use crate::view::RowsError;
 use crate::view::SplitRatio;
 use crate::view::StickyFileNameCache;
+use crate::viewport;
 use crate::viewport::Viewport;
 use crate::wrap::TooNarrow;
 
@@ -419,15 +424,26 @@ pub fn run(
     };
     let revisions = stream.revisions();
     let revisions = &*revisions;
+    // The unpushed commits and the todo list entries are hidden at startup.
     let foldings = Foldings::new(
         (0..revisions.len())
-            .map(|revision_index| folding::default_folding(revision_index, revisions.len()))
+            .map(|revision_index| {
+                folding::group_folding(
+                    revision_index,
+                    revisions.groups(),
+                    ShownGroups::default(),
+                    BTreeMap::new(),
+                )
+            })
             .collect(),
     );
     let pairs_cache = PairsCache::new(revisions.len());
-    // By revision, its estimated number of lines once loaded (see
-    // [`view::estimated_lines_count()`]).
-    let mut lines_counts = vec![None; revisions.len()];
+    // By revision, its estimated number of lines once loaded (see [`estimated_lines_count()`]).
+    let mut lines_counts: Vec<_> = (0..revisions.len())
+        .map(|revision_index| {
+            estimated_lines_count(/* revision */ None, &foldings.get(revision_index))
+        })
+        .collect();
     with_terminal(|terminal| {
         let widths_of = |screen: Size, ratio: SplitRatio| Widths {
             width: screen.width,
@@ -475,10 +491,10 @@ pub fn run(
             loop {
                 let loaded_indexes = stream.try_loaded().map_err(io::Error::other)?;
                 for &revision_index in &loaded_indexes {
-                    lines_counts[revision_index] = Some(view::estimated_lines_count(
-                        &revisions[revision_index],
+                    lines_counts[revision_index] = estimated_lines_count(
+                        revisions.get(revision_index),
                         &foldings.get(revision_index),
-                    ));
+                    );
                 }
                 let all_loaded = stream.all_loaded();
                 if all_loaded
@@ -500,6 +516,11 @@ pub fn run(
                             &state,
                         ));
                     }
+                }
+                if let Some(colorizer) = &mut colorizer
+                    && !loaded_indexes.is_empty()
+                {
+                    colorizer.add_revisions(&loaded_indexes, &state);
                 }
                 // The rows are built without syntax until the colorizer computes it.
                 let syntax = colorizer.as_ref().and(revisions_syntax.as_ref());
@@ -541,7 +562,7 @@ pub fn run(
                         }
                     }
                 } else if (0..revisions.len()).any(|revision_index| {
-                    revisions.get(revision_index).is_some()
+                    is_buildable(rows_inputs, revision_index)
                         && !job_rows.rows.is_built(revision_index)
                 }) {
                     rows_job = Some(RowsJob::spawn(
@@ -666,15 +687,31 @@ pub fn run(
                 if let Some(movement) = waiting
                     && revisions.get(movement.revision_index).is_some()
                 {
-                    waiting = navigate_or_wait(
-                        &mut displayed,
-                        movement.action,
-                        movement.count,
-                        &mut viewport,
-                        height,
-                        &RowsBuilder::new(rows_inputs, syntax, rows_job.as_ref()),
-                        &stream,
-                    )?;
+                    let builder = RowsBuilder::new(rows_inputs, syntax, rows_job.as_ref());
+                    waiting = if is_folding(movement.action) {
+                        fold_or_wait(
+                            movement.action,
+                            movement.count,
+                            &mut displayed,
+                            rewrapped.as_mut(),
+                            &mut viewport,
+                            height,
+                            &builder,
+                            settings.expand_context,
+                            &mut lines_counts,
+                            &stream,
+                        )?
+                    } else {
+                        navigate_or_wait(
+                            &mut displayed,
+                            movement.action,
+                            movement.count,
+                            &mut viewport,
+                            height,
+                            &builder,
+                            &stream,
+                        )?
+                    };
                 }
                 // Like after a move, only built rows are displayed (the screen may be taller), once
                 // they fill it. Nothing is drawn while a movement waits.
@@ -872,17 +909,20 @@ pub fn run(
                 let builder = RowsBuilder::new(rows_inputs, syntax, rows_job.as_ref());
                 if let Event::Mouse(mouse_event) = event {
                     match mouse.apply(&mouse_event, &displayed.rows, viewport, widths, height) {
-                        Some(Action::ToggleFolding) => fold(
-                            Action::ToggleFolding,
-                            /* count */ None,
-                            &mut displayed,
-                            rewrapped.as_mut(),
-                            &mut viewport,
-                            &builder,
-                            settings.expand_context,
-                            &mut lines_counts,
-                        )
-                        .map_err(not_built_error)?,
+                        Some(Action::ToggleFolding) => {
+                            waiting = fold_or_wait(
+                                Action::ToggleFolding,
+                                /* count */ None,
+                                &mut displayed,
+                                rewrapped.as_mut(),
+                                &mut viewport,
+                                height,
+                                &builder,
+                                settings.expand_context,
+                                &mut lines_counts,
+                                &stream,
+                            )?;
+                        }
                         Some(action) => {
                             waiting = navigate_or_wait(
                                 &mut displayed,
@@ -909,17 +949,20 @@ pub fn run(
                     }
                     // The next frame draws the whole screen.
                     Some((Action::ClearScreen, _)) => clear_screen(terminal)?,
-                    Some((action @ (Action::Expand | Action::Collapse), count)) => fold(
-                        action,
-                        count,
-                        &mut displayed,
-                        rewrapped.as_mut(),
-                        &mut viewport,
-                        &builder,
-                        settings.expand_context,
-                        &mut lines_counts,
-                    )
-                    .map_err(not_built_error)?,
+                    Some((action @ (Action::Expand | Action::Collapse), count)) => {
+                        waiting = fold_or_wait(
+                            action,
+                            count,
+                            &mut displayed,
+                            rewrapped.as_mut(),
+                            &mut viewport,
+                            height,
+                            &builder,
+                            settings.expand_context,
+                            &mut lines_counts,
+                            &stream,
+                        )?;
+                    }
                     Some((action, count)) => {
                         waiting = navigate_or_wait(
                             &mut displayed,
@@ -1094,7 +1137,7 @@ fn read_event(
     }
 }
 
-/// A movement waiting for a revision to be loaded.
+/// A movement, or an action of [`fold()`], waiting for a revision to be loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Waiting {
     action: Action,
@@ -1127,11 +1170,49 @@ fn navigate_or_wait(
     }
 }
 
-/// The error of rows that can't be built at once, outside of a movement.
-fn not_built_error(error: NotBuilt) -> io::Error {
-    match error {
-        NotBuilt::TooNarrow(error) => io::Error::other(error),
-        NotBuilt::NotLoaded(_) => unreachable!("the revision of the cursor is loaded"),
+/// Whether `action` is applied by [`fold()`].
+fn is_folding(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Expand | Action::Collapse | Action::ToggleFolding
+    )
+}
+
+/// Apply `action` (`+`, `-` or a double click), with `count`, like [`fold()`]. If a revision it
+/// shows is not loaded, return the action, which waits for it, and request it from `stream`.
+///
+/// Fails if a text area outside of the hunks is too narrow to display a grapheme cluster of its
+/// line.
+#[allow(clippy::too_many_arguments)]
+fn fold_or_wait(
+    action: Action,
+    count: Option<usize>,
+    displayed: &mut WrappedRows,
+    rewrapped: Option<&mut WrappedRows>,
+    viewport: &mut Viewport,
+    height: usize,
+    builder: &RowsBuilder,
+    expand_context: usize,
+    lines_counts: &mut [Option<usize>],
+    stream: &RevisionStream,
+) -> io::Result<Option<Waiting>> {
+    match fold(
+        action,
+        count,
+        displayed,
+        rewrapped,
+        viewport,
+        height,
+        builder,
+        expand_context,
+        lines_counts,
+    ) {
+        Ok(()) => Ok(None),
+        Err(NotBuilt::NotLoaded(revision_index)) => {
+            stream.request(revision_index);
+            Ok(Some(Waiting { action, count, revision_index }))
+        }
+        Err(NotBuilt::TooNarrow(error)) => Err(io::Error::other(error)),
     }
 }
 
@@ -1151,7 +1232,12 @@ fn job_rows_built(
 }
 
 /// Apply `action` (`+`, `-` or a double click), with `count`, to what the cursor of `viewport` is
-/// on in `displayed`:
+/// on in `displayed`, on a screen `height` rows tall (without the status bar):
+/// - on the separation line of a hideable group of revisions (see [`separator_group()`]), `+`
+///   shows them, `-` hides them, and a double click does what `+` or `-` would change; the cursor
+///   stays on the line, which is then `scrolloff` rows from the side of the screen they are shown
+///   on, or at the same screen position once they are hidden (unless the first row stops the
+///   screen);
 /// - on the name of a file (or the rule below it), `+` shows its hunks with their own context
 ///   lines, `-` hides them, and a double click does what `+` or `-` would change;
 /// - on a hunk, `+` displays `count` times `expand_context` more unchanged lines on the side the
@@ -1164,7 +1250,8 @@ fn job_rows_built(
 /// line, at the same screen position (unless the first or last row stops the screen): if `-`
 /// hides it, it goes to the nearest line left towards the changes.
 ///
-/// Fails like [`WrappedRows::build_now()`].
+/// Fails like [`WrappedRows::build_now()`], before changing anything if a revision to show is not
+/// loaded.
 #[allow(clippy::too_many_arguments)]
 fn fold(
     action: Action,
@@ -1172,12 +1259,25 @@ fn fold(
     displayed: &mut WrappedRows,
     rewrapped: Option<&mut WrappedRows>,
     viewport: &mut Viewport,
+    height: usize,
     builder: &RowsBuilder,
     expand_context: usize,
     lines_counts: &mut [Option<usize>],
 ) -> Result<(), NotBuilt> {
     let rows = &displayed.rows;
     let cursor = viewport.cursor;
+    if let Some(group) = separator_group(rows, cursor, builder.inputs) {
+        return fold_group(
+            action,
+            group,
+            displayed,
+            rewrapped,
+            viewport,
+            height,
+            builder,
+            lines_counts,
+        );
+    }
     let Some(target) = view::fold_target(rows, cursor) else {
         return Ok(());
     };
@@ -1265,6 +1365,34 @@ fn fold(
     }
     let key = view::row_key(rows, cursor);
     let screen_row = cursor.saturating_sub(viewport.top);
+    rebuild_folded(
+        revision_index,
+        displayed,
+        rewrapped,
+        viewport,
+        builder,
+        lines_counts,
+    )?;
+    if let Some(row_index) = key.and_then(|key| view::find_row_key(&displayed.rows, key, towards)) {
+        viewport.cursor = row_index;
+        viewport.top = row_index.saturating_sub(screen_row);
+    }
+    Ok(())
+}
+
+/// Build again at once with `builder` the rows of the revision `revision_index` of `displayed`,
+/// whose folding changed, moving `viewport` with the rows it is on, and later those of `rewrapped`,
+/// and update its estimated number of lines in `lines_counts`.
+///
+/// Fails like [`WrappedRows::rebuild()`].
+fn rebuild_folded(
+    revision_index: usize,
+    displayed: &mut WrappedRows,
+    rewrapped: Option<&mut WrappedRows>,
+    viewport: &mut Viewport,
+    builder: &RowsBuilder,
+    lines_counts: &mut [Option<usize>],
+) -> Result<(), NotBuilt> {
     displayed.rebuild(revision_index, viewport, builder)?;
     if let Some(rewrapped) = rewrapped {
         rewrapped.rows.unbuild(revision_index);
@@ -1274,14 +1402,183 @@ fn fold(
             rows_job.add(revision_index);
         }
     }
-    lines_counts[revision_index] = Some(view::estimated_lines_count(
-        revision,
-        &foldings.get(revision_index),
-    ));
-    if let Some(row_index) = key.and_then(|key| view::find_row_key(&displayed.rows, key, towards)) {
-        viewport.cursor = row_index;
-        viewport.top = row_index.saturating_sub(screen_row);
+    let folding = builder.inputs.foldings.get(revision_index);
+    lines_counts[revision_index] =
+        estimated_lines_count(builder.inputs.revisions.get(revision_index), &folding);
+    Ok(())
+}
+
+/// Mark as not built the rows of the revision `revision_index` of `displayed` and `rewrapped`,
+/// whose folding changed, so that they are built later with `builder`, and update its estimated
+/// number of lines in `lines_counts`.
+fn unbuild_folded(
+    revision_index: usize,
+    displayed: &mut WrappedRows,
+    rewrapped: Option<&mut WrappedRows>,
+    builder: &RowsBuilder,
+    lines_counts: &mut [Option<usize>],
+) {
+    for rows in iter::once(displayed).chain(rewrapped) {
+        rows.rows.unbuild(revision_index);
+        if let Some(rows_job) = builder.rows_job
+            && rows_job.widths == rows.widths
+        {
+            rows_job.add(revision_index);
+        }
     }
+    let folding = builder.inputs.foldings.get(revision_index);
+    lines_counts[revision_index] =
+        estimated_lines_count(builder.inputs.revisions.get(revision_index), &folding);
+}
+
+/// The estimated number of lines of `revision`, if it is loaded, shown as `folding` says (see
+/// [`view::estimated_lines_count()`]): 0 if it is hidden, even if it is not loaded.
+fn estimated_lines_count(revision: Option<&Revision>, folding: &RevisionFolding) -> Option<usize> {
+    if folding.hidden {
+        Some(0)
+    } else {
+        revision.map(|revision| view::estimated_lines_count(revision, folding))
+    }
+}
+
+/// The hideable group of revisions (see [`crate::model::RevisionGroups::hideable()`]) whose separation line is
+/// the row `row_index` of `rows`, if it is one: for the unpushed commits, the line above the index;
+/// for the todo list entries, the line below the last revision while they are hidden, otherwise
+/// the line above the first one.
+fn separator_group(
+    rows: &DisplayedRows,
+    row_index: usize,
+    inputs: RowsInputs,
+) -> Option<HideableGroup> {
+    let row = rows.get(row_index)?;
+    if row.file_index.is_some() || !matches!(row.content, Content::Rule(_)) {
+        return None;
+    }
+    let revision_index = row.revision_index;
+    let groups = inputs.revisions.groups();
+    let folding = inputs.foldings.get(revision_index);
+    let is_hideable = |group| groups.hideable(group).is_some();
+    let is_first_row = rows.first_row_index(revision_index) == Some(row_index);
+    if is_first_row && folding.separator_above.is_some() {
+        if is_hideable(HideableGroup::UnpushedCommits) && revision_index == groups.uncommitted.start
+        {
+            Some(HideableGroup::UnpushedCommits)
+        } else if is_hideable(HideableGroup::TodoEntries)
+            && revision_index == groups.todo_entries.start
+        {
+            Some(HideableGroup::TodoEntries)
+        } else {
+            None
+        }
+    } else if folding.separator_below.is_some()
+        && is_hideable(HideableGroup::TodoEntries)
+        && !groups.todo_entries.contains(&revision_index)
+    {
+        Some(HideableGroup::TodoEntries)
+    } else {
+        None
+    }
+}
+
+/// Whether each hideable group of the revisions of `inputs` is shown.
+fn shown_groups(inputs: RowsInputs) -> ShownGroups {
+    let groups = inputs.revisions.groups();
+    let is_shown = |group| {
+        groups
+            .hideable(group)
+            .is_some_and(|range| !inputs.foldings.get(range.start).hidden)
+    };
+    ShownGroups {
+        unpushed_commits: is_shown(HideableGroup::UnpushedCommits),
+        todo_entries: is_shown(HideableGroup::TodoEntries),
+    }
+}
+
+/// Apply `action` (`+`, `-` or a double click) to the separation line of the hideable `group`, the
+/// cursor of `viewport` being on it (see [`fold()`]).
+///
+/// Fails like [`fold()`].
+#[allow(clippy::too_many_arguments)]
+fn fold_group(
+    action: Action,
+    group: HideableGroup,
+    displayed: &mut WrappedRows,
+    mut rewrapped: Option<&mut WrappedRows>,
+    viewport: &mut Viewport,
+    height: usize,
+    builder: &RowsBuilder,
+    lines_counts: &mut [Option<usize>],
+) -> Result<(), NotBuilt> {
+    let inputs = builder.inputs;
+    let groups = inputs.revisions.groups();
+    let Some(group_revision_indexes) = groups.hideable(group) else {
+        return Ok(());
+    };
+    let shown = shown_groups(inputs);
+    let is_shown = shown.is_shown(group);
+    let shows = match action {
+        Action::Expand => true,
+        Action::Collapse => false,
+        _ => !is_shown,
+    };
+    if shows == is_shown {
+        return Ok(());
+    }
+    if shows
+        && let Some(revision_index) = group_revision_indexes
+            .clone()
+            .find(|&revision_index| inputs.revisions.get(revision_index).is_none())
+    {
+        return Err(NotBuilt::NotLoaded(revision_index));
+    }
+    let screen_row = viewport.cursor.saturating_sub(viewport.top);
+    let shown = shown.with(group, shows);
+    for revision_index in 0..inputs.revisions.len() {
+        let files = inputs.foldings.get(revision_index).files.clone();
+        let folding = folding::group_folding(revision_index, groups, shown, files);
+        if !inputs.foldings.set(revision_index, folding) {
+            continue;
+        }
+        if shows && group_revision_indexes.contains(&revision_index) {
+            // Built later, but for the rows displayed around the line.
+            unbuild_folded(
+                revision_index,
+                displayed,
+                rewrapped.as_deref_mut(),
+                builder,
+                lines_counts,
+            );
+        } else {
+            rebuild_folded(
+                revision_index,
+                displayed,
+                rewrapped.as_deref_mut(),
+                viewport,
+                builder,
+                lines_counts,
+            )?;
+        }
+    }
+    // A row next to the line, which the rows of the shown revisions are built around.
+    let next_row_index = match group {
+        HideableGroup::UnpushedCommits => displayed.rows.revision_start(groups.uncommitted.start),
+        HideableGroup::TodoEntries => displayed.rows.revision_start(groups.todo_entries.start) - 1,
+    };
+    displayed.build_around(next_row_index, height, height, viewport, builder)?;
+    let rows = &displayed.rows;
+    let line_row_index = match group {
+        HideableGroup::UnpushedCommits => rows.revision_start(groups.uncommitted.start),
+        HideableGroup::TodoEntries if shows => rows.revision_start(groups.todo_entries.start),
+        // The line is the last row of the revision above the hidden entries.
+        HideableGroup::TodoEntries => rows.revision_start(groups.todo_entries.start) - 1,
+    };
+    viewport.cursor = line_row_index;
+    let scrolloff = viewport::scrolloff(height);
+    viewport.top = match group {
+        _ if !shows => line_row_index.saturating_sub(screen_row),
+        HideableGroup::UnpushedCommits => line_row_index.saturating_sub(scrolloff),
+        HideableGroup::TodoEntries => (line_row_index + scrolloff + 1).saturating_sub(height),
+    };
     Ok(())
 }
 
@@ -1519,9 +1816,34 @@ impl ColorTasks {
     }
 }
 
+/// Set in `syntax` the syntax of the loaded revisions `revision_indexes` of `revisions` without
+/// displayed files, known at once, unless it is set.
+fn set_syntax_without_files(
+    revisions: &Revisions,
+    revision_indexes: impl IntoIterator<Item = usize>,
+    syntax: &RevisionsSyntax,
+) {
+    for revision_index in revision_indexes {
+        if let Some(revision) = revisions.get(revision_index)
+            && view::displayed_files(revision).is_empty()
+            && syntax.get(revision_index).is_none()
+        {
+            syntax.set(
+                revision_index,
+                Arc::new(RevisionSyntax {
+                    colors: Vec::new(),
+                    ignored_lens: Some(Arc::default()),
+                    missing_grammars: Vec::new(),
+                }),
+            );
+        }
+    }
+}
+
 impl ColorJob {
-    /// Start computing, in threads of `scope`, the syntax of the displayed files of each revision
-    /// of `inputs` with `highlighting`, those of the revisions nearest to the focus (see
+    /// Start computing, in threads of `scope`, the syntax of the displayed files of each loaded
+    /// revision of `inputs` (see [`Self::add_revisions()`] for the others) with `highlighting`,
+    /// those of the revisions nearest to the focus (see
     /// [`Self::set_focus()`]) first, setting it in `syntax` (made for these revisions), and
     /// building the rows requested with [`Self::request_rows()`]. The moved lines of a revision
     /// with a file of a language whose grammar is among `pending_grammars` wait for it (see
@@ -1545,10 +1867,12 @@ impl ColorJob {
             None => (Vec::new(), BTreeMap::new(), &no_grammars),
         };
         let mut waiting = BTreeMap::new();
-        let files_syntax: Vec<Vec<Option<FileSyntax>>> = revisions
-            .iter()
-            .enumerate()
-            .map(|(revision_index, revision)| {
+        let files_syntax: Vec<Vec<Option<FileSyntax>>> = (0..revisions.len())
+            .map(|revision_index| {
+                // Its syntax is computed once it is loaded (see `Self::add_revisions()`).
+                let Some(revision) = revisions.get(revision_index) else {
+                    return Vec::new();
+                };
                 let files_count = view::displayed_files(revision).len();
                 let started = previous_files_syntax
                     .get_mut(revision_index)
@@ -1600,19 +1924,7 @@ impl ColorJob {
                     .collect()
             })
             .collect();
-        // The syntax of the revisions without displayed files is known at once.
-        for (revision_index, revision) in revisions.iter().enumerate() {
-            if view::displayed_files(revision).is_empty() && syntax.get(revision_index).is_none() {
-                syntax.set(
-                    revision_index,
-                    Arc::new(RevisionSyntax {
-                        colors: Vec::new(),
-                        ignored_lens: Some(Arc::default()),
-                        missing_grammars: Vec::new(),
-                    }),
-                );
-            }
-        }
+        set_syntax_without_files(revisions, 0..revisions.len(), syntax);
         let next_file_indexes = files_syntax
             .iter()
             .enumerate()
@@ -1721,6 +2033,44 @@ impl ColorJob {
         // The moved lines of the revisions whose syntax is kept may no longer wait.
         job.settle(&pending_grammars, syntax);
         job
+    }
+
+    /// Compute also the syntax of the displayed files of the revisions `revision_indexes`, loaded
+    /// since the job started, but those whose syntax it computes already.
+    ///
+    /// Returns whether files are added.
+    fn add_revisions(
+        &self,
+        revisions: &Revisions,
+        revision_indexes: &[usize],
+        syntax: &RevisionsSyntax,
+    ) -> bool {
+        let mut tasks = self.queue.lock_tasks();
+        let added_indexes: Vec<_> = revision_indexes
+            .iter()
+            .copied()
+            .filter(|revision_index| {
+                syntax.get(*revision_index).is_none()
+                    && tasks.files_syntax[*revision_index].is_empty()
+                    && !tasks.waiting.contains_key(revision_index)
+            })
+            .collect();
+        let added_files_count: usize = added_indexes
+            .iter()
+            .map(|&revision_index| {
+                let files_count = view::displayed_files(&revisions[revision_index]).len();
+                if files_count > 0 {
+                    tasks.files_syntax[revision_index] =
+                        iter::repeat_with(|| None).take(files_count).collect();
+                    tasks.next_file_indexes.insert(revision_index, 0);
+                }
+                files_count
+            })
+            .sum();
+        set_syntax_without_files(revisions, added_indexes, syntax);
+        tasks.remaining_files_count += added_files_count;
+        self.queue.changed.notify_all();
+        added_files_count > 0
     }
 
     /// Cancel the job, and take the syntax it computed.
@@ -1837,11 +2187,18 @@ struct Colorizer<'scope, 'env> {
     inputs: RowsInputs<'env>,
     settings: &'env SyntaxSettings,
     syntax: &'env RevisionsSyntax,
+    /// The highlighting of the job.
+    highlighting: Arc<Highlighting>,
     job: ColorJob,
     /// The events of the grammars built in the background, until they are all processed.
     builds: Option<Receiver<BuildEvent>>,
     /// The grammars being built in the background.
     pending_grammars: BTreeSet<String>,
+    /// The missing grammars of the files of the revisions loaded while grammars were being built,
+    /// built once those are.
+    queued_grammars: BTreeSet<String>,
+    /// Whether building the grammars failed for lack of a compiler: no other build is started.
+    is_compiler_missing: bool,
     /// The grammars that cannot be fetched or built, with their error.
     failures: Vec<(String, String)>,
     /// Whether the files whose grammar is built at startup are parsed: a color job has parsed all
@@ -1850,8 +2207,9 @@ struct Colorizer<'scope, 'env> {
 }
 
 impl<'scope, 'env> Colorizer<'scope, 'env> {
-    /// Start computing, in threads of `scope`, the syntax of the displayed files of the revisions
-    /// of `inputs` with `highlighting` (made with `settings`), setting it in `syntax`, and
+    /// Start computing, in threads of `scope`, the syntax of the displayed files of the loaded
+    /// revisions of `inputs` (see [`Self::add_revisions()`] for the others) with `highlighting`
+    /// (made with `settings`), setting it in `syntax`, and
     /// building their missing grammars in the background (but those that failed with this
     /// version according to `state`), if `settings` say so.
     fn start(
@@ -1864,7 +2222,7 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
     ) -> Self {
         let pending_grammars: BTreeSet<_> = if settings.build_grammars {
             highlighting
-                .missing_grammars(inputs.revisions.iter().flat_map(view::displayed_files))
+                .missing_grammars(inputs.revisions.loaded().flat_map(view::displayed_files))
                 .into_iter()
                 .filter(|grammar| !state.has_failed(grammar))
                 .collect()
@@ -1879,10 +2237,11 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
                 pending_grammars.clone(),
             ))
         };
+        let highlighting = Arc::new(highlighting);
         let job = ColorJob::spawn(
             scope,
             inputs,
-            Arc::new(highlighting),
+            Arc::clone(&highlighting),
             syntax,
             pending_grammars.clone(),
             /* previous */ None,
@@ -1892,12 +2251,70 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
             inputs,
             settings,
             syntax,
+            highlighting,
             job,
             builds,
             pending_grammars,
+            queued_grammars: BTreeSet::new(),
+            is_compiler_missing: false,
             failures: Vec::new(),
             whole_content_parsed: false,
         }
+    }
+
+    /// Compute also the syntax of the revisions `revision_indexes`, loaded since the colorizer
+    /// started, building their missing grammars (but those that failed with this version
+    /// according to `state`), if the settings say so.
+    fn add_revisions(&mut self, revision_indexes: &[usize], state: &State) {
+        let revisions = self.inputs.revisions;
+        if self.settings.build_grammars && !self.is_compiler_missing {
+            let missing_grammars: BTreeSet<_> =
+                self.highlighting
+                    .missing_grammars(revision_indexes.iter().flat_map(|&revision_index| {
+                        view::displayed_files(&revisions[revision_index])
+                    }))
+                    .into_iter()
+                    .filter(|grammar| {
+                        !state.has_failed(grammar)
+                            && !self.pending_grammars.contains(grammar)
+                            && self
+                                .failures
+                                .iter()
+                                .all(|(failed_grammar, _)| failed_grammar != grammar)
+                    })
+                    .collect();
+            self.queued_grammars.extend(missing_grammars);
+            self.start_queued_builds();
+            // The moved lines of the revisions added wait for the queued grammars too.
+            self.job.settle(&self.waited_grammars(), self.syntax);
+        }
+        if self
+            .job
+            .add_revisions(revisions, revision_indexes, self.syntax)
+        {
+            self.whole_content_parsed = false;
+        }
+    }
+
+    /// Build the queued grammars in the background, unless grammars are being built.
+    fn start_queued_builds(&mut self) {
+        if self.builds.is_some() || self.queued_grammars.is_empty() {
+            return;
+        }
+        self.pending_grammars = mem::take(&mut self.queued_grammars);
+        self.builds = Some(syntax::build_in_background(
+            self.settings.runtime.clone(),
+            self.pending_grammars.clone(),
+        ));
+        self.job.settle(&self.pending_grammars, self.syntax);
+    }
+
+    /// The grammars the moved lines of a revision wait for: those being built or queued.
+    fn waited_grammars(&self) -> BTreeSet<String> {
+        self.pending_grammars
+            .union(&self.queued_grammars)
+            .cloned()
+            .collect()
     }
 
     /// Whether grammars are being built.
@@ -1954,6 +2371,8 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
                 }
                 BuildEvent::MissingCompiler(error) => {
                     self.pending_grammars.clear();
+                    self.queued_grammars.clear();
+                    self.is_compiler_missing = true;
                     if !state.is_silenced(Warning::MissingCompiler) {
                         warnings.push(ErrorModal::MissingCompiler { error });
                     }
@@ -1981,21 +2400,23 @@ impl<'scope, 'env> Colorizer<'scope, 'env> {
         };
         if let Some(highlighting) = new_highlighting {
             let computed = self.job.cancel();
+            self.highlighting = Arc::new(highlighting);
             self.job = ColorJob::spawn(
                 self.scope,
                 self.inputs,
-                Arc::new(highlighting),
+                Arc::clone(&self.highlighting),
                 self.syntax,
-                self.pending_grammars.clone(),
+                self.waited_grammars(),
                 Some((computed, &built_grammars)),
             );
         } else if self.pending_grammars.len() != pending_grammars_count {
-            self.job.settle(&self.pending_grammars, self.syntax);
+            self.job.settle(&self.waited_grammars(), self.syntax);
         }
         if !finished {
             return (built_rows, warnings);
         }
         self.builds = None;
+        self.start_queued_builds();
         let mut failures = std::mem::take(&mut self.failures);
         if !failures.is_empty() {
             for (grammar_id, _) in &failures {
@@ -2036,8 +2457,15 @@ fn drain<T>(receiver: &Receiver<T>) -> Drained<T> {
     }
 }
 
-/// Build the rows of the revision `revision_index` of `inputs` for `widths`, shown as its current
-/// folding says, with its syntax in `syntax`, if any, until `cancellation` is set.
+/// Whether the rows of the revision `revision_index` of `inputs` can be built: it is loaded, or
+/// hidden, without rows.
+fn is_buildable(inputs: RowsInputs, revision_index: usize) -> bool {
+    inputs.revisions.get(revision_index).is_some() || inputs.foldings.get(revision_index).hidden
+}
+
+/// Build the rows of the revision `revision_index` of `inputs` (see [`is_buildable()`]) for
+/// `widths`, shown as its current folding says, with its syntax in `syntax`, if any, until
+/// `cancellation` is set.
 fn build_rows(
     inputs: RowsInputs,
     syntax: Option<&RevisionsSyntax>,
@@ -2047,19 +2475,23 @@ fn build_rows(
 ) -> BuiltRows {
     let revision_syntax = syntax.and_then(|syntax| syntax.get(revision_index));
     let folding = inputs.foldings.get(revision_index);
-    let rows = view::revision_rows(
-        &inputs.revisions[revision_index],
-        revision_index,
-        &folding,
-        inputs.pairs_cache,
-        widths.width,
-        widths.left_width,
-        inputs.theme,
-        syntax,
-        inputs.dates,
-        cancellation,
-    )
-    .map(|(rows, _)| rows);
+    let rows = if folding.hidden {
+        Ok(Vec::new())
+    } else {
+        view::revision_rows(
+            &inputs.revisions[revision_index],
+            revision_index,
+            &folding,
+            inputs.pairs_cache,
+            widths.width,
+            widths.left_width,
+            inputs.theme,
+            syntax,
+            inputs.dates,
+            cancellation,
+        )
+        .map(|(rows, _)| rows)
+    };
     BuiltRows {
         revision_index,
         widths,
@@ -2127,7 +2559,7 @@ impl RowsJob {
     ) -> Self {
         let revision_indexes = (0..rows.revisions_count())
             .filter(|&revision_index| {
-                !rows.is_built(revision_index) && inputs.revisions.get(revision_index).is_some()
+                !rows.is_built(revision_index) && is_buildable(inputs, revision_index)
             })
             .collect();
         let queue = Arc::new(RowsQueue {
@@ -2353,7 +2785,7 @@ impl WrappedRows {
     /// row `row_index` (see [`DisplayedRows::built_block()`]), until there are `above_count` rows
     /// above it and `below_count` rows from it, or until the first and last revisions are built,
     /// moving `viewport` with the rows it is on. Nothing is built if there are no rows, but the
-    /// first revision.
+    /// first revisions, up to the first one that has rows (the others are hidden).
     ///
     /// Fails like [`Self::build_now()`], once the revisions before the one failing are built.
     fn build_around(
@@ -2364,8 +2796,11 @@ impl WrappedRows {
         viewport: &mut Viewport,
         builder: &RowsBuilder,
     ) -> Result<(), NotBuilt> {
-        if self.rows.is_empty() && self.rows.revisions_count() > 0 {
-            self.build_now(/* revision_index */ 0, viewport, builder)?;
+        // Without rows, the first ones are those of the first revision that is not hidden.
+        let mut first_revision_index = 0;
+        while self.rows.is_empty() && first_revision_index < self.rows.revisions_count() {
+            self.build_now(first_revision_index, viewport, builder)?;
+            first_revision_index += 1;
         }
         let Some(row) = self.rows.get(row_index) else {
             return Ok(());
@@ -2483,21 +2918,27 @@ impl WrappedRows {
                 viewport,
                 builder,
             )?;
-        } else if revisions_count > 0 {
+        } else if let Some(displayed_revision_indexes) =
+            displayed_revision_indexes_of(builder.inputs.foldings, revisions_count)
+        {
+            let (first_index, last_index) = (
+                *displayed_revision_indexes.start(),
+                *displayed_revision_indexes.end(),
+            );
             let cursor_revision_index = view::revision_index(&self.rows, viewport.cursor);
             let target_row_index = match action {
                 Action::First => {
-                    self.build_now(/* revision_index */ 0, viewport, builder)?;
+                    self.build_now(first_index, viewport, builder)?;
                     Some(0)
                 }
                 Action::Last => {
-                    self.build_now(revisions_count - 1, viewport, builder)?;
+                    self.build_now(last_index, viewport, builder)?;
                     Some(self.rows.len() - 1)
                 }
                 Action::NextRevision => {
                     let target_index = cursor_revision_index
                         .saturating_add(repeat_count)
-                        .min(revisions_count - 1);
+                        .min(last_index);
                     self.build_now(target_index, viewport, builder)?;
                     Some(view::next_revision(
                         &self.rows,
@@ -2508,7 +2949,9 @@ impl WrappedRows {
                 Action::PreviousRevision => {
                     // The revision the cursor is on counts if the cursor is below its header.
                     for back_count in [repeat_count, repeat_count - 1] {
-                        let target_index = cursor_revision_index.saturating_sub(back_count);
+                        let target_index = cursor_revision_index
+                            .saturating_sub(back_count)
+                            .max(first_index);
                         self.build_now(target_index, viewport, builder)?;
                     }
                     Some(view::previous_revision(
@@ -2539,6 +2982,18 @@ impl WrappedRows {
         navigate(action, count, viewport, &self.rows, height);
         Ok(())
     }
+}
+
+/// The first and last of the `revisions_count` revisions that `foldings` don't hide, `None` if
+/// they are all hidden.
+fn displayed_revision_indexes_of(
+    foldings: &Foldings,
+    revisions_count: usize,
+) -> Option<RangeInclusive<usize>> {
+    let is_displayed = |revision_index: &usize| !foldings.get(*revision_index).hidden;
+    let first_index = (0..revisions_count).find(is_displayed)?;
+    let last_index = (0..revisions_count).rev().find(is_displayed)?;
+    Some(first_index..=last_index)
 }
 
 /// Whether the rows displayed on a screen `height` rows tall (without the status bar), from the row
@@ -2794,7 +3249,12 @@ mod tests {
     use super::*;
     use crate::fake;
     use crate::model::Commit;
+    use crate::model::Index;
+    use crate::model::NextCommit;
     use crate::model::Revision;
+    use crate::model::RevisionGroups;
+    use crate::model::TodoEntry;
+    use crate::model::WorkingDirectory;
     use crate::settings::SCROLLOFF;
     use crate::test_support::fifty_fifty_left_width;
     use crate::test_support::file_name_row_indexes;
@@ -2933,9 +3393,17 @@ mod tests {
         let theme = Theme::monochrome();
         let dates = DateDisplay::for_snapshots();
         let pairs_cache = PairsCache::new(revisions.len());
+        // As at startup.
         let foldings = Foldings::new(
             (0..revisions.len())
-                .map(|revision_index| folding::default_folding(revision_index, revisions.len()))
+                .map(|revision_index| {
+                    folding::group_folding(
+                        revision_index,
+                        revisions.groups(),
+                        ShownGroups::default(),
+                        BTreeMap::new(),
+                    )
+                })
                 .collect(),
         );
         test(RowsInputs {
@@ -3203,7 +3671,7 @@ mod tests {
             /* height */ 3,
         );
         // The revision below the cursor is not loaded yet.
-        let loading = Revisions::unloaded(revisions.len());
+        let loading = Revisions::unloaded(RevisionGroups::new(revisions.len(), 0, 0));
         loading.set(0, revisions[0].clone());
         let mut rows = partially_built(&revisions, /* built_revision_indexes */ &[0]);
         let mut viewport = start;
@@ -5114,6 +5582,40 @@ mod tests {
     }
 
     #[test]
+    fn syntax_of_a_revision_loaded_after_the_job_started_is_computed_once_added() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = Arc::new(syntax::tests::rust_highlighting(directory.path()));
+        let [mut commit, ..] = short_commits();
+        commit.files = vec![syntax::tests::file("src/lib.rs", None, Some("fn a() {}\n"))];
+        let [revision] = revisions_of(&[commit]).try_into().unwrap();
+        let revisions = Revisions::unloaded(RevisionGroups::new(
+            /* commits_count */ 1, /* uncommitted_count */ 0,
+            /* todo_entries_count */ 0,
+        ));
+        let syntax = RevisionsSyntax::new(revisions.len());
+        with_loaded_inputs(&revisions, |inputs| {
+            thread::scope(|scope| {
+                let job = ColorJob::spawn(
+                    scope,
+                    inputs,
+                    highlighting,
+                    &syntax,
+                    /* pending_grammars */ BTreeSet::new(),
+                    /* previous */ None,
+                );
+                wait_for_whole_content_parsed(&job);
+                assert!(syntax.get(0).is_none());
+                revisions.set(0, revision);
+                assert!(job.add_revisions(&revisions, &[0], &syntax));
+                wait_for_whole_content_parsed(&job);
+                // Added once.
+                assert!(!job.add_revisions(&revisions, &[0], &syntax));
+            });
+        });
+        assert!(!syntax.get(0).unwrap().colors[0].is_empty());
+    }
+
+    #[test]
     fn revisions_stop_waiting_once_none_of_their_grammars_is_pending() {
         let grammars = |names: &[&str]| -> BTreeSet<String> {
             names.iter().map(|name| name.to_string()).collect()
@@ -5257,6 +5759,7 @@ mod tests {
                     &mut rows,
                     /* rewrapped */ None,
                     &mut viewport,
+                    HEIGHT,
                     &builder,
                     EXPAND_CONTEXT,
                     &mut lines_counts,
@@ -5407,5 +5910,196 @@ mod tests {
             ],
         );
         assert_eq!(collapsed, rows);
+    }
+
+    /// Two commits, the index and the working directory, then a todo entry.
+    fn revisions_with_groups() -> Revisions {
+        let commit = || Revision::Commit(fake::small());
+        Revisions::from(vec![
+            commit(),
+            commit(),
+            Revision::Index(Index {
+                next_commit: NextCommit::RebaseContinue,
+                subject: String::new(),
+                body: String::new(),
+                files: Vec::new(),
+            }),
+            Revision::WorkingDirectory(WorkingDirectory { files: Vec::new() }),
+            Revision::TodoEntry(TodoEntry {
+                action: "break".to_string(),
+                summary: String::new(),
+                body: String::new(),
+            }),
+        ])
+    }
+
+    /// The row of the rows that a test puts the cursor on.
+    type CursorRow = fn(&DisplayedRows) -> usize;
+
+    /// Apply each of `actions` to the rows of `revisions`, built on a screen `height` rows tall,
+    /// after putting the cursor where it says, from the screen at startup. Return the rows and
+    /// the viewport after each action.
+    fn folded_groups(
+        revisions: &Revisions,
+        height: usize,
+        actions: &[(CursorRow, Action)],
+    ) -> Vec<(DisplayedRows, Viewport)> {
+        let mut rows = WrappedRows::new(
+            DisplayedRows::unbuilt(revisions.len()),
+            fifty_fifty(/* width */ 110),
+        );
+        let mut viewport = Viewport::default();
+        let mut lines_counts = vec![None; revisions.len()];
+        with_loaded_inputs(revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
+            (0..revisions.len()).for_each(|revision_index| {
+                rows.build_now(revision_index, &mut viewport, &builder)
+                    .unwrap();
+            });
+            actions
+                .iter()
+                .map(|&(cursor_row, action)| {
+                    viewport.cursor = cursor_row(&rows.rows);
+                    fold(
+                        action,
+                        /* count */ None,
+                        &mut rows,
+                        /* rewrapped */ None,
+                        &mut viewport,
+                        height,
+                        &builder,
+                        EXPAND_CONTEXT,
+                        &mut lines_counts,
+                    )
+                    .unwrap();
+                    (rows.rows.clone(), viewport)
+                })
+                .collect()
+        })
+    }
+
+    /// The first row: the line above the index while the unpushed commits are hidden.
+    fn first_row(_: &DisplayedRows) -> usize {
+        0
+    }
+
+    /// The last row: the line below the working directory while the todo entries are hidden.
+    fn last_row(rows: &DisplayedRows) -> usize {
+        rows.len() - 1
+    }
+
+    /// The indexes of the revisions displayed by `rows`.
+    fn displayed_revisions(rows: &DisplayedRows) -> Vec<usize> {
+        let mut revision_indexes: Vec<_> = rows.iter().map(|row| row.revision_index).collect();
+        revision_indexes.dedup();
+        revision_indexes
+    }
+
+    #[test]
+    fn plus_on_the_line_above_the_index_shows_the_unpushed_commits_above_it() {
+        let revisions = revisions_with_groups();
+        let [(shown, viewport), (hidden, hidden_viewport)] = folded_groups(
+            &revisions,
+            HEIGHT,
+            &[
+                (first_row, Action::Expand),
+                (|rows| rows.revision_start(2), Action::Collapse),
+            ],
+        )
+        .try_into()
+        .unwrap();
+        assert_eq!(displayed_revisions(&shown), [0, 1, 2, 3]);
+        // The cursor stays on the line, `scrolloff` rows from the top.
+        assert_eq!(viewport.cursor, shown.revision_start(2));
+        assert_eq!(viewport.cursor - viewport.top, viewport::scrolloff(HEIGHT));
+        assert_eq!(displayed_revisions(&hidden), [2, 3]);
+        assert_eq!(hidden_viewport, Viewport::default());
+    }
+
+    #[test]
+    fn double_click_on_the_line_below_the_last_revision_toggles_the_todo_entries() {
+        let revisions = revisions_with_groups();
+        // Small enough for the rows not to fit on the screen.
+        let height = 7;
+        let [(shown, viewport), (hidden, hidden_viewport)] = folded_groups(
+            &revisions,
+            height,
+            &[
+                (last_row, Action::ToggleFolding),
+                (|rows| rows.revision_start(4), Action::ToggleFolding),
+            ],
+        )
+        .try_into()
+        .unwrap();
+        assert_eq!(displayed_revisions(&shown), [2, 3, 4]);
+        // The cursor stays on the line, `scrolloff` rows from the bottom.
+        assert_eq!(viewport.cursor, shown.revision_start(4));
+        assert_eq!(
+            viewport.top + height - 1 - viewport.cursor,
+            viewport::scrolloff(height)
+        );
+        assert_eq!(displayed_revisions(&hidden), [2, 3]);
+        assert_eq!(hidden_viewport.cursor, hidden.len() - 1);
+        assert_eq!(
+            hidden_viewport.cursor - hidden_viewport.top,
+            viewport.cursor - viewport.top
+        );
+    }
+
+    #[test]
+    fn first_rows_are_those_of_the_first_revision_shown() {
+        let revisions = revisions_with_groups();
+        let mut rows = WrappedRows::new(
+            DisplayedRows::unbuilt(revisions.len()),
+            fifty_fifty(/* width */ 110),
+        );
+        with_loaded_inputs(&revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
+            rows.build_around(
+                /* row_index */ 0,
+                /* above_count */ 0,
+                /* below_count */ HEIGHT,
+                &mut Viewport::default(),
+                &builder,
+            )
+            .unwrap();
+        });
+        assert_eq!(rows.rows[0].revision_index, 2);
+    }
+
+    #[test]
+    fn revision_movements_skip_the_hidden_revisions() {
+        let revisions = revisions_with_groups();
+        let mut rows = WrappedRows::new(
+            DisplayedRows::unbuilt(revisions.len()),
+            fifty_fifty(/* width */ 110),
+        );
+        let mut viewport = Viewport::default();
+        with_loaded_inputs(&revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
+            rows.navigate(Action::Last, None, &mut viewport, HEIGHT, &builder)
+                .unwrap();
+            rows.navigate(
+                Action::NextRevision,
+                Some(5),
+                &mut viewport,
+                HEIGHT,
+                &builder,
+            )
+            .unwrap();
+            assert_eq!(rows.rows[viewport.cursor].revision_index, 3);
+            rows.navigate(
+                Action::PreviousRevision,
+                Some(5),
+                &mut viewport,
+                HEIGHT,
+                &builder,
+            )
+            .unwrap();
+            assert_eq!(viewport.cursor, view::header_row(&rows.rows, 2).unwrap());
+        });
     }
 }

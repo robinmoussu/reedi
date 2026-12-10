@@ -381,6 +381,7 @@ pub fn commit(files: &[RawFile]) -> Result<Commit, FakeDataError> {
         body: metadata.body,
         parent_ids,
         files: file_diffs(files, &metadata.gitattributes)?,
+        todo_action: None,
     })
 }
 

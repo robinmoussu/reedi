@@ -10,6 +10,7 @@ use reediif::model::LineKind;
 use std::fmt::Display;
 use std::iter;
 use std::ops;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 /// The start of the line that starts a conflict, written by git in the unmerged files.
@@ -21,6 +22,7 @@ pub enum Revision {
     Commit(Commit),
     Index(Index),
     WorkingDirectory(WorkingDirectory),
+    TodoEntry(TodoEntry),
 }
 
 impl From<Commit> for Revision {
@@ -31,51 +33,154 @@ impl From<Commit> for Revision {
 
 /// The displayed revisions, each of them set once it is loaded.
 #[derive(Debug)]
-pub struct Revisions(Box<[OnceLock<Revision>]>);
+pub struct Revisions {
+    revisions: Box<[OnceLock<Revision>]>,
+    groups: RevisionGroups,
+}
 
 impl Revisions {
-    /// `count` revisions, none of them loaded.
-    pub fn unloaded(count: usize) -> Self {
-        Self(iter::repeat_with(OnceLock::new).take(count).collect())
+    /// The revisions of `groups`, none of them loaded.
+    pub fn unloaded(groups: RevisionGroups) -> Self {
+        Self {
+            revisions: iter::repeat_with(OnceLock::new)
+                .take(groups.todo_entries.end)
+                .collect(),
+            groups,
+        }
     }
 
     /// The number of revisions, including those not loaded yet.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.revisions.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.revisions.is_empty()
+    }
+
+    pub fn groups(&self) -> &RevisionGroups {
+        &self.groups
     }
 
     /// The revision `index`, if it is loaded.
     pub fn get(&self, index: usize) -> Option<&Revision> {
-        self.0[index].get()
+        self.revisions[index].get()
     }
 
     /// Set the revision `index`, just loaded. Panics if it is already set.
     pub fn set(&self, index: usize, revision: Revision) {
         assert!(
-            self.0[index].set(revision).is_ok(),
+            self.revisions[index].set(revision).is_ok(),
             "a revision is loaded once"
         );
     }
 
-    /// All the revisions, in order. Panics on a revision not loaded.
-    pub fn iter(&self) -> impl Iterator<Item = &Revision> {
-        (0..self.len()).map(|index| &self[index])
+    /// The revisions loaded, in order.
+    pub fn loaded(&self) -> impl Iterator<Item = &Revision> {
+        self.revisions.iter().filter_map(OnceLock::get)
+    }
+
+    /// The revisions, in order, `None` for those not loaded.
+    pub fn into_options(self) -> Vec<Option<Revision>> {
+        self.revisions
+            .into_iter()
+            .map(OnceLock::into_inner)
+            .collect()
     }
 
     /// The revisions, if they are all loaded.
     pub fn into_vec(self) -> Option<Vec<Revision>> {
-        self.0.into_iter().map(OnceLock::into_inner).collect()
+        self.revisions
+            .into_iter()
+            .map(OnceLock::into_inner)
+            .collect()
     }
 }
 
+/// The groups are those of the kinds of the revisions: the commits up to the first other revision,
+/// then the index and the working directory, then the rest.
 impl From<Vec<Revision>> for Revisions {
     fn from(revisions: Vec<Revision>) -> Self {
-        Self(revisions.into_iter().map(OnceLock::from).collect())
+        let kind_count = |start: usize, is_kind: fn(&Revision) -> bool| {
+            revisions[start..]
+                .iter()
+                .take_while(|revision| is_kind(revision))
+                .count()
+        };
+        let commits_count = kind_count(
+            0,
+            |revision| matches!(revision, Revision::Commit(commit) if commit.todo_action.is_none()),
+        );
+        let uncommitted_count = kind_count(commits_count, |revision| {
+            matches!(revision, Revision::Index(_) | Revision::WorkingDirectory(_))
+        });
+        let groups = RevisionGroups::new(
+            commits_count,
+            uncommitted_count,
+            revisions.len() - commits_count - uncommitted_count,
+        );
+        Self {
+            revisions: revisions.into_iter().map(OnceLock::from).collect(),
+            groups,
+        }
     }
+}
+
+/// The displayed revisions by kind, in their order: the commits, the uncommitted changes (the index
+/// and the working directory), then the entries of the todo list of the rebase in progress.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevisionGroups {
+    pub commits: Range<usize>,
+    pub uncommitted: Range<usize>,
+    pub todo_entries: Range<usize>,
+}
+
+impl RevisionGroups {
+    /// The groups of `commits_count` commits, `uncommitted_count` uncommitted changes and
+    /// `todo_entries_count` todo entries.
+    pub fn new(commits_count: usize, uncommitted_count: usize, todo_entries_count: usize) -> Self {
+        let uncommitted_end = commits_count + uncommitted_count;
+        Self {
+            commits: 0..commits_count,
+            uncommitted: commits_count..uncommitted_end,
+            todo_entries: uncommitted_end..uncommitted_end + todo_entries_count,
+        }
+    }
+
+    /// The revisions of `group`, `None` if there are none, or if they are always shown.
+    pub fn hideable(&self, group: HideableGroup) -> Option<Range<usize>> {
+        let range = match group {
+            // Without uncommitted changes, only the commits are displayed.
+            HideableGroup::UnpushedCommits if self.uncommitted.is_empty() => return None,
+            HideableGroup::UnpushedCommits => &self.commits,
+            HideableGroup::TodoEntries => &self.todo_entries,
+        };
+        if range.is_empty() {
+            None
+        } else {
+            Some(range.clone())
+        }
+    }
+
+    /// The hideable group of the revision `revision_index`, if it is in one.
+    pub fn hideable_group_of(&self, revision_index: usize) -> Option<HideableGroup> {
+        [HideableGroup::UnpushedCommits, HideableGroup::TodoEntries]
+            .into_iter()
+            .find(|&group| {
+                self.hideable(group)
+                    .is_some_and(|range| range.contains(&revision_index))
+            })
+    }
+}
+
+/// Revisions shown or hidden together, by `+`, `-` or a double click on the separation line next
+/// to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HideableGroup {
+    /// The commits not pushed yet, displayed above the uncommitted changes.
+    UnpushedCommits,
+    /// The entries of the todo list of the rebase in progress, displayed after the last revision.
+    TodoEntries,
 }
 
 impl ops::Index<usize> for Revisions {
@@ -115,6 +220,9 @@ pub struct Commit {
     /// In the order of the commit (a merge commit has several parents).
     pub parent_ids: Vec<ObjectId>,
     pub files: Vec<FileDiff>,
+    /// The command (with its options, like `fixup -C`) of the entry naming the commit in the todo
+    /// list of the rebase in progress, `None` for a commit of the history.
+    pub todo_action: Option<String>,
 }
 
 impl Commit {
@@ -127,6 +235,17 @@ impl Commit {
     pub fn short_hash(&self) -> impl Display + '_ {
         self.hash.to_hex_with_len(self.hash_abbrev_len)
     }
+}
+
+/// An entry of the todo list of the rebase in progress naming no commit (`exec`, `break`, `label`…).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoEntry {
+    /// Its command, as written.
+    pub action: String,
+    /// The rest of its line.
+    pub summary: String,
+    /// The comment lines following it, as written.
+    pub body: String,
 }
 
 /// The changes staged for the next commit (`git diff --cached`), and its message.

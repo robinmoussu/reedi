@@ -166,9 +166,10 @@ fn instructions_of<T>(measured: impl FnOnce() -> T) -> (T, Option<u64>) {
     (measured(), None)
 }
 
+/// The revisions shown at startup: those loaded before the first frame.
 fn load_revisions() -> Vec<Revision> {
     let cli = Cli::parse_from(["reedi"]);
-    log::displayed_revisions(&cli, REPOSITORY_PATH.get().unwrap()).unwrap()
+    log::revisions_shown_at_startup(&cli, REPOSITORY_PATH.get().unwrap()).unwrap()
 }
 
 /// Width of the left half of the split rows on a screen `width` columns wide, as at startup.

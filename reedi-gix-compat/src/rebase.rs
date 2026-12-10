@@ -49,3 +49,155 @@ pub fn rebased_branch(git_dir: &Path) -> io::Result<Option<FullName>> {
     Ok(first_existing(git_dir, HEAD_NAME_FILES)?
         .and_then(|content| FullName::try_from(gix::bstr::BString::from(content)).ok()))
 }
+
+/// The todo list of `git rebase --merge`, relative to the git directory. `git rebase --apply` has
+/// none.
+const TODO_LIST_FILE: &str = "rebase-merge/git-rebase-todo";
+
+/// The commands of the todo list that apply a commit, by full and abbreviated name.
+const COMMIT_COMMANDS: [&str; 10] = [
+    "pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f",
+];
+
+/// An entry of the todo list of a rebase in progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoItem {
+    /// The command and its options, as written (`pick`, `fixup -C`, `exec`…).
+    pub action: String,
+    /// The commit applied by the commands of `COMMIT_COMMANDS`, as written.
+    pub commit: Option<String>,
+    /// The rest of the line.
+    pub rest: String,
+    /// The comment lines directly following the entry, up to a blank line or the next entry, as
+    /// written.
+    pub comments: Vec<String>,
+}
+
+/// The entries of the todo list of the rebase in progress in the repository whose git directory is
+/// `git_dir`, whose comment lines start with `comment_prefix`. Empty if no rebase with a todo list
+/// is in progress.
+///
+/// Fails if the todo list cannot be read.
+pub fn todo_list(git_dir: &Path, comment_prefix: &str) -> io::Result<Vec<TodoItem>> {
+    match fs::read(git_dir.join(TODO_LIST_FILE)) {
+        Ok(content) => Ok(parsed_todo_list(
+            &String::from_utf8_lossy(&content),
+            comment_prefix,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The entries of the todo list `content`, like [`todo_list()`].
+fn parsed_todo_list(content: &str, comment_prefix: &str) -> Vec<TodoItem> {
+    let mut items: Vec<TodoItem> = Vec::new();
+    // Whether the comment lines are those of the last entry.
+    let mut is_after_entry = false;
+    for line in content.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            is_after_entry = false;
+        } else if line.trim_start().starts_with(comment_prefix) {
+            if is_after_entry && let Some(item) = items.last_mut() {
+                item.comments.push(line.to_string());
+            }
+        } else {
+            items.push(parsed_todo_line(line.trim()));
+            is_after_entry = true;
+        }
+    }
+    items
+}
+
+/// The entry of the todo list written `line`, without comments.
+fn parsed_todo_line(line: &str) -> TodoItem {
+    let (command, rest) = split_word(line);
+    if !COMMIT_COMMANDS.contains(&command) {
+        return TodoItem {
+            action: command.to_string(),
+            commit: None,
+            rest: rest.to_string(),
+            comments: Vec::new(),
+        };
+    }
+    let mut action = command.to_string();
+    let mut rest = rest;
+    // Options, like `fixup -C`, come before the commit.
+    while rest.starts_with('-') {
+        let (option, after) = split_word(rest);
+        action = format!("{action} {option}");
+        rest = after;
+    }
+    let (commit, rest) = split_word(rest);
+    TodoItem {
+        action,
+        commit: Some(commit.to_string()).filter(|commit| !commit.is_empty()),
+        rest: rest.to_string(),
+        comments: Vec::new(),
+    }
+}
+
+/// The first word of `text` (which starts with no whitespace), and the rest, without the
+/// whitespace starting it.
+fn split_word(text: &str) -> (&str, &str) {
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (word, rest.trim_start())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(action: &str, commit: Option<&str>, rest: &str, comments: &[&str]) -> TodoItem {
+        TodoItem {
+            action: action.to_string(),
+            commit: commit.map(str::to_string),
+            rest: rest.to_string(),
+            comments: comments.iter().map(|comment| comment.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn entries_applying_a_commit_name_it_after_their_options() {
+        let content = "pick 1234abc Subject\nf -C 5678def Other subject\n";
+        assert_eq!(
+            parsed_todo_list(content, "#"),
+            [
+                item("pick", Some("1234abc"), "Subject", &[]),
+                item("f -C", Some("5678def"), "Other subject", &[]),
+            ]
+        );
+    }
+
+    /// The help written by git is separated from the entries by a blank line.
+    #[test]
+    fn comment_lines_directly_after_an_entry_are_its_comments() {
+        let content = "# Before.\nexec make test\n# Runs the tests.\n#  Indented.\nbreak\n\n\
+            # Rebase 1234abc..5678def onto 1234abc (2 commands)\n";
+        assert_eq!(
+            parsed_todo_list(content, "#"),
+            [
+                item(
+                    "exec",
+                    None,
+                    "make test",
+                    &["# Runs the tests.", "#  Indented."]
+                ),
+                item("break", None, "", &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn comment_lines_start_with_the_comment_prefix() {
+        let content = "label onto\n; Comment.\n# Not a comment.\n";
+        assert_eq!(
+            parsed_todo_list(content, ";"),
+            [
+                item("label", None, "onto", &["; Comment."]),
+                item("#", None, "Not a comment.", &[]),
+            ]
+        );
+    }
+}
