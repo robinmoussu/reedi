@@ -1250,8 +1250,8 @@ fn job_rows_built(
 /// line, at the same screen position (unless the first or last row stops the screen): if `-`
 /// hides it, it goes to the nearest line left towards the changes.
 ///
-/// Fails like [`WrappedRows::build_now()`], before changing anything if a revision to show is not
-/// loaded.
+/// Fails like [`WrappedRows::build_now()`], before changing anything if a revision to show next to
+/// a separation line is not loaded (see [`unloaded_revision_next_to_line()`]).
 #[allow(clippy::too_many_arguments)]
 fn fold(
     action: Action,
@@ -1420,8 +1420,10 @@ fn unbuild_folded(
 ) {
     for rows in iter::once(displayed).chain(rewrapped) {
         rows.rows.unbuild(revision_index);
+        // A revision not loaded is added to the job once it is.
         if let Some(rows_job) = builder.rows_job
             && rows_job.widths == rows.widths
+            && is_buildable(builder.inputs, revision_index)
         {
             rows_job.add(revision_index);
         }
@@ -1524,15 +1526,13 @@ fn fold_group(
     if shows == is_shown {
         return Ok(());
     }
+    let shown = shown.with(group, shows);
     if shows
-        && let Some(revision_index) = group_revision_indexes
-            .clone()
-            .find(|&revision_index| inputs.revisions.get(revision_index).is_none())
+        && let Some(revision_index) = unloaded_revision_next_to_line(inputs, group, shown, height)
     {
         return Err(NotBuilt::NotLoaded(revision_index));
     }
     let screen_row = viewport.cursor.saturating_sub(viewport.top);
-    let shown = shown.with(group, shows);
     for revision_index in 0..inputs.revisions.len() {
         let files = inputs.foldings.get(revision_index).files.clone();
         let folding = folding::group_folding(revision_index, groups, shown, files);
@@ -1564,7 +1564,11 @@ fn fold_group(
         HideableGroup::UnpushedCommits => displayed.rows.revision_start(groups.uncommitted.start),
         HideableGroup::TodoEntries => displayed.rows.revision_start(groups.todo_entries.start) - 1,
     };
-    displayed.build_around(next_row_index, height, height, viewport, builder)?;
+    match displayed.build_around(next_row_index, height, height, viewport, builder) {
+        // The revisions further from the line are built once loaded.
+        Ok(()) | Err(NotBuilt::NotLoaded(_)) => {}
+        Err(error @ NotBuilt::TooNarrow(_)) => return Err(error),
+    }
     let rows = &displayed.rows;
     let line_row_index = match group {
         HideableGroup::UnpushedCommits => rows.revision_start(groups.uncommitted.start),
@@ -1580,6 +1584,37 @@ fn fold_group(
         HideableGroup::TodoEntries => (line_row_index + scrolloff + 1).saturating_sub(height),
     };
     Ok(())
+}
+
+/// The first revision not loaded of the hideable `group`, shown as `shown` says, among those
+/// displayed by the `height` rows next to its separation line, if any: the revisions from the line
+/// until their lines fill these rows.
+fn unloaded_revision_next_to_line(
+    inputs: RowsInputs,
+    group: HideableGroup,
+    shown: ShownGroups,
+    height: usize,
+) -> Option<usize> {
+    let groups = inputs.revisions.groups();
+    let group_revision_indexes = groups.hideable(group)?;
+    let from_line: Vec<_> = match group {
+        HideableGroup::UnpushedCommits => group_revision_indexes.rev().collect(),
+        HideableGroup::TodoEntries => group_revision_indexes.collect(),
+    };
+    let mut lines_count = 0;
+    for revision_index in from_line {
+        if lines_count >= height {
+            return None;
+        }
+        let Some(revision) = inputs.revisions.get(revision_index) else {
+            return Some(revision_index);
+        };
+        let files = inputs.foldings.get(revision_index).files.clone();
+        let folding = folding::group_folding(revision_index, groups, shown, files);
+        // A lower bound of its number of rows.
+        lines_count += view::estimated_lines_count(revision, &folding);
+    }
+    None
 }
 
 /// Whether `event` only moves the cursor or the screen, or does nothing: a key release, a key
@@ -6141,6 +6176,77 @@ mod tests {
         assert_eq!(viewport.cursor - viewport.top, viewport::scrolloff(HEIGHT));
         assert_eq!(displayed_revisions(&hidden), [2, 3]);
         assert_eq!(hidden_viewport, Viewport::default());
+    }
+
+    /// Three unpushed commits, only the last one loaded, then the index and the working
+    /// directory.
+    fn revisions_with_the_last_commit_loaded() -> Revisions {
+        let [_, _, index, working_directory, _]: [Revision; 5] = revisions_with_groups()
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let revisions = Revisions::unloaded(RevisionGroups::new(
+            /* commits_count */ 3, /* uncommitted_count */ 2,
+            /* todo_entries_count */ 0,
+        ));
+        revisions.set(2, Revision::Commit(fake::small()));
+        revisions.set(3, index);
+        revisions.set(4, working_directory);
+        revisions
+    }
+
+    /// Apply `+` to the line above the index of `revisions`, built at startup, on a screen
+    /// `height` rows tall. Return the result, and the rows and the viewport after it.
+    fn plus_above_the_index(
+        revisions: &Revisions,
+        height: usize,
+    ) -> (Result<(), NotBuilt>, DisplayedRows, Viewport) {
+        let mut rows = WrappedRows::new(
+            DisplayedRows::unbuilt(revisions.len()),
+            fifty_fifty(/* width */ 110),
+        );
+        let mut viewport = Viewport::default();
+        let mut lines_counts = vec![None; revisions.len()];
+        with_loaded_inputs(revisions, |inputs| {
+            let builder =
+                RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
+            (0..revisions.len()).for_each(|revision_index| {
+                rows.build_now(revision_index, &mut viewport, &builder)
+                    .unwrap();
+            });
+            let result = fold(
+                Action::Expand,
+                /* count */ None,
+                &mut rows,
+                /* rewrapped */ None,
+                &mut viewport,
+                height,
+                &builder,
+                EXPAND_CONTEXT,
+                &mut lines_counts,
+            );
+            (result, rows.rows, viewport)
+        })
+    }
+
+    #[test]
+    fn plus_on_the_line_above_the_index_waits_only_for_the_commits_filling_the_screen() {
+        let revisions = revisions_with_the_last_commit_loaded();
+        let shown =
+            ShownGroups::default().with(HideableGroup::UnpushedCommits, /* is_shown */ true);
+        let last_commit_folding =
+            folding::group_folding(2, revisions.groups(), shown, BTreeMap::new());
+        let last_commit_lines_count =
+            view::estimated_lines_count(&revisions[2], &last_commit_folding);
+        // The lines of the last commit fill the screen.
+        let (result, rows, viewport) = plus_above_the_index(&revisions, last_commit_lines_count);
+        assert!(result.is_ok());
+        assert_eq!(displayed_revisions(&rows), [2, 3, 4]);
+        assert_eq!(viewport.cursor, rows.revision_start(3));
+        // They don't.
+        let (result, ..) = plus_above_the_index(&revisions, last_commit_lines_count + 1);
+        assert!(matches!(result, Err(NotBuilt::NotLoaded(1))));
     }
 
     #[test]
