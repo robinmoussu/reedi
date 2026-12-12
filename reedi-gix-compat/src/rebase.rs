@@ -67,11 +67,38 @@ const LAST_FILE: &str = "last";
 
 /// The command of the todo list applying a commit as it is.
 const PICK: &str = "pick";
+/// The abbreviation of [`PICK`].
+const PICK_ABBREVIATION: &str = "p";
+
+/// The command of the todo list applying a commit with a new message.
+const REWORD: &str = "reword";
+/// The abbreviation of [`REWORD`].
+const REWORD_ABBREVIATION: &str = "r";
 
 /// The commands of the todo list that apply a commit, by full and abbreviated name.
 const COMMIT_COMMANDS: [&str; 10] = [
-    PICK, "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f",
+    PICK,
+    PICK_ABBREVIATION,
+    REWORD,
+    REWORD_ABBREVIATION,
+    "edit",
+    "e",
+    "squash",
+    "s",
+    "fixup",
+    "f",
 ];
+
+/// Whether the todo list `action` (see [`TodoItem::action`]) applies its commit as it is.
+pub fn is_pick(action: &str) -> bool {
+    [PICK, PICK_ABBREVIATION].contains(&action)
+}
+
+/// Whether the todo list `action` (see [`TodoItem::action`]) applies its commit with a new
+/// message.
+pub fn is_reword(action: &str) -> bool {
+    [REWORD, REWORD_ABBREVIATION].contains(&action)
+}
 
 /// An entry of the todo list of a rebase in progress.
 #[derive(Debug, Clone, PartialEq, Eq)]

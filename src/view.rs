@@ -35,6 +35,7 @@ use ratatui::widgets::BorderType;
 use ratatui::widgets::Clear;
 use ratatui::widgets::Padding;
 use ratatui::widgets::Widget;
+use reedi_gix_compat::rebase;
 use reediif::model::FileChange;
 use reediif::model::FileContentType;
 use reediif::model::FileDiff;
@@ -780,7 +781,7 @@ fn next_commit_target(next_commit: &NextCommit, theme: &Theme) -> Option<Part> {
 }
 
 /// `$hash $commit_subject $author $date ($tags, $branches)`, after `$action ` for a commit of the
-/// todo list of the rebase in progress.
+/// todo list of the rebase in progress, but a `pick`, which looks like the other commits.
 ///
 /// The trailing whitespace of each field is the one ending the field.
 fn header_parts(commit: &Commit, theme: &Theme, dates: &DateDisplay) -> Vec<Part> {
@@ -789,6 +790,7 @@ fn header_parts(commit: &Commit, theme: &Theme, dates: &DateDisplay) -> Vec<Part
     let action = commit
         .todo_action
         .iter()
+        .filter(|action| !rebase::is_pick(action))
         .flat_map(|action| [Part::content(action, theme.hash), space()]);
     action
         .chain([
@@ -1096,11 +1098,16 @@ fn text_width(width: usize, number_width: usize) -> usize {
     width.saturating_sub(number_width + HALF_FRAME_WIDTH)
 }
 
+/// Whether the diff of `commit` is displayed: like `git log -p`, merge commits have none, and
+/// neither have the commits of the `reword` entries of the todo list.
+fn has_displayed_diff(commit: &Commit) -> bool {
+    !commit.is_merge() && !commit.todo_action.as_deref().is_some_and(rebase::is_reword)
+}
+
 /// The files whose diff is displayed for `revision`.
 pub fn displayed_files(revision: &Revision) -> &[FileDiff] {
     match revision {
-        // Like `git log -p`, merge commits have no diff.
-        Revision::Commit(commit) if commit.is_merge() => &[],
+        Revision::Commit(commit) if !has_displayed_diff(commit) => &[],
         Revision::Commit(commit) => &commit.files,
         Revision::Index(index) => &index.files,
         Revision::WorkingDirectory(working_directory) => &working_directory.files,
@@ -2035,8 +2042,7 @@ impl<'a> Rows<'a> {
     fn commit(&mut self, commit: &'a Commit) -> Result<(), RowsError> {
         self.text(&header_parts(commit, self.theme, self.dates), Breaks::Words)?;
         self.body(&commit.body)?;
-        // Like `git log -p`, merge commits have no diff.
-        if commit.is_merge() {
+        if !has_displayed_diff(commit) {
             return Ok(());
         }
         self.diff(&commit.files)
@@ -2826,7 +2832,7 @@ pub fn estimated_lines_count(revision: &Revision, folding: &RevisionFolding) -> 
     };
     let files = displayed_files(revision);
     let diff_lines_count = match revision {
-        Revision::Commit(commit) if commit.is_merge() => 0,
+        Revision::Commit(commit) if !has_displayed_diff(commit) => 0,
         Revision::TodoEntry(_) => 0,
         // A blank line, then `NO_CHANGES`.
         _ if files.is_empty() => 2,
@@ -5900,12 +5906,17 @@ mod tests {
         })
     }
 
-    /// The fake commit [`fake::small()`] as a todo entry picking it.
-    fn picked_commit() -> Revision {
+    /// The fake commit [`fake::small()`] as a todo entry applying it with `action`.
+    fn todo_commit(action: &str) -> Revision {
         Revision::Commit(Commit {
-            todo_action: Some("pick".to_string()),
+            todo_action: Some(action.to_string()),
             ..fake::small()
         })
+    }
+
+    /// The fake commit [`fake::small()`] as a todo entry picking it.
+    fn picked_commit() -> Revision {
+        todo_commit("pick")
     }
 
     #[test]
@@ -5919,11 +5930,42 @@ mod tests {
     #[test]
     fn todo_entry_naming_a_commit_displays_the_action_before_the_hash() {
         let commit = fake::small();
-        assert!(revision_texts(&picked_commit())[0].starts_with(&format!(
-            "pick {} {}",
-            commit.short_hash(),
-            commit.subject
-        )));
+        assert!(
+            revision_texts(&todo_commit("squash"))[0].starts_with(&format!(
+                "squash {} {}",
+                commit.short_hash(),
+                commit.subject
+            ))
+        );
+    }
+
+    #[test]
+    fn picked_commit_looks_like_a_commit() {
+        let commit = Revision::Commit(fake::small());
+        for action in ["pick", "p"] {
+            assert_eq!(
+                revision_texts(&todo_commit(action)),
+                revision_texts(&commit)
+            );
+        }
+    }
+
+    #[test]
+    fn reworded_commit_displays_its_action_but_no_diff() {
+        let commit = fake::small();
+        let commit_texts = revision_texts(&Revision::Commit(commit.clone()));
+        for action in ["reword", "r"] {
+            let texts = revision_texts(&todo_commit(action));
+            assert_eq!(texts[0], format!("{action} {}", commit_texts[0]));
+            let paths: Vec<_> = commit
+                .files
+                .iter()
+                .map(|file| file.path.to_string())
+                .collect();
+            // The commit displays the names of its files.
+            assert!(commit_texts.iter().any(|text| paths.contains(text)));
+            assert!(texts.iter().all(|text| !paths.contains(text)), "{texts:?}");
+        }
     }
 
     #[test]
