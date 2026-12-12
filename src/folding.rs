@@ -16,9 +16,10 @@ use crate::model::RevisionGroups;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Separator {
     /// In the color of the separators.
-    Shown,
-    /// In the color of hidden revisions: the revisions on its other side are hidden.
-    Hiding,
+    Plain,
+    /// In the color of the hideable groups of revisions: the line next to a group, hidden or
+    /// shown, that shows or hides it.
+    Group,
 }
 
 /// The unchanged lines displayed around a hunk beyond its own context lines (the
@@ -77,8 +78,8 @@ impl RevisionFolding {
 /// is hidden: a separator above it unless it is the first one, and below it if it is the last one.
 pub fn default_folding(revision_index: usize, revisions_count: usize) -> RevisionFolding {
     RevisionFolding {
-        separator_above: (revision_index > 0).then_some(Separator::Shown),
-        separator_below: (revision_index + 1 == revisions_count).then_some(Separator::Shown),
+        separator_above: (revision_index > 0).then_some(Separator::Plain),
+        separator_below: (revision_index + 1 == revisions_count).then_some(Separator::Plain),
         ..RevisionFolding::default()
     }
 }
@@ -110,8 +111,9 @@ impl ShownGroups {
 
 /// What is shown of the revision `revision_index` of `groups`, while the hideable groups `shown`
 /// are shown, its files being shown as `files` says: a separator between the displayed revisions,
-/// above the first one if it hides unpushed commits, and below the last one. A separator next to
-/// hidden revisions is displayed as [`Separator::Hiding`].
+/// above the first one if it hides unpushed commits, and below the last one. The line of each
+/// hideable group (above the uncommitted changes, and above the todo entries or below the last
+/// revision) is a [`Separator::Group`].
 pub fn group_folding(
     revision_index: usize,
     groups: &RevisionGroups,
@@ -140,25 +142,26 @@ pub fn group_folding(
     } else {
         groups.todo_entries.end
     };
-    let separator_style = |group| {
-        if is_hidden(group) {
-            Separator::Hiding
-        } else {
-            Separator::Shown
-        }
-    };
-    let separator_above = if revision_index != first_displayed_index {
-        Some(Separator::Shown)
-    } else if is_hidden(HideableGroup::UnpushedCommits) {
-        Some(Separator::Hiding)
+    let starts_after_line =
+        |group, start| revision_index == start && groups.hideable(group).is_some();
+    let separator_above = if revision_index == first_displayed_index {
+        is_hidden(HideableGroup::UnpushedCommits).then_some(Separator::Group)
+    } else if starts_after_line(HideableGroup::UnpushedCommits, groups.uncommitted.start)
+        || starts_after_line(HideableGroup::TodoEntries, groups.todo_entries.start)
+    {
+        Some(Separator::Group)
     } else {
-        None
+        Some(Separator::Plain)
+    };
+    let separator_below = if is_hidden(HideableGroup::TodoEntries) {
+        Separator::Group
+    } else {
+        Separator::Plain
     };
     RevisionFolding {
         hidden: false,
         separator_above,
-        separator_below: (revision_index + 1 == displayed_end)
-            .then_some(separator_style(HideableGroup::TodoEntries)),
+        separator_below: (revision_index + 1 == displayed_end).then_some(separator_below),
         files,
     }
 }
@@ -583,22 +586,22 @@ mod tests {
     }
 
     #[test]
-    fn hidden_groups_leave_gray_separators_next_to_the_displayed_revisions() {
+    fn hidden_groups_leave_their_lines_next_to_the_displayed_revisions() {
         use Separator::*;
         assert_eq!(
             group_separators(&all_groups(), ShownGroups::default()),
             [
                 (true, None, None),
                 (true, None, None),
-                (false, Some(Hiding), None),
-                (false, Some(Shown), Some(Hiding)),
+                (false, Some(Group), None),
+                (false, Some(Plain), Some(Group)),
                 (true, None, None),
             ]
         );
     }
 
     #[test]
-    fn shown_groups_are_separated_like_the_other_revisions() {
+    fn shown_groups_keep_their_lines() {
         use Separator::*;
         let shown = ShownGroups {
             unpushed_commits: true,
@@ -608,10 +611,10 @@ mod tests {
             group_separators(&all_groups(), shown),
             [
                 (false, None, None),
-                (false, Some(Shown), None),
-                (false, Some(Shown), None),
-                (false, Some(Shown), None),
-                (false, Some(Shown), Some(Shown)),
+                (false, Some(Plain), None),
+                (false, Some(Group), None),
+                (false, Some(Plain), None),
+                (false, Some(Group), Some(Plain)),
             ]
         );
     }
@@ -627,7 +630,7 @@ mod tests {
             group_separators(&groups, ShownGroups::default()),
             [
                 (false, None, None),
-                (false, Some(Shown), Some(Hiding)),
+                (false, Some(Plain), Some(Group)),
                 (true, None, None),
             ]
         );

@@ -1406,7 +1406,7 @@ enum HunkSegment<'b> {
 static ONLY_REVISION_FOLDING: RevisionFolding = RevisionFolding {
     hidden: false,
     separator_above: None,
-    separator_below: Some(Separator::Shown),
+    separator_below: Some(Separator::Plain),
     files: BTreeMap::new(),
 };
 
@@ -2111,8 +2111,8 @@ impl<'a> Rows<'a> {
 
     fn separator_style(&self, separator: Separator) -> Style {
         match separator {
-            Separator::Shown => self.theme.revision_separator,
-            Separator::Hiding => self.theme.hidden_revisions,
+            Separator::Plain => self.theme.revision_separator,
+            Separator::Group => self.theme.hidden_revisions_separator,
         }
     }
 }
@@ -9378,16 +9378,16 @@ mod tests {
     }
 
     #[test]
-    fn separation_lines_next_to_hidden_revisions_have_the_hidden_revisions_color() {
+    fn separation_lines_of_the_hideable_groups_have_the_hidden_revisions_separator_color() {
         let theme = Theme::dark();
-        let hidden_revisions = Content::Rule(theme.hidden_revisions);
+        let group_line = Content::Rule(theme.hidden_revisions_separator);
         assert_eq!(
-            separation_lines(Separator::Hiding, &theme),
-            (hidden_revisions.clone(), hidden_revisions)
+            separation_lines(Separator::Group, &theme),
+            (group_line.clone(), group_line)
         );
         let separator = Content::Rule(theme.revision_separator);
         assert_eq!(
-            separation_lines(Separator::Shown, &theme),
+            separation_lines(Separator::Plain, &theme),
             (separator.clone(), separator)
         );
     }

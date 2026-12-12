@@ -164,8 +164,9 @@ pub struct Theme {
     pub status_bar_content: Style,
     /// The line standing for hidden content (`hidden-content-color`).
     pub hidden_content: Style,
-    /// The separation line next to hidden revisions (`hidden-revisions-color`).
-    pub hidden_revisions: Style,
+    /// The separation lines of the hideable groups of revisions, hidden or shown
+    /// (`hidden-revisions-separator-color`).
+    pub hidden_revisions_separator: Style,
     pub line_markers: LineMarkers,
     /// The colorscheme of the theme, which chooses the theme of the syntax colors (see
     /// [`crate::syntax`]).
@@ -231,8 +232,7 @@ impl Theme {
             status_bar: Style::new(),
             status_bar_content: Style::new().fg(Color::Indexed(248)),
             hidden_content: Style::new().fg(Color::Indexed(248)),
-            // The accent color of the `Edit` mode.
-            hidden_revisions: Style::new().fg(Color::LightGreen),
+            hidden_revisions_separator: Style::new().fg(Color::Rgb(0x5f, 0x87, 0x5f)),
             line_markers: LineMarkers::Blank,
         }
     }
@@ -323,7 +323,7 @@ impl Theme {
             status_bar_content: Style::new(),
             hidden_content: Style::new().dim(),
             // Unlike the other separation lines, which are neither bold nor dim.
-            hidden_revisions: Style::new().bold(),
+            hidden_revisions_separator: Style::new().bold(),
             line_markers: LineMarkers::Signs,
         }
     }

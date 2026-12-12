@@ -501,7 +501,7 @@ Settings
   RTL support if auto is used and RTL languages are used))
 - `expand-context`: 10
 - `hidden-content-color`: gray
-- `hidden-revisions-color`: green
+- `hidden-revisions-separator-color`: muted green
 
 Diff model
 ----------

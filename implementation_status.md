@@ -753,9 +753,9 @@ version 0.0.15: improved navigation
 -----------------------------------
 
 - [x] `+`/`-`/double click on a separation line above `index`, displayed if there are unpushed
-  commits, show/hide them; the line is green while they are hidden
+  commits, show/hide them; the line is muted green
 - [x] during a rebase, `+`/`-`/double click on a separation line after the last revision show/hide
-  the todo list entries; the line is green while they are hidden. Entries naming a commit look like
+  the todo list entries; the line is muted green. Entries naming a commit look like
   commits, with the action before the hash (none for `pick`); `reword` entries have no diff; the
   others show the action, their line and their comments. Status bar: `todo $x/$y: …`
 - [x] `+`/`-`/double click on hunks: the side is the one of the hunk the cursor is closer to (in
