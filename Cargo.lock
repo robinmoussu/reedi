@@ -3357,6 +3357,7 @@ dependencies = [
  "serde",
  "tempfile",
  "terminal-colorsaurus",
+ "throbber-widgets-tui",
  "toml",
  "unicode-bidi",
  "unicode-segmentation",
@@ -4133,6 +4134,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "throbber-widgets-tui"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b0452e418faaa263a742d94e5c2f9f50c777a0ae5b3ec53ce754d917d568e36"
+dependencies = [
+ "ratatui",
 ]
 
 [[package]]

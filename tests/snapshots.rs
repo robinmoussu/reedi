@@ -47,6 +47,7 @@ fn screen(
                 /* pinned_screen_row */ None,
                 fifty_fifty_left_width(width),
                 Mode::Review,
+                /* spinner */ None,
                 /* pending_count */ None,
                 Some(error_modal),
                 &theme,

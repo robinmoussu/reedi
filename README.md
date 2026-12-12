@@ -116,6 +116,7 @@ Areas
 - The right end of the status bar displays in gray the position of the cursor, in percent of the
   rows (`~42%` while it is still an estimate)
 - In light mode, the background of the status bar (but the mode) is light gray
+- While work runs in the background, a spinner replaces the left space of the mode name
 
 Commit creation
 ===============

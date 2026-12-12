@@ -766,7 +766,19 @@ version 0.0.15: improved navigation
 - [x] the gray of hidden content is a color setting
 - [x] `f`/`F` also stops at commit boundaries
 
-- [ ] implement search
+- [x] a spinner replaces the left space of the mode name while work runs in the background
+- [ ] statements (and the bodies of their blocks) are recognized in every language that has them
+- [ ] word-level diff compares a paragraph or a statement split over several lines as a whole
+- [ ] `--fake`: a commit whose message has a paragraph wrapped over several lines, rewrapping,
+  each without and with a real change (`b` -> `B`, an added `,`):
+  - a call's argument list and a method chain (Rust), a long condition (Python)
+  - a markdown paragraph, a comment paragraph (`//` and `#`), a docstring, a paragraph of a file
+    without grammar
+  - not compared as a whole: a block header joined with its body, two statements joined on one
+    line, two paragraphs joined across their blank line
+- [ ] search: fuzzy/regex/fixed, prefixes, closing of unclosed parts, multi-line space,
+  incremental without slowdown, match count, persistent history, pattern and match colors,
+  search settings, the `search` performance scenario
 
 version 0.0.x: merge and merge-conflict
 ---------------------------------------

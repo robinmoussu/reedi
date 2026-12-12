@@ -212,6 +212,7 @@ fn draw(revisions: &Revisions, rows: &DisplayedRows, left_width: u16, screen: Sc
                 /* pinned_screen_row */ None,
                 left_width,
                 Mode::Review,
+                /* spinner */ None,
                 /* pending_count */ None,
                 /* error_modal */ None,
                 &Theme::dark(),

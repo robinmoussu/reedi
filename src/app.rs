@@ -47,6 +47,9 @@ use ratatui::crossterm::terminal::EnterAlternateScreen;
 use ratatui::layout::Size;
 use reedi_crossterm_compat::PointerShape;
 use reedi_crossterm_compat::SetPointerShape;
+use throbber_widgets_tui::Throbber;
+use throbber_widgets_tui::ThrobberState;
+use throbber_widgets_tui::symbols::throbber;
 
 use crate::config::UnknownSetting;
 use crate::date::DateDisplay;
@@ -98,6 +101,9 @@ const ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How often the syntax colors computed and the grammars built in the background are checked.
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long each symbol of the spinner is displayed.
+const SPINNER_STEP: Duration = Duration::from_millis(100);
 
 /// The longest time between the two left presses on a row of a double click.
 const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(500);
@@ -290,6 +296,37 @@ fn navigate(
     }
 }
 
+/// The symbol displayed before the mode name while work runs in the background, which changes
+/// every [`SPINNER_STEP`].
+#[derive(Debug, Default)]
+struct Spinner {
+    state: ThrobberState,
+    /// When the displayed symbol was first displayed, while work runs in the background.
+    shown_since: Option<Instant>,
+}
+
+impl Spinner {
+    const SET: throbber::Set = throbber::BRAILLE_SIX;
+
+    /// Return the symbol to display at `now`, `None` unless `is_busy`, and step to the next symbol
+    /// once the current one has been displayed for [`SPINNER_STEP`].
+    fn symbol(&mut self, now: Instant, is_busy: bool) -> Option<&'static str> {
+        if !is_busy {
+            self.shown_since = None;
+            return None;
+        }
+        let shown_since = self.shown_since.get_or_insert(now);
+        if now.duration_since(*shown_since) >= SPINNER_STEP {
+            *shown_since = now;
+            self.state.calc_next();
+            self.state
+                .normalize(&Throbber::default().throbber_set(Self::SET));
+        }
+        let index = usize::try_from(self.state.index()).expect("a normalized index isn't negative");
+        Some(Self::SET.symbols[index])
+    }
+}
+
 /// How fast `reedi` displays and refreshes the screen.
 #[derive(Debug, Default, PartialEq)]
 pub struct Timing {
@@ -410,6 +447,7 @@ pub fn run(
     // [`Viewport::fit_or_pin()`]).
     let mut pinned_screen_row = None;
     let mut sticky_file_name_cache = StickyFileNameCache::default();
+    let mut spinner = Spinner::default();
     let mut count = Count::default();
     // The events read while a movement waits for its revisions, in order.
     let mut pending_events = VecDeque::new();
@@ -789,6 +827,22 @@ pub fn run(
                 } else {
                     Parsing::InProgress
                 };
+                let poll_interval = if !all_loaded
+                    || highlighting.is_some()
+                    || rows_job.is_some()
+                    || pending_rows.contains(&true)
+                    || colorizer
+                        .as_ref()
+                        .is_some_and(|colorizer| !colorizer.whole_content_parsed)
+                {
+                    Some(ROWS_POLL_INTERVAL)
+                } else if colorizer.as_ref().is_some_and(Colorizer::is_building) {
+                    Some(BACKGROUND_POLL_INTERVAL)
+                } else {
+                    None
+                };
+                // Background work runs while its results are polled.
+                let is_busy = poll_interval.is_some();
                 // A frame replaced by the one of the next event before being seen is not drawn.
                 if is_screen_built
                     && (drawing == Drawing::EveryKey
@@ -804,6 +858,7 @@ pub fn run(
                             pinned_screen_row,
                             widths.left_width,
                             Mode::Review,
+                            spinner.symbol(Instant::now(), is_busy),
                             count.pending(),
                             error_modal.as_ref(),
                             &settings.theme,
@@ -841,20 +896,6 @@ pub fn run(
                         timing.refreshes.push(drawn - read);
                     }
                 }
-                let poll_interval = if !all_loaded
-                    || highlighting.is_some()
-                    || rows_job.is_some()
-                    || pending_rows.contains(&true)
-                    || colorizer
-                        .as_ref()
-                        .is_some_and(|colorizer| !colorizer.whole_content_parsed)
-                {
-                    Some(ROWS_POLL_INTERVAL)
-                } else if colorizer.as_ref().is_some_and(Colorizer::is_building) {
-                    Some(BACKGROUND_POLL_INTERVAL)
-                } else {
-                    None
-                };
                 let is_loading_needed = waiting.is_some() || !is_screen_built;
                 if is_loading_needed && !all_loaded {
                     stream.wait(ROWS_POLL_INTERVAL);
@@ -3448,6 +3489,44 @@ mod tests {
 
     fn ctrl(c: char) -> Event {
         press(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn spinner_is_hidden_without_background_work() {
+        let mut spinner = Spinner::default();
+        assert_eq!(spinner.symbol(Instant::now(), /* is_busy */ false), None);
+    }
+
+    #[test]
+    fn spinner_symbol_changes_after_each_step_only() {
+        let mut spinner = Spinner::default();
+        let start = Instant::now();
+        let first = spinner.symbol(start, /* is_busy */ true);
+        assert!(first.is_some());
+        assert_eq!(
+            spinner.symbol(start + SPINNER_STEP / 2, /* is_busy */ true),
+            first
+        );
+        let second = spinner.symbol(start + SPINNER_STEP, /* is_busy */ true);
+        assert!(second.is_some());
+        assert_ne!(second, first);
+    }
+
+    #[test]
+    fn spinner_cycles_through_its_symbols() {
+        let mut spinner = Spinner::default();
+        let start = Instant::now();
+        let symbols: Vec<_> = (0..=2 * Spinner::SET.symbols.len())
+            .map(|step| {
+                let step = u32::try_from(step).unwrap();
+                spinner.symbol(start + SPINNER_STEP * step, /* is_busy */ true)
+            })
+            .collect();
+        let symbols_count = Spinner::SET.symbols.len();
+        assert_eq!(
+            symbols[..symbols_count],
+            symbols[symbols_count..2 * symbols_count]
+        );
     }
 
     #[test]

@@ -3067,6 +3067,8 @@ const PERCENTAGE_WIDTH: usize = 4;
 
 pub struct StatusBar<'a> {
     pub mode: Mode,
+    /// Displayed in place of the space before the mode name, while work runs in the background.
+    pub spinner: Option<&'static str>,
     /// Displayed after the mode, and a blank column. It is cropped, and its last column displays
     /// `…`, if it doesn't fit before a blank column and the percentage.
     pub content: Line<'static>,
@@ -3081,7 +3083,10 @@ impl Widget for StatusBar<'_> {
         let style = match self.mode {
             Mode::Review => self.theme.review_mode,
         };
-        let mode = Span::styled(format!(" {} ", self.mode.name()), style);
+        let mode = Span::styled(
+            format!("{}{} ", self.spinner.unwrap_or(" "), self.mode.name()),
+            style,
+        );
         let after_mode_width = usize::from(area.width).saturating_sub(mode.width() + 1);
         let percentage = self
             .percentage
@@ -3759,6 +3764,7 @@ pub fn draw(
     pinned_screen_row: Option<usize>,
     left_width: u16,
     mode: Mode,
+    spinner: Option<&'static str>,
     pending_count: Option<usize>,
     error_modal: Option<&ErrorModal>,
     theme: &Theme,
@@ -3796,6 +3802,7 @@ pub fn draw(
     frame.render_widget(
         StatusBar {
             mode,
+            spinner,
             content,
             percentage: percentage(rows, viewport.cursor, lines_counts),
             theme,
@@ -4114,6 +4121,7 @@ mod tests {
                     pinned_screen_row,
                     fifty_fifty_left_width(width),
                     Mode::Review,
+                    /* spinner */ None,
                     pending_count,
                     error_modal,
                     theme,
@@ -7164,12 +7172,31 @@ mod tests {
         let mut buf = Buffer::empty(area);
         StatusBar {
             mode: Mode::Review,
+            spinner: None,
             content: Line::raw(content.to_string()),
             percentage,
             theme: &Theme::monochrome(),
         }
         .render(area, &mut buf);
         buffer_row(&buf, /* y */ 0)
+    }
+
+    #[test]
+    fn spinner_replaces_the_space_before_the_mode_name() {
+        let area = Rect::new(
+            /* x */ 0, /* y */ 0, /* width */ 10, /* height */ 1,
+        );
+        let mut buf = Buffer::empty(area);
+        StatusBar {
+            mode: Mode::Review,
+            spinner: Some("⠷"),
+            content: Line::default(),
+            percentage: None,
+            theme: &Theme::monochrome(),
+        }
+        .render(area, &mut buf);
+        assert_eq!(buffer_row(&buf, /* y */ 0), "⠷Review");
+        assert_eq!(buf[(0, 0)].style(), buf[(1, 0)].style());
     }
 
     #[test]
