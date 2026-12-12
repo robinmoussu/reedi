@@ -1,0 +1,28 @@
+[
+  (break_statement)
+  (continue_statement)
+  (else_statement)
+  (elseif_statement)
+  (except_statement)
+  (finally_statement)
+  (for_statement)
+  (if_statement)
+  (inline_else_statement)
+  (inline_elseif_statement)
+  (inline_if_statement)
+  (inline_statement)
+  (keyword_definition)
+  (return_statement)
+  (setting_statement)
+  (statement)
+  (test_case_definition)
+  (try_statement)
+  (variable_assignment)
+  (variable_definition)
+  (while_statement)
+] @statement
+
+; The items of the blocks.
+(block (_) @statement)
+(body (_) @statement)
+(source_file (_) @statement)

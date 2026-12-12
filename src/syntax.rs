@@ -272,6 +272,17 @@ impl Highlighting {
         self.loader.language_for_file(&path, text)
     }
 
+    /// The loader of the languages.
+    pub fn loader(&self) -> &Loader {
+        &self.loader
+    }
+
+    /// By line of `text`, whose parse is `parsed`, whether it joins the next line, as lines of a
+    /// statement or of a paragraph (see `joins()`).
+    pub fn text_joins(&self, parsed: &ParsedText, text: &str) -> Vec<bool> {
+        self.joins(parsed, &line_starts(text), text)
+    }
+
     /// Parse the versions of `file`.
     fn parse(&self, file: &FileDiff) -> ParsedFile {
         let mut missing_grammars = BTreeSet::new();
@@ -279,10 +290,7 @@ impl Highlighting {
             let text = text.as_deref()?;
             let language = self.language(path, text)?;
             let parsed = syntax::parse(text, language, &self.loader, &mut missing_grammars).ok()?;
-            let line_starts = iter::once(0)
-                .chain(text.match_indices('\n').map(|(index, _)| index + 1))
-                .collect();
-            Some(ParsedVersion { parsed, line_starts })
+            Some(ParsedVersion { parsed, line_starts: line_starts(text) })
         };
         let before = version(before_path(file), &file.texts.before);
         let after = version(&file.path, &file.texts.after);
@@ -344,6 +352,52 @@ impl Highlighting {
         }
     }
 
+    /// By line of `text`, whose parse is `parsed`, whether it joins the next line: both are lines
+    /// of a statement, of a paragraph of comments or of a string, or of a paragraph captured as a
+    /// statement (like in Markdown). A line never joins a blank line. Outside comments and
+    /// strings, it never joins the first line of a statement (like a block's header and its
+    /// body), nor the line after the end of a statement.
+    fn joins(&self, parsed: &ParsedText, line_starts: &[usize], text: &str) -> Vec<bool> {
+        let lines = lines(text, line_starts);
+        let is_blank: Vec<_> = lines
+            .iter()
+            .zip(line_starts)
+            .map(|(line, &line_start)| {
+                line[ignored_len(parsed, line, line_start)..]
+                    .trim()
+                    .is_empty()
+            })
+            .collect();
+        let statement_joins = statement_joins(text, &parsed.statements(&self.loader), line_starts);
+        let is_prose = |index: usize| {
+            let line = lines[index];
+            let line_start = line_starts[index];
+            let start_prose = |line_start: usize, line: &str| {
+                let indentation_len = line.len() - line.trim_start().len();
+                parsed.prose_at(line_start + indentation_len)
+            };
+            let next_line_prose = start_prose(line_starts[index + 1], lines[index + 1]);
+            let is_comment = |prose: &Option<(Context, Range<usize>)>| {
+                prose
+                    .as_ref()
+                    .is_some_and(|(context, _)| *context == Context::Comment)
+            };
+            // The line break and the start of the next line are in the same comment or string (a
+            // line comment can end with the line break), or both lines start in a comment.
+            let break_prose = parsed.prose_at(line_start + line.len());
+            break_prose.is_some() && break_prose == next_line_prose
+                || is_comment(&start_prose(line_start, line)) && is_comment(&next_line_prose)
+        };
+        (0..lines.len())
+            .map(|index| {
+                index + 1 < lines.len()
+                    && !is_blank[index]
+                    && !is_blank[index + 1]
+                    && (statement_joins[index] || is_prose(index))
+            })
+            .collect()
+    }
+
     /// Set, in `lines`, the syntax colors of `theme` of the lines `numbers` (starting at 1) of
     /// `text`, whose parse is `parsed`.
     fn color_lines(
@@ -384,6 +438,50 @@ impl Highlighting {
             }
         }
     }
+}
+
+/// The byte offset of the start of each line of `text`.
+fn line_starts(text: &str) -> Vec<usize> {
+    iter::once(0)
+        .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+        .collect()
+}
+
+/// The lines of `text`, starting at the bytes `line_starts`, without their `\n`.
+fn lines<'a>(text: &'a str, line_starts: &[usize]) -> Vec<&'a str> {
+    line_starts
+        .iter()
+        .zip(line_starts.iter().skip(1).copied().chain([text.len()]))
+        .map(|(&start, end)| text[start..end].trim_end_matches('\n'))
+        .collect()
+}
+
+/// By line of `text`, whose lines start at the bytes `line_starts`, whether it joins the next line
+/// as a line of one of the `statements` (bytes) spanning both, unless the next line starts a
+/// statement, or the line ends one.
+fn statement_joins(text: &str, statements: &[Range<usize>], line_starts: &[usize]) -> Vec<bool> {
+    let row = |byte: usize| line_starts.partition_point(|&start| start <= byte) - 1;
+    let rows: Vec<_> = statements
+        .iter()
+        .map(|statement| {
+            // Some grammars include the whitespace around a node in it.
+            let statement_text = &text[statement.clone()];
+            let start = statement.end - statement_text.trim_start().len();
+            let end = statement.start + statement_text.trim_end().len();
+            row(start)..row(end.saturating_sub(1).max(start))
+        })
+        .collect();
+    let mut joins = vec![false; line_starts.len()];
+    for rows in &rows {
+        joins[rows.clone()].fill(true);
+    }
+    for rows in &rows {
+        if let Some(line_index) = rows.start.checked_sub(1) {
+            joins[line_index] = false;
+        }
+        joins[rows.end] = false;
+    }
+    joins
 }
 
 /// Length of the start of `line`, starting at the byte `line_start` of the text of `parsed`, that
@@ -939,6 +1037,76 @@ pub(crate) mod tests {
             highlighting.file_syntax(&file).ignored_lens,
             [[7, 0, 0, 3, 2]]
         );
+    }
+
+    /// The indexes of the lines that join the next line in `joins`.
+    fn joined_line_indexes(joins: &[bool]) -> Vec<usize> {
+        joins
+            .iter()
+            .enumerate()
+            .filter(|&(_, &joins)| joins)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The indexes of the lines of the Rust code `text` that join the next line.
+    fn joined_rust_line_indexes(highlighting: &Highlighting, text: &str) -> Vec<usize> {
+        let language = highlighting.loader.language_for_name("rust").unwrap();
+        let parsed =
+            syntax::parse(text, language, &highlighting.loader, &mut BTreeSet::new()).unwrap();
+        joined_line_indexes(&highlighting.text_joins(&parsed, text))
+    }
+
+    #[test]
+    fn lines_of_a_statement_join() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = rust_highlighting(directory.path());
+        let arguments = "fn a() {\n    b(c,\n        d);\n}\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, arguments), [1]);
+        let method_chain = "fn a() {\n    b\n        .c();\n}\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, method_chain), [1]);
+    }
+
+    #[test]
+    fn statements_join_neither_their_block_nor_each_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = rust_highlighting(directory.path());
+        let text = "fn a() {\n    b();\n    c();\n}\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, text), []);
+        let trailing_expression = "fn a() -> u8 {\n    b\n}\n";
+        assert_eq!(
+            joined_rust_line_indexes(&highlighting, trailing_expression),
+            []
+        );
+        let strings = "fn a() {\n    \"b\";\n    \"c\";\n}\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, strings), []);
+    }
+
+    #[test]
+    fn lines_of_a_statement_do_not_join_a_blank_line() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = rust_highlighting(directory.path());
+        let text = "fn a() {\n    b(c,\n\n        d);\n}\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, text), []);
+    }
+
+    #[test]
+    fn lines_of_a_comment_paragraph_join() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = rust_highlighting(directory.path());
+        // A comment line with only its punctuation separates two paragraphs.
+        let text = "// a\n// b\n//\n// c\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, text), [0]);
+        let before_code = "fn a() {\n    // b\n    c();\n}\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, before_code), []);
+    }
+
+    #[test]
+    fn lines_of_a_paragraph_of_a_string_join() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = rust_highlighting(directory.path());
+        let text = "const A: &str = \"a\nb\n\nc\";\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, text), [0]);
     }
 
     #[test]

@@ -1,0 +1,3 @@
+[
+  (grammar_rule)
+] @statement

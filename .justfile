@@ -41,6 +41,11 @@ measure revision="":
 compare base="HEAD":
     CARGO_TARGET_DIR={{ scripts_target }} etc/compare.rs {{ base }}
 
+# Check the statements queries on the test corpora of the grammars, and compare them with the
+# `@statement.outer` captures of a clone of nvim-treesitter-textobjects.
+check-statements nvim_textobjects="../nvim-treesitter-textobjects":
+    cargo run --release --example check_statements -- {{ nvim_textobjects }}
+
 # Create in the empty `directory` a repository whose rebase stops, to look at its display.
 demo-rebase directory:
     etc/demo-rebase.sh {{ directory }}

@@ -1,0 +1,18 @@
+[
+  (annotation_definition)
+  (const_definition)
+  (definition)
+  (enum_definition)
+  (exception_definition)
+  (fb_annotation_definition)
+  (function_definition)
+  (include_statement)
+  (interaction_definition)
+  (namespace_declaration)
+  (package_declaration)
+  (senum_definition)
+  (service_definition)
+  (struct_definition)
+  (typedef_definition)
+  (union_definition)
+] @statement

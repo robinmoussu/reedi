@@ -1,0 +1,26 @@
+[
+  (c_style_for_statement)
+  (case_item)
+  (case_statement)
+  (command)
+  (compound_statement)
+  (declaration_command)
+  (elif_clause)
+  (else_clause)
+  (for_statement)
+  (function_definition)
+  (if_statement)
+  (list)
+  (negated_command)
+  (pipeline)
+  (redirected_statement)
+  (subshell)
+  (test_command)
+  (unset_command)
+  (variable_assignment)
+  (variable_assignments)
+  (while_statement)
+] @statement
+
+; The items of the blocks.
+(program (_) @statement)
