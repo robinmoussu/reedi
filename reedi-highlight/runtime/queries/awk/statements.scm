@@ -1,0 +1,26 @@
+[
+  (break_statement)
+  (continue_statement)
+  (delete_statement)
+  (directive)
+  (do_while_statement)
+  (else_clause)
+  (exit_statement)
+  (for_in_statement)
+  (for_statement)
+  (if_statement)
+  (next_statement)
+  (nextfile_statement)
+  (piped_io_statement)
+  (print_statement)
+  (printf_statement)
+  (redirected_io_statement)
+  (return_statement)
+  (switch_statement)
+  (while_statement)
+] @statement
+
+; The items of the blocks.
+(block (_) @statement)
+(program (_) @statement)
+(switch_body (_) @statement)

@@ -1,0 +1,26 @@
+[
+  (apply_statement)
+  (apply_statement_singular)
+  (control_statement)
+  (enum_statement)
+  (list_statement)
+  (map_statement)
+  (metadata_statement)
+  (namespace_statement)
+  (operation_statement)
+  (resource_statement)
+  (service_statement)
+  (set_statement)
+  (shape_statement)
+  (simple_shape_statement)
+  (structure_statement)
+  (trait_statement)
+  (union_statement)
+  (use_statement)
+  (value_assignment)
+] @statement
+
+; The items of the blocks.
+(apply_statement_block (_) @statement)
+(operation_body (_) @statement)
+(source_file (_) @statement)

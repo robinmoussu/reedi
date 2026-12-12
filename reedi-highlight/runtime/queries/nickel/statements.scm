@@ -1,0 +1,3 @@
+[
+  (enum_variant)
+] @statement

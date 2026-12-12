@@ -1,0 +1,25 @@
+[
+  (assignment_statement)
+  (break_statement)
+  (declaration)
+  (do_statement)
+  (else_statement)
+  (elseif_statement)
+  (empty_statement)
+  (for_statement)
+  (function_declaration)
+  (function_definition)
+  (goto_statement)
+  (if_statement)
+  (implicit_variable_declaration)
+  (label_statement)
+  (repeat_statement)
+  (return_statement)
+  (statement)
+  (variable_declaration)
+  (while_statement)
+] @statement
+
+; The items of the blocks.
+(block (_) @statement)
+(chunk (_) @statement)

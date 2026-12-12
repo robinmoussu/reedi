@@ -1,0 +1,25 @@
+[
+  (block_statement)
+  (class_phaser_statement)
+  (class_statement)
+  (conditional_statement)
+  (cstyle_for_statement)
+  (defer_statement)
+  (expression_statement)
+  (for_statement)
+  (loop_statement)
+  (method_declaration_statement)
+  (package_statement)
+  (phaser_statement)
+  (role_statement)
+  (statement_label)
+  (subroutine_declaration_statement)
+  (try_statement)
+  (use_statement)
+  (use_version_statement)
+  (variable_declaration)
+] @statement
+
+; The items of the blocks.
+(block (_) @statement)
+(source_file (_) @statement)

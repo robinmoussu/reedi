@@ -22,7 +22,12 @@ use tree_house::LanguageLoader;
 use tree_house::highlighter::Highlight;
 use tree_house::highlighter::HighlightEvent;
 use tree_house::highlighter::Highlighter;
+use tree_house::query_iter::QueryIter;
+use tree_house::query_iter::QueryIterEvent;
+use tree_house::query_iter::QueryLoader;
 use tree_house::tree_sitter::Grammar;
+use tree_house::tree_sitter::InactiveQueryCursor;
+use tree_house::tree_sitter::Query;
 
 use crate::config::Configuration;
 use crate::config::FileType;
@@ -34,6 +39,12 @@ use crate::runtime::Runtime;
 use crate::theme::Color;
 use crate::theme::Theme;
 
+/// The query capturing the statements of a language (see [`STATEMENT_CAPTURE`]). The languages
+/// without statements have none.
+const STATEMENTS_QUERY_FILE: &str = "statements.scm";
+/// The capture of the statements in [`STATEMENTS_QUERY_FILE`], whose other captures are ignored.
+const STATEMENT_CAPTURE: &str = "statement";
+
 /// A parse whose duration is not limited: tree-house requires a timeout, this one never expires.
 const PARSE_TIMEOUT: Duration = Duration::from_secs(u32::MAX as u64);
 
@@ -41,6 +52,8 @@ const PARSE_TIMEOUT: Duration = Duration::from_secs(u32::MAX as u64);
 pub struct LanguageData {
     config: LanguageConfiguration,
     syntax: OnceLock<Option<SyntaxConfig>>,
+    /// See [`STATEMENTS_QUERY_FILE`].
+    statements: OnceLock<Option<Query>>,
 }
 
 /// The highlights of a language cannot be compiled.
@@ -62,7 +75,11 @@ impl fmt::Display for CompileError {
 
 impl LanguageData {
     fn new(config: LanguageConfiguration) -> Self {
-        Self { config, syntax: OnceLock::new() }
+        Self {
+            config,
+            syntax: OnceLock::new(),
+            statements: OnceLock::new(),
+        }
     }
 
     pub fn config(&self) -> &LanguageConfiguration {
@@ -107,6 +124,37 @@ impl LanguageData {
         reconfigure_highlights(&config, &loader.scopes);
 
         Ok(Some(config))
+    }
+
+    /// Loads the grammar and compiles the query capturing the statements of the language (see
+    /// [`STATEMENTS_QUERY_FILE`]), `None` if its grammar isn't built or it has no statements.
+    pub fn compile_statements_query(&self, loader: &Loader) -> Result<Option<Query>, CompileError> {
+        let name = &self.config.language_id;
+        let Some(grammar) = loader
+            .grammar(self.grammar_name())
+            .map_err(|error| CompileError::Grammar(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let text = loader.read_query(name, STATEMENTS_QUERY_FILE);
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        Query::new(grammar, &text, |_pattern, _predicate| Ok(()))
+            .map(Some)
+            .map_err(|error| {
+                CompileError::Query(format!(
+                    "Failed to compile statements for '{name}': {error}"
+                ))
+            })
+    }
+
+    /// The compiled query capturing the statements of the language, `None` if its grammar isn't
+    /// built, it has no statements or the query cannot be compiled.
+    fn statements_query(&self, loader: &Loader) -> Option<&Query> {
+        self.statements
+            .get_or_init(|| self.compile_statements_query(loader).ok().flatten())
+            .as_ref()
     }
 
     /// The compiled highlights of the language, `None` if its grammar isn't built or they
@@ -396,6 +444,8 @@ pub enum Context {
 #[derive(Debug)]
 pub struct ParsedText {
     syntax: tree_house::Syntax,
+    /// The text that was parsed.
+    rope: Rope,
 }
 
 /// Parses `text` as `language`, whose grammar must be built. Adds to `missing_grammars` the
@@ -417,7 +467,7 @@ pub fn parse(
     let rope = Rope::from_str(text);
     let syntax = tree_house::Syntax::new(rope.slice(..), language, PARSE_TIMEOUT, &loader)
         .map_err(|error| HighlightError::Parse(error.to_string()))?;
-    Ok(ParsedText { syntax })
+    Ok(ParsedText { syntax, rope })
 }
 
 /// A loader adding to `missing_grammars` the grammars of the languages asked for that can't be
@@ -442,10 +492,89 @@ impl LanguageLoader for RecordingLoader<'_> {
     }
 }
 
+/// A loader of the queries capturing the statements of the languages.
+struct StatementsLoader<'a> {
+    loader: &'a Loader,
+}
+
+impl<'a> QueryLoader<'a> for StatementsLoader<'a> {
+    fn get_query(&mut self, lang: Language) -> Option<&'a Query> {
+        self.loader.language(lang).statements_query(self.loader)
+    }
+}
+
 impl ParsedText {
+    /// The bytes of the nodes of the parsed text captured as `capture_name` by the query
+    /// `query_text`, in its language, but not in the languages injected in it.
+    pub fn captures(
+        &self,
+        loader: &Loader,
+        query_text: &str,
+        capture_name: &str,
+    ) -> Result<Vec<Range<usize>>, CompileError> {
+        let language = self.syntax.layer(self.syntax.root()).language;
+        let grammar = loader
+            .get_config(language)
+            .ok_or_else(|| CompileError::Grammar("not built".to_string()))?
+            .grammar;
+        let query = Query::new(grammar, query_text, |_pattern, _predicate| Ok(()))
+            .map_err(|error| CompileError::Query(error.to_string()))?;
+        let Some(capture) = query.get_capture(capture_name) else {
+            return Ok(Vec::new());
+        };
+        let mut cursor = InactiveQueryCursor::default().execute_query(
+            &query,
+            &self.syntax.tree().root_node(),
+            self.rope.slice(..),
+        );
+        let mut captures = Vec::new();
+        while let Some(matched) = cursor.next_match() {
+            captures.extend(
+                matched
+                    .nodes_for_capture(capture)
+                    .map(|node| node.start_byte() as usize..node.end_byte() as usize),
+            );
+        }
+        Ok(captures)
+    }
+
+    /// The bytes of the statements of the parsed text, in all its languages, by start then by
+    /// decreasing end: a statement is after those containing it.
+    pub fn statements(&self, loader: &Loader) -> Vec<Range<usize>> {
+        let mut events = QueryIter::<_, ()>::new(
+            &self.syntax,
+            self.rope.slice(..),
+            StatementsLoader { loader },
+            ..,
+        );
+        let mut statements = Vec::new();
+        while let Some(event) = events.next() {
+            let QueryIterEvent::Match(matched) = event else {
+                continue;
+            };
+            let query = loader
+                .language(events.current_language())
+                .statements_query(loader);
+            if query.is_some_and(|query| query.capture_name(matched.capture) == STATEMENT_CAPTURE) {
+                statements
+                    .push(matched.node.start_byte() as usize..matched.node.end_byte() as usize);
+            }
+        }
+        statements.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+        statements.dedup();
+        statements
+    }
+
     /// What the byte `index` of the parsed text is part of: the innermost comment or string
     /// containing it, in the innermost language at it, if any.
     pub fn context_at(&self, index: usize) -> Context {
+        self.prose_at(index)
+            .map_or(Context::Code, |(context, _)| context)
+    }
+
+    /// The innermost comment or string containing the byte `index` of the parsed text, in the
+    /// innermost language at it, with its bytes, if any.
+    pub fn prose_at(&self, index: usize) -> Option<(Context, Range<usize>)> {
         let index = u32::try_from(index).unwrap_or(u32::MAX);
         let mut node = self
             .syntax
@@ -453,15 +582,36 @@ impl ParsedText {
         while let Some(current) = node {
             // The kinds are named by each grammar, like `line_comment` or `string_literal`.
             let kind = current.kind();
+            let range = current.start_byte() as usize..current.end_byte() as usize;
             if kind.contains("comment") {
-                return Context::Comment;
+                return Some((Context::Comment, range));
             }
             if kind.contains("string") {
-                return Context::String;
+                return Some((Context::String, range));
+            }
+            // The code of an interpolation, like `{a}` in `f"{a}"`, isn't in its string.
+            if kind.contains("interpolation") || kind.contains("substitution") {
+                return None;
             }
             node = current.parent();
         }
-        Context::Code
+        None
+    }
+
+    /// The kind of the parent of the outermost named node starting at the byte `index` of the
+    /// parsed text, in the innermost language at it, if any.
+    pub fn parent_kind_of_node_at(&self, index: usize) -> Option<&str> {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        let mut node = self
+            .syntax
+            .named_descendant_for_byte_range(index, index.saturating_add(1))
+            .filter(|node| node.start_byte() == index)?;
+        while let Some(parent) = node.parent()
+            && parent.start_byte() == index
+        {
+            node = parent;
+        }
+        node.parent().map(|parent| parent.kind())
     }
 
     /// The parts of the bytes `range` of `text`, the text that was parsed, that have a foreground
