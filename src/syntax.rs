@@ -278,6 +278,11 @@ impl Highlighting {
         &self.loader
     }
 
+    /// The foreground color of the scope `scope` (like `keyword`) in the theme, if it has one.
+    pub fn scope_color(&self, scope: &str) -> Option<Color> {
+        self.theme.as_ref()?.scope_foreground(scope).map(color)
+    }
+
     /// The syntax colors of the parts of the regular expression `regex`, in order: none unless
     /// there is a theme and the grammar of regular expressions is built.
     pub fn regex_colors(&self, regex: &str) -> Vec<(Range<usize>, Color)> {

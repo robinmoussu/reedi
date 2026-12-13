@@ -122,8 +122,14 @@ const LINE_BREAK: &str = r"(?:[^\S\n]*(?:\n[^\S\n]*(?:[^\w\s]+[^\S\n]*)?)+)";
 /// A space of a fuzzy or fixed pattern spanning joined lines: it also matches their line break.
 const JOINED_SPACE: &str = "(?: |\n)";
 
-/// The gap between two characters of a fuzzy pattern.
-const GAP: &str = r"[^\n]*?";
+/// The gap between two characters of a fuzzy pattern: characters of the same word.
+const GAP: &str = r"\w*?";
+
+/// A space of a fuzzy pattern spanning joined lines: separators, line breaks included.
+const JOINED_SEPARATORS: &str = r"\W+";
+
+/// A space of a fuzzy pattern spanning the shown lines: separators on one line.
+const SEPARATORS: &str = r"[^\w\n]+";
 
 /// The prefix setting the syntax or the case of a pattern, or starting it with a `\`.
 const PREFIX_START: char = '\\';
@@ -181,6 +187,13 @@ fn read_prefixes(typed: &str, settings: SearchSettings) -> (Syntax, Case, usize)
         start += 2;
     }
     (syntax, case, start)
+}
+
+/// The length of the prefixes setting the syntax and the case that `typed` starts with.
+pub fn prefixes_len(typed: &str) -> usize {
+    let (_, _, start) = read_prefixes(typed, SearchSettings::default());
+    // Each of these prefixes has 2 bytes; the `\` of `\\` adds 1.
+    start - start % 2
 }
 
 /// Whether `body` has an uppercase letter that isn't escaped by a `\`.
@@ -435,10 +448,10 @@ impl FuzzyReader<'_> {
             .next()
             .expect("a character is read");
         let mut translated = Translated::default();
-        if c == ' ' && self.lines == Lines::Joined {
-            push_joined_space(&mut translated, start);
-        } else {
-            translated.push_literal(c, start);
+        match (c, self.lines) {
+            (' ', Lines::Joined) => translated.push(JOINED_SEPARATORS, Some(start)),
+            (' ', _) => translated.push(SEPARATORS, Some(start)),
+            _ => translated.push_literal(c, start),
         }
         self.position = start + c.len_utf8();
         if let Some(reason) = reason {
@@ -1205,10 +1218,39 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_pattern_highlights_its_characters_in_order_with_any_gaps_on_one_line() {
+    fn fuzzy_pattern_highlights_its_characters_in_order_with_gaps_inside_a_word() {
         assert_eq!(
-            found("abc", Syntax::Fuzzy, &["a_b__c", "ab", "c"]),
+            found("abc", Syntax::Fuzzy, &["a_b__c", "ab", "c", "a.bc"]),
             ["a|b|c"]
+        );
+        assert_eq!(
+            found("tbldef", Syntax::Fuzzy, &["table_definition"]).len(),
+            1
+        );
+        assert!(found("tbldef", Syntax::Fuzzy, &["table.definition"]).is_empty());
+        // Accented letters are letters of the word.
+        assert_eq!(found("cs", Syntax::Fuzzy, &["cafés"]), ["c|s"]);
+    }
+
+    #[test]
+    fn fuzzy_space_matches_separators_between_words() {
+        assert_eq!(
+            found("tbl def", Syntax::Fuzzy, &["table.definition"]),
+            ["t|b|l|.|d|e|f"]
+        );
+        assert!(found("tbl def", Syntax::Fuzzy, &["table_definition"]).is_empty());
+        // The words of the pattern can start inside the words of the text.
+        assert_eq!(
+            found("tbl def", Syntax::Fuzzy, &["table - undefined"]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn fuzzy_characters_other_than_a_space_are_in_the_same_word_as_their_neighbours() {
+        assert_eq!(
+            found("tbl.def", Syntax::Fuzzy, &["table.definition"]),
+            ["t|b|l|.|d|e|f"]
         );
     }
 
@@ -1216,7 +1258,7 @@ mod tests {
     fn fuzzy_special_characters_are_text_unless_escaped() {
         assert_eq!(found("a.b", Syntax::Fuzzy, &["axb", "a.b"]), ["a|.|b"]);
         assert_eq!(found(r"a\.b", Syntax::Fuzzy, &["axb"]), ["a|x|b"]);
-        assert_eq!(found(r"x\[0-9]\+", Syntax::Fuzzy, &["x-42"]), ["x|42"]);
+        assert_eq!(found(r"x\[0-9]\+", Syntax::Fuzzy, &["x_42"]), ["x|42"]);
     }
 
     #[test]

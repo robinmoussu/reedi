@@ -960,14 +960,13 @@ pub fn run(
                         && mode.pattern_colors.is_none()
                         && let Some(colorizer) = &colorizer
                     {
-                        mode.pattern_colors =
-                            Some(mode.pattern.as_ref().map_or_else(Vec::new, |pattern| {
-                                let (regex, _) = pattern.regex();
-                                searching::typed_colors(
-                                    pattern,
-                                    &colorizer.highlighting.regex_colors(regex),
-                                )
-                            }));
+                        let highlighting = &colorizer.highlighting;
+                        mode.pattern_colors = Some(searching::pattern_colors(
+                            mode.line.text(),
+                            mode.pattern.as_deref(),
+                            highlighting.scope_color("keyword"),
+                            |regex| highlighting.regex_colors(regex),
+                        ));
                     }
                     let search_display = search_display(
                         search.as_mut(),

@@ -32,6 +32,7 @@ use crate::date::DateDisplay;
 use crate::folding::Foldings;
 use crate::folding::RevisionFolding;
 use crate::model::Revisions;
+use crate::search;
 use crate::search::Direction;
 use crate::search::HistoryEntry;
 use crate::search::Match;
@@ -118,14 +119,12 @@ impl SearchLine {
         self.area.cursor().1
     }
 
-    /// The column of the cursor in the displayed pattern.
-    pub fn cursor_column(&self) -> usize {
+    /// The position of the cursor in the pattern, in bytes.
+    fn cursor_byte(&self) -> usize {
         let text = self.text();
-        let byte = text
-            .char_indices()
+        text.char_indices()
             .nth(self.cursor())
-            .map_or(text.len(), |(byte, _)| byte);
-        text[..byte].width()
+            .map_or(text.len(), |(byte, _)| byte)
     }
 
     /// Replace the pattern by `text`, with the cursor on its character `cursor`, keeping what is
@@ -850,6 +849,26 @@ impl Search {
     }
 }
 
+/// The colors of the typed pattern `typed`, by byte: `keyword` for its prefixes, then those of
+/// its pattern `pattern`, if any, from the colors `regex_colors` gives to a regular expression (see
+/// [`typed_colors()`]).
+pub fn pattern_colors(
+    typed: &str,
+    pattern: Option<&Pattern>,
+    keyword: Option<Color>,
+    regex_colors: impl FnOnce(&str) -> Vec<(Range<usize>, Color)>,
+) -> Vec<(Range<usize>, Style)> {
+    let prefixes_len = search::prefixes_len(typed);
+    let prefixes = keyword
+        .filter(|_| prefixes_len > 0)
+        .map(|color| (0..prefixes_len, Style::new().fg(color)));
+    let body = pattern.map_or_else(Vec::new, |pattern| {
+        let (regex, _) = pattern.regex();
+        typed_colors(pattern, &regex_colors(regex))
+    });
+    prefixes.into_iter().chain(body).collect()
+}
+
 /// The colors of the typed pattern of `pattern`, from `regex_colors`, those of the bytes of its
 /// regular expression (see [`Pattern::regex()`]).
 pub fn typed_colors(
@@ -872,9 +891,10 @@ pub fn typed_colors(
     colors
 }
 
-/// The search line, displayed after the mode: `/` (or `?` backward), the pattern, colored by
-/// `pattern_colors` (by byte of the pattern), then the parts of `pattern` searched as text and
-/// why, in the error style of `theme`; and the column of the cursor in it.
+/// The search line, displayed after the mode: `? ` for a backward search, the pattern, colored by
+/// `pattern_colors` (by byte of the pattern) with a space after its prefixes, then the parts of
+/// `pattern` searched as text and why, in the error style of `theme`; and the column of the
+/// cursor in it, after the space when it is at the end of the prefixes.
 pub fn search_line_content(
     line: &SearchLine,
     pattern: Option<&Pattern>,
@@ -882,11 +902,12 @@ pub fn search_line_content(
     theme: &Theme,
 ) -> (Line<'static>, usize) {
     let text = line.text();
-    let direction_symbol = match line.direction {
-        Direction::Forward => "/",
-        Direction::Backward => "?",
+    let header = match line.direction {
+        Direction::Forward => "",
+        Direction::Backward => "? ",
     };
-    let mut boundaries: Vec<_> = [0, text.len()]
+    let prefixes_len = search::prefixes_len(text);
+    let mut boundaries: Vec<_> = [0, prefixes_len, text.len()]
         .into_iter()
         .chain(
             pattern_colors
@@ -897,13 +918,19 @@ pub fn search_line_content(
         .collect();
     boundaries.sort_unstable();
     boundaries.dedup();
-    let mut spans: Vec<_> = iter::once(Span::raw(direction_symbol))
-        .chain(boundaries.windows(2).map(|bounds| {
+    let mut spans: Vec<_> = iter::once(Span::raw(header))
+        .chain(boundaries.windows(2).flat_map(|bounds| {
             let style = pattern_colors
                 .iter()
                 .find(|(range, _)| range.contains(&bounds[0]))
                 .map_or(Style::new(), |(_, style)| *style);
-            Span::styled(text[bounds[0]..bounds[1]].to_string(), style)
+            let span = Span::styled(text[bounds[0]..bounds[1]].to_string(), style);
+            let space = if bounds[1] == prefixes_len {
+                Some(Span::raw(" "))
+            } else {
+                None
+            };
+            iter::once(span).chain(space)
         }))
         .collect();
     if let Some(pattern) = pattern {
@@ -923,9 +950,11 @@ pub fn search_line_content(
             spans.push(Span::styled(errors.join(", "), theme.error));
         }
     }
+    let cursor_byte = line.cursor_byte();
+    let space_before_cursor = usize::from(prefixes_len > 0 && cursor_byte >= prefixes_len);
     (
         Line::from(spans),
-        direction_symbol.width() + line.cursor_column(),
+        header.width() + text[..cursor_byte].width() + space_before_cursor,
     )
 }
 
@@ -944,6 +973,13 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    fn text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
     }
 
     fn typed(text: &str) -> SearchLine {
@@ -1050,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn search_line_starts_with_the_direction_and_ends_with_the_parts_searched_as_text() {
+    fn search_line_has_a_space_after_the_prefixes_and_ends_with_the_parts_searched_as_text() {
         let line = typed(r"\Ra)");
         let pattern = Pattern::new(line.text(), SearchSettings::default()).unwrap();
         let (content, cursor) = search_line_content(
@@ -1059,13 +1095,39 @@ mod tests {
             /* pattern_colors */ &[],
             &Theme::monochrome(),
         );
-        let text: String = content
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(text.starts_with(r"/\Ra)  `)` searched as text"), "{text}");
+        assert_eq!(
+            text(&content),
+            r"\R a)  `)` searched as text: unopened group"
+        );
+        // After `\R a)`.
         assert_eq!(cursor, 5);
+    }
+
+    #[test]
+    fn backward_search_line_starts_with_a_question_mark_and_its_cursor_follows_the_space() {
+        let mut line = SearchLine::new(Direction::Backward, Vec::new());
+        for c in r"\C".chars() {
+            line.apply(key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let (content, cursor) = search_line_content(
+            &line,
+            /* pattern */ None,
+            /* pattern_colors */ &[],
+            &Theme::monochrome(),
+        );
+        assert_eq!(text(&content), r"? \C ");
+        assert_eq!(cursor, 5);
+    }
+
+    #[test]
+    fn prefixes_have_the_keyword_color() {
+        let colors = pattern_colors(
+            r"\C\Za",
+            /* pattern */ None,
+            Some(Color::Red),
+            |_| Vec::new(),
+        );
+        assert_eq!(colors, [(0..4, Style::new().fg(Color::Red))]);
     }
 
     #[test]

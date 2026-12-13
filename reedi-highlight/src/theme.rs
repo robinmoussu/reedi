@@ -267,6 +267,12 @@ impl Theme {
         &self.scopes
     }
 
+    /// The foreground color of the scope `scope` (like `keyword`), if it has one.
+    pub fn scope_foreground(&self, scope: &str) -> Option<Color> {
+        let index = self.scopes.iter().position(|name| name == scope)?;
+        self.foregrounds[index]
+    }
+
     /// The background color of the scope `scope` (like `ui.selection`), if it has one.
     pub fn scope_background(&self, scope: &str) -> Option<Color> {
         let index = self.scopes.iter().position(|name| name == scope)?;
@@ -295,7 +301,12 @@ impl Theme {
             })
             .unzip();
         let (foregrounds, backgrounds) = colors.into_iter().unzip();
-        Self { scopes, foregrounds, backgrounds, background }
+        Self {
+            scopes,
+            foregrounds,
+            backgrounds,
+            background,
+        }
     }
 }
 

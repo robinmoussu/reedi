@@ -285,9 +285,10 @@ Comment mode:
 
 Search mode:
 
-- It’s a one-line editable area in the status bar, colored by syntax, followed by any error
-- Fuzzy by default: the characters in order, with any gaps; `\` gives a character its regex
-  meaning
+- It’s a one-line editable area in the status bar, colored by syntax (prefixes included), followed
+  by any error; `?` precedes the pattern of a backward search
+- Fuzzy by default: the characters in order, with gaps only inside a word (letters, digits, `_`);
+  a space matches one or more other characters; `\` gives a character its regex meaning
 - An initial `\R` forces regex (Perl syntax), `\F` fixed text, `\Z` fuzzy; `\I` ignores case,
   `\C` matches it, `\S` uses smartcase (default). They can be combined; `\\` starts with a `\`
 - In fuzzy and fixed modes, a space also matches a line break inside a paragraph (comments and
