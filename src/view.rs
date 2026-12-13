@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -25,6 +26,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
+use ratatui::layout::Position;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::style::Style;
@@ -36,6 +38,7 @@ use ratatui::widgets::Clear;
 use ratatui::widgets::Padding;
 use ratatui::widgets::Widget;
 use reedi_gix_compat::rebase;
+use reediif::model::DiffLine;
 use reediif::model::FileChange;
 use reediif::model::FileContentType;
 use reediif::model::FileDiff;
@@ -127,12 +130,15 @@ pub const STATUS_BAR_HEIGHT: u16 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Review,
+    /// A search pattern is typed.
+    Search,
 }
 
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Review => "Review",
+            Mode::Search => "Search",
         }
     }
 }
@@ -209,7 +215,7 @@ pub enum AnchorOffset {
 }
 
 /// The part of a row an [`Anchor`] is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Half {
     Whole,
     Left,
@@ -247,6 +253,27 @@ pub struct Row {
     pub file_index: Option<NonMaxU32>,
     /// The numbers of the line of a hunk the row displays (or displays the copies of).
     pub line_numbers: RowLineNumbers,
+    /// What text of its line each span of the row displays.
+    pub sources: RowSources,
+}
+
+/// What text of its line each span of a line of a row displays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineSources {
+    /// Index of the first span displaying text of the line: the spans before it display the line
+    /// number column.
+    pub first_span_index: usize,
+    /// By span from [`Self::first_span_index`], the position of the text it displays in the line,
+    /// in bytes (see [`wrap::TextRow::sources`]). The spans after them display no text of the line.
+    pub ranges: Vec<Range<usize>>,
+}
+
+/// What text of its line each span of a row displays, in each half of a split row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowSources {
+    /// Those of the whole row, if it isn't split.
+    pub left: LineSources,
+    pub right: LineSources,
 }
 
 /// The numbers of the line of a hunk a row displays, in each version of the file it is in. Both
@@ -279,7 +306,7 @@ impl RowLineNumbers {
 
 impl Row {
     /// Position of the first character displayed by `half` of the row, if any.
-    fn offset(&self, half: Half) -> Option<usize> {
+    pub fn offset(&self, half: Half) -> Option<usize> {
         match (self.anchor_offset, half) {
             (AnchorOffset::Whole(offset), Half::Whole) => Some(offset),
             (AnchorOffset::Split { left, .. }, Half::Left) => left,
@@ -307,7 +334,7 @@ impl Row {
 
 /// The rows of all the displayed revisions, stored by revision. The rows of a revision may not be
 /// built yet: it then has no rows. A built revision has rows unless it is hidden.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct DisplayedRows {
     /// By revision, its rows.
     revisions: Vec<Vec<Row>>,
@@ -315,6 +342,24 @@ pub struct DisplayedRows {
     built: Vec<bool>,
     /// By revision, the index of its first row among all the rows, then the number of rows.
     starts: Vec<usize>,
+    /// By revision, a number its rows never had before (see [`Self::version()`]).
+    versions: Vec<u64>,
+}
+
+impl PartialEq for DisplayedRows {
+    /// The same rows, whatever their versions.
+    fn eq(&self, other: &Self) -> bool {
+        (&self.revisions, &self.built, &self.starts)
+            == (&other.revisions, &other.built, &other.starts)
+    }
+}
+
+/// The next version of rows (see [`DisplayedRows::version()`]).
+static NEXT_ROWS_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// A version of rows that no rows had before.
+fn new_rows_version() -> u64 {
+    NEXT_ROWS_VERSION.fetch_add(1, Ordering::Relaxed)
 }
 
 impl DisplayedRows {
@@ -328,7 +373,19 @@ impl DisplayedRows {
             }))
             .collect();
         let built = revisions_rows.iter().map(|rows| !rows.is_empty()).collect();
-        Self { revisions: revisions_rows, built, starts }
+        let versions = revisions_rows.iter().map(|_| new_rows_version()).collect();
+        Self {
+            revisions: revisions_rows,
+            built,
+            starts,
+            versions,
+        }
+    }
+
+    /// The version of the rows of the revision `revision_index`: it changes each time they are
+    /// set, in any [`DisplayedRows`].
+    pub fn version(&self, revision_index: usize) -> u64 {
+        self.versions[revision_index]
     }
 
     /// The rows of `revisions_count` revisions, none of them built.
@@ -480,6 +537,7 @@ impl DisplayedRows {
         let new_len = rows.len();
         *revision_rows = rows;
         self.built[revision_index] = built;
+        self.versions[revision_index] = new_rows_version();
         if new_len != old_len {
             for start in &mut self.starts[revision_index + 1..] {
                 *start = *start + new_len - old_len;
@@ -672,10 +730,20 @@ fn kind_style(kind: Kind, theme: &Theme) -> Style {
     }
 }
 
-/// The spans displaying the line made of `parts` on rows of `width` columns, with the position of
-/// their first character and the number of columns they use. Its invisible characters are
-/// replaced, the style of each replacement being the one of the replacements of its part, patched
-/// with the style of its kind.
+/// A row displaying a part of a line.
+struct WrappedRow {
+    /// Position of its first character in the line, in bytes.
+    start: usize,
+    columns_count: usize,
+    spans: Vec<Span<'static>>,
+    /// By span, the position of the text it displays in the line, in bytes (see
+    /// [`wrap::TextRow::sources`]).
+    sources: Vec<Range<usize>>,
+}
+
+/// The rows displaying the line made of `parts` (the concatenation of their texts) on rows of
+/// `width` columns. Its invisible characters are replaced, the style of each replacement being the
+/// one of the replacements of its part, patched with the style of its kind.
 ///
 /// The line is broken at `breaks`. A carriage return ending a part is replaced if `final_cr` is
 /// [`FinalCr::Shown`], and hidden otherwise.
@@ -685,7 +753,7 @@ fn wrapped(
     final_cr: FinalCr,
     width: usize,
     theme: &Theme,
-) -> Result<Vec<(usize, usize, Vec<Span<'static>>)>, TooNarrow> {
+) -> Result<Vec<WrappedRow>, TooNarrow> {
     let segments: Vec<_> = parts
         .iter()
         .map(|part| Segment { text: &part.text, kind: part.kind })
@@ -706,7 +774,12 @@ fn wrapped(
                     Span::styled(piece.text, style)
                 })
                 .collect();
-            (row.start_byte, row.columns_count, spans)
+            WrappedRow {
+                start: row.start_byte,
+                columns_count: row.columns_count,
+                spans,
+                sources: row.sources,
+            }
         })
         .collect())
 }
@@ -909,8 +982,9 @@ fn line_number_style(kind: LineKind, theme: &Theme) -> Style {
 }
 
 /// The rows displaying the line made of `parts` in a half of a split row, `width` columns wide,
-/// with the position of their first character. The line number column is `number_width` wide, and displays `number`
-/// (with its style) on the first row, then `closing_border` on each row.
+/// with the position of their first character and what text of the line their spans display. The
+/// line number column is `number_width` wide, and displays `number` (with its style) on the first
+/// row, then `closing_border` on each row.
 ///
 /// The text area (up to the end of the half) has the style `background`.
 ///
@@ -926,7 +1000,7 @@ fn half_rows(
     width: usize,
     final_cr: FinalCr,
     theme: &Theme,
-) -> Result<Vec<(usize, Line<'static>)>, TooNarrow> {
+) -> Result<Vec<(usize, Line<'static>, LineSources)>, TooNarrow> {
     let text_width = text_width(width, number_width);
     let rows = wrapped(parts, Breaks::Words, final_cr, text_width, theme)?;
     let last = rows.len() - 1;
@@ -934,22 +1008,27 @@ fn half_rows(
     Ok(rows
         .into_iter()
         .enumerate()
-        .map(|(i, (start, columns_count, spans))| {
+        .map(|(i, row)| {
             let number = number.take();
             let marker = if i < last {
                 vec![
-                    Span::raw(" ".repeat(text_width.saturating_sub(columns_count))),
+                    Span::raw(" ".repeat(text_width.saturating_sub(row.columns_count))),
                     Span::styled(WRAP_MARKER, theme.marker),
                 ]
             } else {
                 Vec::new()
             };
-            let spans: Vec<_> = number_column(number, closing_border, number_width, theme)
+            let number_column = number_column(number, closing_border, number_width, theme);
+            let sources = LineSources {
+                first_span_index: number_column.len(),
+                ranges: row.sources,
+            };
+            let spans: Vec<_> = number_column
                 .into_iter()
-                .chain(spans)
+                .chain(row.spans)
                 .chain(marker)
                 .collect();
-            (start, Line::from(spans).style(background))
+            (row.start, Line::from(spans).style(background), sources)
         })
         .collect())
 }
@@ -1068,7 +1147,7 @@ fn missing_newline_rows(
     number_width: usize,
     width: usize,
     theme: &Theme,
-) -> Result<Vec<(usize, Line<'static>)>, TooNarrow> {
+) -> Result<Vec<(usize, Line<'static>, LineSources)>, TooNarrow> {
     let message = Part::markup(MISSING_NEWLINE, theme.error);
     let rows = wrapped(
         &[message],
@@ -1079,12 +1158,12 @@ fn missing_newline_rows(
     )?;
     Ok(rows
         .into_iter()
-        .map(|(start, _, spans)| {
+        .map(|row| {
             let spans: Vec<_> = number_column(None, BLANK_CLOSING_BORDER, number_width, theme)
                 .into_iter()
-                .chain(spans)
+                .chain(row.spans)
                 .collect();
-            (start, Line::from(spans))
+            (row.start, Line::from(spans), LineSources::default())
         })
         .collect())
 }
@@ -1358,11 +1437,7 @@ fn sticky_file_name(
         .into_iter()
         .filter_map(|parts| wrapped(&parts, Breaks::Anywhere, FinalCr::Shown, width, theme).ok())
         .find(|rows| rows.len() <= rows_count)
-        .map(|rows| {
-            rows.into_iter()
-                .map(|(_, _, spans)| Line::from(spans))
-                .collect()
-        })
+        .map(|rows| rows.into_iter().map(|row| Line::from(row.spans)).collect())
         .unwrap_or_default()
 }
 
@@ -1463,6 +1538,9 @@ struct Rows<'a> {
     revision_syntax: Option<Arc<RevisionSyntax>>,
     /// The moved lines of [`Self::files`], once they are known.
     moves: Option<Arc<RevisionMoves>>,
+    /// The searched lines added so far, when only them are built (see [`revision_texts()`]): no
+    /// row is built then.
+    texts: Option<Vec<SearchedRun>>,
 }
 
 impl<'a> Rows<'a> {
@@ -1490,11 +1568,16 @@ impl<'a> Rows<'a> {
             syntax: None,
             revision_syntax: None,
             moves: None,
+            texts: None,
         }
     }
 
     /// Add a line made of a single row.
     fn single(&mut self, content: Content) {
+        if self.texts.is_some() {
+            self.lines_count += 1;
+            return;
+        }
         self.rows.push(Row {
             content,
             line_index: self.lines_count,
@@ -1502,6 +1585,7 @@ impl<'a> Rows<'a> {
             revision_index: self.revision_index,
             file_index: self.file_index,
             line_numbers: RowLineNumbers::default(),
+            sources: RowSources::default(),
         });
         self.lines_count += 1;
     }
@@ -1515,21 +1599,37 @@ impl<'a> Rows<'a> {
     }
 
     /// Add a line made of `parts`, using the whole width, broken at `breaks`. A carriage return
-    /// ending a part is replaced.
+    /// ending a part is replaced. It is searched alone unless it is only markup.
     fn text(&mut self, parts: &[Part], breaks: Breaks) -> Result<(), TooNarrow> {
+        if let Some(texts) = &mut self.texts {
+            if parts.iter().any(|part| part.kind != SegmentKind::Markup) {
+                texts.push(SearchedRun {
+                    half: Half::Whole,
+                    lines: vec![SearchedLine::alone(
+                        self.lines_count,
+                        parts.iter().map(|part| part.text.as_str()).collect(),
+                    )],
+                });
+            }
+            self.lines_count += 1;
+            return Ok(());
+        }
         let rows = wrapped(parts, breaks, FinalCr::Shown, self.width.into(), self.theme)?;
         let line_index = self.lines_count;
         let revision_index = self.revision_index;
         let file_index = self.file_index;
-        self.rows
-            .extend(rows.into_iter().map(|(start, _, spans)| Row {
-                content: Content::Text(Line::from(spans)),
-                line_index,
-                anchor_offset: AnchorOffset::Whole(start),
-                revision_index,
-                file_index,
-                line_numbers: RowLineNumbers::default(),
-            }));
+        self.rows.extend(rows.into_iter().map(|row| Row {
+            content: Content::Text(Line::from(row.spans)),
+            line_index,
+            anchor_offset: AnchorOffset::Whole(row.start),
+            revision_index,
+            file_index,
+            line_numbers: RowLineNumbers::default(),
+            sources: RowSources {
+                left: LineSources { first_span_index: 0, ranges: row.sources },
+                right: LineSources::default(),
+            },
+        }));
         self.lines_count += 1;
         Ok(())
     }
@@ -1549,6 +1649,10 @@ impl<'a> Rows<'a> {
     ) -> Result<(), RowsError> {
         if self.cancellation.load(Ordering::Relaxed) {
             return Err(RowsError::Cancelled);
+        }
+        if self.texts.is_some() {
+            self.hunk_texts(hunks, displayed, before_lines, final_cr);
+            return Ok(());
         }
         // Each pair of lines displayed side by side is a line (see `Row::line_index`), and so are
         // `MISSING_NEWLINE` and each unchanged line of the extra context.
@@ -1669,6 +1773,69 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
+    /// Add the searched lines of `displayed`, as [`Self::displayed_hunk()`] adds its rows: a run of
+    /// the lines of each half. A carriage return ending a line is part of it if `final_cr` is
+    /// [`FinalCr::Shown`].
+    fn hunk_texts(
+        &mut self,
+        hunks: &[Hunk],
+        displayed: &DisplayedHunk,
+        before_lines: &[&str],
+        final_cr: FinalCr,
+    ) {
+        let file_index = self
+            .file_index
+            .map(|file_index| usize::try_from(file_index.get()).expect("u32 fits in usize"));
+        let text = |text: &str| match final_cr {
+            FinalCr::Shown => text.to_string(),
+            FinalCr::Hidden => text.strip_suffix('\r').unwrap_or(text).to_string(),
+        };
+        let searched = |line_index: usize, line: &DiffLine| SearchedLine {
+            line_index,
+            text: text(&line.text),
+            joins_next: line.joins_next,
+            continuation_start_len: line.continuation_start_len,
+        };
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for segment in folding::segments(hunks, displayed) {
+            match segment {
+                folding::Segment::Hunk(hunk_index) => {
+                    let hunk = &hunks[hunk_index];
+                    let pairs = match (self.layout, file_index) {
+                        (Some(layout), Some(file_index)) => {
+                            Cow::Borrowed(layout.pairs[file_index][hunk_index].as_slice())
+                        }
+                        _ => Cow::Owned(pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH)),
+                    };
+                    for (index, pair) in pairs.iter().enumerate() {
+                        let line_index = self.lines_count + index;
+                        if let Some(before) = pair.before {
+                            left.push(searched(line_index, &hunk.lines[before]));
+                        }
+                        if let Some(after) = pair.after {
+                            right.push(searched(line_index, &hunk.lines[after]));
+                        }
+                    }
+                    self.lines_count +=
+                        pairs.len() + usize::from(missing_newline_kind(hunk).is_some());
+                }
+                folding::Segment::Context { before_numbers, .. } => {
+                    for before_number in before_numbers {
+                        let line = before_lines.get(before_number - 1).copied().unwrap_or("");
+                        let line = SearchedLine::alone(self.lines_count, text(line));
+                        left.push(line.clone());
+                        right.push(line);
+                        self.lines_count += 1;
+                    }
+                }
+            }
+        }
+        let texts = self.texts.as_mut().expect("only the texts are built");
+        texts.push(SearchedRun { half: Half::Left, lines: left });
+        texts.push(SearchedRun { half: Half::Right, lines: right });
+    }
+
     /// The rows displaying the unchanged lines `before_numbers` (their numbers before the change,
     /// those after it being `offset` further) of the file being added, whose lines before the
     /// change are `before_lines`, with their syntax colors from `colors`, and a line number column
@@ -1708,23 +1875,28 @@ impl<'a> Rows<'a> {
             let left = half(text, Version::Before, before_number, left_width)?;
             let right = half(text, Version::After, after_number, right_width)?;
             let len = left.len().max(right.len());
-            let padded = |rows: Vec<(usize, Line<'static>)>| {
+            let padded = |rows: Vec<(usize, Line<'static>, LineSources)>| {
                 rows.into_iter()
-                    .map(|(start, line)| (Some(start), line))
+                    .map(|(start, line, sources)| (Some(start), line, sources))
                     .chain(iter::repeat_with(|| {
-                        (None, filler(number_width, self.theme))
+                        (
+                            None,
+                            filler(number_width, self.theme),
+                            LineSources::default(),
+                        )
                     }))
                     .take(len)
             };
             let line_numbers = RowLineNumbers::new(Some(before_number), Some(after_number));
             rows.extend(padded(left).zip(padded(right)).map(
-                |((left_start, left), (right_start, right))| Row {
+                |((left_start, left, left_sources), (right_start, right, right_sources))| Row {
                     content: Content::Split { left, right },
                     line_index: self.lines_count + index,
                     anchor_offset: AnchorOffset::Split { left: left_start, right: right_start },
                     revision_index: self.revision_index,
                     file_index: self.file_index,
                     line_numbers,
+                    sources: RowSources { left: left_sources, right: right_sources },
                 },
             ));
         }
@@ -1856,7 +2028,7 @@ impl<'a> Rows<'a> {
                     self.theme,
                 )?
                 .into_iter()
-                .map(|(start, line)| (Some(start), line))
+                .map(|(start, line, sources)| (Some(start), line, sources))
                 .collect())
             })
         };
@@ -1877,12 +2049,18 @@ impl<'a> Rows<'a> {
             };
         // The rows of a line moved to (or from) another hunk on `side`, below `fillers_count` rows
         // with its background.
-        let below = |rows: Vec<(Option<usize>, Line<'static>)>, fillers_count, side: Side| {
+        let below = |rows: Vec<HalfRow>, fillers_count, side: Side| {
             let background = side.moved_across_hunks(self.theme).line;
-            iter::repeat_with(|| (None, filler(number_width, self.theme).style(background)))
-                .take(fillers_count)
-                .chain(rows)
-                .collect::<Vec<_>>()
+            iter::repeat_with(|| {
+                (
+                    None,
+                    filler(number_width, self.theme).style(background),
+                    LineSources::default(),
+                )
+            })
+            .take(fillers_count)
+            .chain(rows)
+            .collect::<Vec<_>>()
         };
         let mut previous_copies = (None, None);
         let mut lines = pairs
@@ -1933,10 +2111,14 @@ impl<'a> Rows<'a> {
             .enumerate()
             .flat_map(|(index, (left, right))| {
                 let len = left.len().max(right.len());
-                let padded = |rows: Vec<(Option<usize>, Line<'static>)>| {
+                let padded = |rows: Vec<HalfRow>| {
                     rows.into_iter()
                         .chain(iter::repeat_with(|| {
-                            (None, filler(number_width, self.theme))
+                            (
+                                None,
+                                filler(number_width, self.theme),
+                                LineSources::default(),
+                            )
                         }))
                         .take(len)
                 };
@@ -1946,14 +2128,25 @@ impl<'a> Rows<'a> {
                 let line_numbers = pairs_numbers.get(index).copied().unwrap_or_default();
                 padded(left)
                     .zip(padded(right))
-                    .map(move |((left_start, left), (right_start, right))| Row {
-                        content: Content::Split { left, right },
-                        line_index,
-                        anchor_offset: AnchorOffset::Split { left: left_start, right: right_start },
-                        revision_index,
-                        file_index,
-                        line_numbers,
-                    })
+                    .map(
+                        move |(
+                            (left_start, left, left_sources),
+                            (right_start, right, right_sources),
+                        )| {
+                            Row {
+                                content: Content::Split { left, right },
+                                line_index,
+                                anchor_offset: AnchorOffset::Split {
+                                    left: left_start,
+                                    right: right_start,
+                                },
+                                revision_index,
+                                file_index,
+                                line_numbers,
+                                sources: RowSources { left: left_sources, right: right_sources },
+                            }
+                        },
+                    )
                     .collect::<Vec<_>>()
             })
             .collect())
@@ -2005,12 +2198,33 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
-    /// Add the lines of `body` (a commit message without its subject), below a blank line.
+    /// Add the lines of `body` (a commit message without its subject), below a blank line. They
+    /// are searched as a run, whose paragraphs are its runs of lines that are not blank.
     fn body(&mut self, body: &str) -> Result<(), TooNarrow> {
         if body.is_empty() {
             return Ok(());
         }
         self.blank();
+        if let Some(texts) = &mut self.texts {
+            let lines: Vec<_> = body.split_terminator('\n').collect();
+            let is_blank =
+                |index: usize| lines.get(index).is_none_or(|line| line.trim().is_empty());
+            texts.push(SearchedRun {
+                half: Half::Whole,
+                lines: lines
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| SearchedLine {
+                        line_index: self.lines_count + index,
+                        text: line.to_string(),
+                        joins_next: !is_blank(index) && !is_blank(index + 1),
+                        continuation_start_len: line.len() - line.trim_start().len(),
+                    })
+                    .collect(),
+            });
+            self.lines_count += lines.len();
+            return Ok(());
+        }
         // Unlike `str::lines()`, a carriage return ending a line is kept, to be displayed.
         body.split_terminator('\n')
             .try_for_each(|line| self.text(&[Part::content(line, Style::new())], Breaks::Words))
@@ -2029,6 +2243,8 @@ impl<'a> Rows<'a> {
             .as_ref()
             .and_then(|revision_syntax| revision_syntax.ignored_lens.as_ref());
         self.moves = match (self.layout, self.syntax) {
+            // The searched lines don't depend on the moved lines.
+            _ if self.texts.is_some() => None,
             // Without syntax, no file has a grammar: the moved lines are known at once.
             (Some(layout), None) => Some(layout.moves(files, /* ignored_lens */ None)),
             (Some(layout), Some(_)) => ignored_lens.map(|lens| layout.moves(files, Some(lens))),
@@ -2447,7 +2663,7 @@ impl HunkMoves<'_> {
                     let (_, last) = self.run_end(line_index, copy);
                     let path = self.path_row(copy, &last, style, number_width, text_width, theme);
                     let number = self.run_start_number(line_index, copy, displayed.as_ref());
-                    (Some((None, path)), number)
+                    (Some((None, path, LineSources::default())), number)
                 };
                 displayed = Some(DisplayedCopy { lines: copy.clone(), number });
                 let copy_text = self.text(copy[0]);
@@ -2470,7 +2686,11 @@ impl HunkMoves<'_> {
                 )?;
                 Ok(path
                     .into_iter()
-                    .chain(copy_rows.into_iter().map(|(_, line)| (None, line)))
+                    .chain(
+                        copy_rows
+                            .into_iter()
+                            .map(|(_, line, _)| (None, line, LineSources::default())),
+                    )
                     .collect::<Vec<_>>())
             })
             .collect::<Result<Vec<_>, TooNarrow>>()?;
@@ -2607,7 +2827,7 @@ impl HunkMoves<'_> {
             })
             .find(|rows| rows.len() == 1)
             .and_then(|rows| rows.into_iter().next())
-            .map_or_else(Vec::new, |(_, _, spans)| spans);
+            .map_or_else(Vec::new, |row| row.spans);
         let background = copy_style
             .line
             .bg
@@ -2695,7 +2915,8 @@ impl Side {
 /// The rows of a half displaying the copies of the lines a moved line is matched with.
 #[derive(Default)]
 struct CopyRows {
-    rows: Vec<(Option<usize>, Line<'static>)>,
+    /// Their text is not searched: their spans have no sources.
+    rows: Vec<HalfRow>,
     /// The number of path rows above the first copy, beside which the moved line is padded.
     path_rows_count: usize,
     /// The last merged copy, continued without path row by a merged copy of the next line.
@@ -2723,10 +2944,14 @@ fn continues(copy: &[LineId], previous: &[LineId]) -> bool {
         })
 }
 
+/// A row of a half of a split row, with the position of its first character in its line (`None`
+/// for a padding row), and what text of the line its spans display.
+type HalfRow = (Option<usize>, Line<'static>, LineSources);
+
 /// `rows`, with the positions of their first characters as optional.
-fn with_starts(rows: Vec<(usize, Line<'static>)>) -> Vec<(Option<usize>, Line<'static>)> {
+fn with_starts(rows: Vec<(usize, Line<'static>, LineSources)>) -> Vec<HalfRow> {
     rows.into_iter()
-        .map(|(start, line)| (Some(start), line))
+        .map(|(start, line, sources)| (Some(start), line, sources))
         .collect()
 }
 
@@ -2817,6 +3042,72 @@ pub fn revision_rows(
     rows.folding = folding;
     rows.revision(revision)?;
     Ok((rows.rows, rows.lines_count))
+}
+
+/// A line of a revision whose text is searched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchedLine {
+    /// See [`Row::line_index`].
+    pub line_index: usize,
+    /// The displayed line, before its invisible characters are replaced: the positions of the
+    /// sources of the rows (see [`Row::sources`]) are in it.
+    pub text: String,
+    /// Whether it and the next line of its run are lines of one paragraph or one statement (see
+    /// [`DiffLine::joins_next`]).
+    pub joins_next: bool,
+    /// The length of its start ignored when it continues the previous line of its run (see
+    /// [`DiffLine::continuation_start_len`]).
+    pub continuation_start_len: usize,
+}
+
+impl SearchedLine {
+    /// The line `text`, of index `line_index`, joining no line.
+    fn alone(line_index: usize, text: String) -> Self {
+        Self {
+            line_index,
+            joins_next: false,
+            continuation_start_len: text.len() - text.trim_start().len(),
+            text,
+        }
+    }
+}
+
+/// Consecutive lines displayed in the same half of their rows (like a version of the lines of a
+/// hunk), that a match can span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchedRun {
+    pub half: Half,
+    pub lines: Vec<SearchedLine>,
+}
+
+/// The searched lines of `revision`, the revision `revision_index`, shown as `folding` says (see
+/// [`revision_rows()`]), in runs: the shown lines, but the separators, the blank lines, the rules,
+/// the lines that are only markup (like [`NO_CHANGES`]) and the copies of the moved lines. A
+/// carriage return ending a line is part of it if it is displayed.
+#[allow(clippy::too_many_arguments)]
+pub fn revision_texts(
+    revision: &Revision,
+    revision_index: usize,
+    folding: &RevisionFolding,
+    pairs_cache: &PairsCache,
+    theme: &Theme,
+    dates: &DateDisplay,
+) -> Vec<SearchedRun> {
+    let cancellation = AtomicBool::new(false);
+    let mut rows = Rows::new(
+        /* width */ 0,
+        /* left_width */ 0,
+        theme,
+        dates,
+        &cancellation,
+    );
+    rows.pairs_cache = Some(pairs_cache);
+    rows.revision_index = revision_index;
+    rows.folding = folding;
+    rows.texts = Some(Vec::new());
+    rows.revision(revision)
+        .expect("nothing is wrapped, and nothing cancels it");
+    rows.texts.expect("only the texts are built")
 }
 
 /// Estimated number of lines of `revision`, shown as `folding` says (see [`Row::line_index`]),
@@ -2913,6 +3204,111 @@ pub struct RowsView<'a> {
     pub theme: &'a Theme,
     /// Used only with `revisions` and `theme`.
     pub sticky_file_name_cache: &'a mut StickyFileNameCache,
+    pub search_marks: &'a SearchMarks,
+}
+
+/// A part of a line highlighted as a match of the search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMark {
+    pub half: Half,
+    /// In bytes, in the line (see [`SearchedLine::text`]).
+    pub range: Range<usize>,
+    /// Whether the match starts on the row of the cursor.
+    pub is_current: bool,
+}
+
+/// By row index, the parts of its line highlighted as matches of the search.
+pub type SearchMarks = BTreeMap<usize, Vec<SearchMark>>;
+
+/// `line`, whose spans display the text `sources` says of their line, with the text `marks` (in
+/// bytes, in the line) patched with their style. A span whose text isn't its source (like a
+/// replaced invisible character) is patched whole if a mark covers a part of its source.
+fn marked(
+    line: &Line<'static>,
+    sources: &LineSources,
+    marks: &[(Range<usize>, Style)],
+) -> Line<'static> {
+    let spans = line.spans.iter().enumerate().flat_map(|(index, span)| {
+        let Some(source) = index
+            .checked_sub(sources.first_span_index)
+            .and_then(|source_index| sources.ranges.get(source_index))
+        else {
+            return vec![span.clone()];
+        };
+        let overlapping: Vec<_> = marks
+            .iter()
+            .filter(|(range, _)| range.start < source.end && source.start < range.end)
+            .collect();
+        if overlapping.is_empty() {
+            return vec![span.clone()];
+        }
+        let text = span.content.as_ref();
+        let is_source = text.len() == source.len();
+        // The boundaries of the marks in the text of the span.
+        let mut boundaries: Vec<_> = [0, text.len()]
+            .into_iter()
+            .chain(overlapping.iter().flat_map(|(range, _)| {
+                [range.start, range.end]
+                    .map(|boundary| boundary.clamp(source.start, source.end) - source.start)
+            }))
+            .filter(|&boundary| {
+                (is_source && text.is_char_boundary(boundary))
+                    || boundary == 0
+                    || boundary == text.len()
+            })
+            .collect();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        boundaries
+            .windows(2)
+            .map(|bounds| {
+                let (start, end) = (bounds[0], bounds[1]);
+                let style = overlapping
+                    .iter()
+                    .filter(|(range, _)| {
+                        !is_source
+                            || (range.start < source.start + end
+                                && source.start + start < range.end)
+                    })
+                    .fold(span.style, |style, (_, mark_style)| {
+                        style.patch(*mark_style)
+                    });
+                Span::styled(text[start..end].to_string(), style)
+            })
+            .collect()
+    });
+    Line::from(spans.collect::<Vec<_>>()).style(line.style)
+}
+
+impl Row {
+    /// The content of the row, with the parts of its line `marks` highlighted with the styles of
+    /// the matches of `theme`.
+    fn marked_content(&self, marks: &[SearchMark], theme: &Theme) -> Content {
+        let styled = |half: Half| -> Vec<(Range<usize>, Style)> {
+            marks
+                .iter()
+                .filter(|mark| mark.half == half)
+                .map(|mark| {
+                    let style = if mark.is_current {
+                        theme.current_search_match
+                    } else {
+                        theme.search_match
+                    };
+                    (mark.range.clone(), style)
+                })
+                .collect()
+        };
+        match &self.content {
+            Content::Text(line) => {
+                Content::Text(marked(line, &self.sources.left, &styled(Half::Whole)))
+            }
+            Content::Split { left, right } => Content::Split {
+                left: marked(left, &self.sources.left, &styled(Half::Left)),
+                right: marked(right, &self.sources.right, &styled(Half::Right)),
+            },
+            Content::Rule(_) => self.content.clone(),
+        }
+    }
 }
 
 impl RowsView<'_> {
@@ -2960,12 +3356,20 @@ impl RowsView<'_> {
 
 impl Widget for RowsView<'_> {
     fn render(mut self, area: Rect, buf: &mut Buffer) {
+        let top = self.viewport.top;
         self.rows
-            .range(self.viewport.top..self.viewport.top + usize::from(area.height))
+            .range(top..top + usize::from(area.height))
             .zip(area.top()..area.bottom())
-            .for_each(|(row, y)| {
-                row.content
-                    .render(Rect { y, height: 1, ..area }, self.left_width, buf);
+            .enumerate()
+            .for_each(|(screen_row, (row, y))| {
+                let area = Rect { y, height: 1, ..area };
+                match self.search_marks.get(&(top + screen_row)) {
+                    Some(marks) => {
+                        row.marked_content(marks, self.theme)
+                            .render(area, self.left_width, buf)
+                    }
+                    None => row.content.render(area, self.left_width, buf),
+                }
             });
         if let Some(header) = sticky_header(self.rows, self.viewport, area.height.into()) {
             self.render_sticky_header(header, area, buf);
@@ -3078,51 +3482,111 @@ pub struct StatusBar<'a> {
     /// Displayed in place of the space before the mode name, while work runs in the background.
     pub spinner: Option<&'static str>,
     /// Displayed after the mode, and a blank column. It is cropped, and its last column displays
-    /// `…`, if it doesn't fit before a blank column and the percentage.
+    /// `…`, if it doesn't fit before a blank column and the right end.
     pub content: Line<'static>,
+    /// The column of the terminal cursor in [`Self::content`], if it is displayed: the content
+    /// is then cropped on the left, if needed, so that it is displayed.
+    pub content_cursor: Option<usize>,
+    /// The number of the match the cursor is on among the matches of the search, displayed before
+    /// the percentage, and a blank column, if it fits.
+    pub match_count: Option<String>,
     /// Position of the cursor among the rows, displayed right-aligned on the last
     /// [`PERCENTAGE_WIDTH`] columns. Hidden if it doesn't fit after the mode and a blank column.
     pub percentage: Option<Percentage>,
     pub theme: &'a Theme,
 }
 
-impl Widget for StatusBar<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl StatusBar<'_> {
+    /// The mode name, the width of the content, the right end, and the number of columns cropped
+    /// at the start of the content, on the status bar `area`.
+    fn layout(&self, area: Rect) -> (Span<'static>, usize, String, usize) {
         let style = match self.mode {
             Mode::Review => self.theme.review_mode,
+            Mode::Search => self.theme.search_mode,
         };
         let mode = Span::styled(
             format!("{}{} ", self.spinner.unwrap_or(" "), self.mode.name()),
             style,
         );
         let after_mode_width = usize::from(area.width).saturating_sub(mode.width() + 1);
-        let percentage = self
-            .percentage
-            .filter(|_| after_mode_width >= PERCENTAGE_WIDTH);
-        let content_width = if percentage.is_some() {
-            // A blank column between the content and the percentage.
-            after_mode_width.saturating_sub(PERCENTAGE_WIDTH + 1)
-        } else {
-            after_mode_width
-        };
-        let mut spans = vec![mode, Span::raw(" ")];
-        spans.extend(cropped(self.content, content_width).spans);
-        Line::from(spans)
-            .style(self.theme.status_bar)
-            .render(area, buf);
-        if let Some(percentage) = percentage {
-            let width = u16::try_from(PERCENTAGE_WIDTH).expect("PERCENTAGE_WIDTH fits in u16");
+        let percentage = self.percentage.map(|percentage| {
             let text = match percentage {
                 Percentage::Exact(percent) => format!("{percent}%"),
                 Percentage::Estimated(percent) => format!("~{percent}%"),
             };
-            Span::styled(
-                format!("{text:>PERCENTAGE_WIDTH$}"),
-                self.theme.status_bar_content,
-            )
-            .render(Rect { x: area.right() - width, width, ..area }, buf);
+            format!("{text:>PERCENTAGE_WIDTH$}")
+        });
+        let right_end = [self.match_count.clone(), percentage]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let right_end = if right_end.width() <= after_mode_width {
+            right_end
+        } else {
+            String::new()
+        };
+        let content_width = if right_end.is_empty() {
+            after_mode_width
+        } else {
+            // A blank column between the content and the right end.
+            after_mode_width.saturating_sub(right_end.width() + 1)
+        };
+        let cropped_columns_count = self
+            .content_cursor
+            .map_or(0, |cursor| (cursor + 1).saturating_sub(content_width));
+        (mode, content_width, right_end, cropped_columns_count)
+    }
+
+    /// The position of the terminal cursor on the status bar `area`, if it is displayed.
+    pub fn cursor_position(&self, area: Rect) -> Option<Position> {
+        let cursor = self.content_cursor?;
+        let (mode, _, _, cropped_columns_count) = self.layout(area);
+        let x = usize::from(area.x) + mode.width() + 1 + cursor - cropped_columns_count;
+        Some(Position::new(u16::try_from(x).ok()?, area.y))
+    }
+}
+
+impl Widget for StatusBar<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let (mode, content_width, right_end, cropped_columns_count) = self.layout(area);
+        let mut spans = vec![mode, Span::raw(" ")];
+        let content = left_cropped(self.content, cropped_columns_count);
+        spans.extend(cropped(content, content_width).spans);
+        Line::from(spans)
+            .style(self.theme.status_bar)
+            .render(area, buf);
+        if !right_end.is_empty() {
+            let width = u16::try_from(right_end.width()).unwrap_or(area.width);
+            Span::styled(right_end, self.theme.status_bar_content)
+                .render(Rect { x: area.right() - width, width, ..area }, buf);
         }
     }
+}
+
+/// `line` without its first `columns_count` columns.
+fn left_cropped(line: Line<'static>, columns_count: usize) -> Line<'static> {
+    if columns_count == 0 {
+        return line;
+    }
+    let mut skipped = 0;
+    let spans: Vec<_> = line
+        .spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .chars()
+                .map(|c| (c, span.style))
+                .collect::<Vec<_>>()
+        })
+        .skip_while(|(c, _)| {
+            let skip = skipped < columns_count;
+            skipped += c.width().unwrap_or(0);
+            skip
+        })
+        .map(|(c, style)| Span::styled(c.to_string(), style))
+        .collect();
+    Line::from(spans).style(line.style)
 }
 
 /// Position of the cursor among the rows, in percent, rounded down.
@@ -3340,7 +3804,7 @@ impl Widget for ErrorModalView<'_> {
             .unwrap_or_default();
         let content_width = rows
             .iter()
-            .map(|(_, columns_count, _)| *columns_count)
+            .map(|row| row.columns_count)
             .chain([title.width(), close.width()])
             .max()
             .unwrap_or(0)
@@ -3368,8 +3832,8 @@ impl Widget for ErrorModalView<'_> {
         block.render(error_modal_area, buf);
         rows.into_iter()
             .zip(inner.top()..inner.bottom())
-            .for_each(|((_, _, spans), y)| {
-                buf.set_line(inner.x, y, &Line::from(spans), inner.width);
+            .for_each(|(row, y)| {
+                buf.set_line(inner.x, y, &Line::from(row.spans), inner.width);
                 if inner.width > 0 {
                     mark_left_to_right(buf, inner.x, y);
                 }
@@ -3755,10 +4219,25 @@ pub fn previous_file_or_revision(rows: &DisplayedRows, row_index: usize, count: 
         .unwrap_or(row_index)
 }
 
+/// What the search displays.
+#[derive(Debug, Default)]
+pub struct SearchDisplay {
+    pub marks: SearchMarks,
+    /// The search line in search mode, with the column of the terminal cursor in it.
+    pub line: Option<(Line<'static>, usize)>,
+    /// Displayed in the status bar instead of the revision the cursor is on.
+    pub message: Option<Line<'static>>,
+    /// The number of the match the cursor is on, and the number of matches.
+    pub match_count: Option<String>,
+}
+
 /// Draw `rows` (displaying `revisions`, their split rows having a left half `left_width` columns
-/// wide), with the status bar on the last line of the screen, and `error_modal` over them. The status bar displays the revision the cursor is on, or the number
-/// `pending_count` while there is one, then the position of the cursor in percent, estimated
-/// with `lines_counts` until the rows of all the revisions are built (see [`percentage()`]).
+/// wide), with the matches of the search highlighted as `search` says, the status bar on the last
+/// line of the screen, and `error_modal` over them. The status bar displays the search line in
+/// search mode, or the number `pending_count` while there is one, or the message of the search,
+/// or the revision the cursor is on; then the match count of the search, and the position of the
+/// cursor in percent, estimated with `lines_counts` until the rows of all the revisions are built
+/// (see [`percentage()`]).
 ///
 /// `viewport` is first scrolled like [`Viewport::fit_or_pin()`] with `pinned_screen_row`.
 /// `sticky_file_name_cache` must be used only with `revisions` and `theme`.
@@ -3774,6 +4253,7 @@ pub fn draw(
     mode: Mode,
     spinner: Option<&'static str>,
     pending_count: Option<usize>,
+    search: &SearchDisplay,
     error_modal: Option<&ErrorModal>,
     theme: &Theme,
     sticky_file_name_cache: &mut StickyFileNameCache,
@@ -3797,26 +4277,38 @@ pub fn draw(
             left_width,
             theme,
             sticky_file_name_cache,
+            search_marks: &search.marks,
         },
         rows_area,
     );
-    let content = if let Some(count) = pending_count {
-        pending_count_status(count, theme)
+    let (content, content_cursor) = if let Some((line, cursor)) = &search.line {
+        (line.clone(), Some(*cursor))
+    } else if let Some(count) = pending_count {
+        (pending_count_status(count, theme), None)
+    } else if let Some(message) = &search.message {
+        (message.clone(), None)
     } else if revisions.is_empty() {
-        Line::default()
+        (Line::default(), None)
     } else {
-        revision_status(revisions, revision_index(rows, viewport.cursor), theme)
+        (
+            revision_status(revisions, revision_index(rows, viewport.cursor), theme),
+            None,
+        )
     };
-    frame.render_widget(
-        StatusBar {
-            mode,
-            spinner,
-            content,
-            percentage: percentage(rows, viewport.cursor, lines_counts),
-            theme,
-        },
-        status_bar,
-    );
+    let status = StatusBar {
+        mode,
+        spinner,
+        content,
+        content_cursor,
+        match_count: search.match_count.clone(),
+        percentage: percentage(rows, viewport.cursor, lines_counts),
+        theme,
+    };
+    let cursor_position = status.cursor_position(status_bar);
+    frame.render_widget(status, status_bar);
+    if let Some(position) = cursor_position {
+        frame.set_cursor_position(position);
+    }
     if let Some(error_modal) = error_modal {
         frame.render_widget(ErrorModalView { error_modal, theme }, frame.area());
     }
@@ -3912,6 +4404,7 @@ mod tests {
             revision_index: 0,
             file_index: None,
             line_numbers: RowLineNumbers::default(),
+            sources: RowSources::default(),
         }
     }
 
@@ -3940,7 +4433,7 @@ mod tests {
 
     /// The header of `commit`, on a single row.
     fn header(commit: &Commit, theme: &Theme) -> Line<'static> {
-        let (_, _, spans) = wrapped(
+        let WrappedRow { spans, .. } = wrapped(
             &header_parts(commit, theme, &DateDisplay::for_snapshots()),
             Breaks::Words,
             FinalCr::Shown,
@@ -4130,6 +4623,7 @@ mod tests {
                     Mode::Review,
                     /* spinner */ None,
                     pending_count,
+                    &SearchDisplay::default(),
                     error_modal,
                     theme,
                     &mut StickyFileNameCache::default(),
@@ -7209,11 +7703,93 @@ mod tests {
             mode: Mode::Review,
             spinner: None,
             content: Line::raw(content.to_string()),
+            content_cursor: None,
+            match_count: None,
             percentage,
             theme: &Theme::monochrome(),
         }
         .render(area, &mut buf);
         buffer_row(&buf, /* y */ 0)
+    }
+
+    #[test]
+    fn match_count_is_displayed_before_the_percentage() {
+        let area = Rect::new(
+            /* x */ 0, /* y */ 0, /* width */ 30, /* height */ 1,
+        );
+        let mut buf = Buffer::empty(area);
+        StatusBar {
+            mode: Mode::Review,
+            spinner: None,
+            content: Line::raw("abc"),
+            content_cursor: None,
+            match_count: Some("2/7…".to_string()),
+            percentage: Some(Percentage::Exact(42)),
+            theme: &Theme::monochrome(),
+        }
+        .render(area, &mut buf);
+        assert_eq!(
+            buffer_row(&buf, /* y */ 0),
+            " Review  abc         2/7…  42%"
+        );
+    }
+
+    #[test]
+    fn search_line_is_cropped_on_the_left_to_display_its_cursor() {
+        let area = Rect::new(
+            /* x */ 0, /* y */ 0, /* width */ 14, /* height */ 1,
+        );
+        let mut buf = Buffer::empty(area);
+        let status_bar = StatusBar {
+            mode: Mode::Search,
+            spinner: None,
+            content: Line::raw("/abcdefgh"),
+            // After the last character.
+            content_cursor: Some(9),
+            match_count: None,
+            percentage: None,
+            theme: &Theme::monochrome(),
+        };
+        let cursor = status_bar.cursor_position(area);
+        status_bar.render(area, &mut buf);
+        assert_eq!(buffer_row(&buf, /* y */ 0), " Search  efgh");
+        assert_eq!(cursor, Some(Position::new(/* x */ 13, /* y */ 0)));
+    }
+
+    #[test]
+    #[expect(clippy::single_range_in_vec_init, reason = "a list of ranges")]
+    fn marks_patch_the_style_of_their_part_of_the_line() {
+        let line = Line::from(vec![Span::raw(" 1 "), Span::raw("abcdef")]);
+        let sources = LineSources { first_span_index: 1, ranges: vec![0..6] };
+        let underlined = Style::new().underlined();
+        let marked = marked(&line, &sources, &[(2..4, underlined)]);
+        let styled: Vec<_> = marked
+            .spans
+            .iter()
+            .map(|span| (span.content.as_ref(), span.style == underlined))
+            .collect();
+        assert_eq!(
+            styled,
+            [(" 1 ", false), ("ab", false), ("cd", true), ("ef", false)]
+        );
+    }
+
+    #[test]
+    fn a_mark_patches_the_whole_span_replacing_its_text() {
+        // A tab displayed as 4 columns.
+        let line = Line::from(vec![Span::raw("a"), Span::raw("→   ")]);
+        let sources = LineSources {
+            first_span_index: 0,
+            ranges: vec![0..1, 1..2],
+        };
+        let underlined = Style::new().underlined();
+        let marked = marked(&line, &sources, &[(1..2, underlined)]);
+        let styled: Vec<_> = marked
+            .spans
+            .iter()
+            .map(|span| (span.content.as_ref(), span.style == underlined))
+            .collect();
+        assert_eq!(styled, [("a", false), ("→   ", true)]);
     }
 
     #[test]
@@ -7226,6 +7802,8 @@ mod tests {
             mode: Mode::Review,
             spinner: Some("⠷"),
             content: Line::default(),
+            content_cursor: None,
+            match_count: None,
             percentage: None,
             theme: &Theme::monochrome(),
         }
@@ -7818,6 +8396,7 @@ mod tests {
             left_width: fifty_fifty_left_width(area.width),
             theme,
             sticky_file_name_cache,
+            search_marks: &SearchMarks::new(),
         }
         .render(area, &mut buf);
         without_left_to_right_marks(&buf)

@@ -227,9 +227,13 @@ Review mode:
 - `c` enters comment mode / `C` with the external editor
 
 - `/` starts search mode
-- `?` starts search mode in reverse order
-- `n`/`p` jumps to the next/previous item matching the search pattern
-- `ctrl+l` clear the screen including all search results
+- `?` starts search mode backward
+- `n`/`p` (or `n`/`N`) jump to the next/previous match and put it in the middle of the screen,
+  `no more matches` after the last/first one
+- `/` or `?` then `enter` with an empty pattern shows the last results again
+- While the cursor waits for a search result, `ctrl+c` cancels the search and the cursor stays
+- `ctrl+l` (or `escape`) clears the screen and hides the match highlights and count; `n`/`p`
+  show them again
 
 - `ctrl+z` put the application in the background
 - `q`/`ctrl+c` quit after a confirmation dialog if the currently saved state doesn’t match the
@@ -281,23 +285,29 @@ Comment mode:
 
 Search mode:
 
-- It’s a one-line editable area inside the status bar
-- It uses perl regex, in smartcase by default
-- an initial `\I` forces to ignore case, `\C` to match the case, `\S` to use smartcase
-- an initial `\R` forces regex use, `\L` a literal search
-- both of the above settings can be combined. If the first character of the search pattern is a `\`
-  it should be doubled
-- search is incremental, highlight all results, and automatically move the screen to the
-  next/previous match (if it was started with `/` or `?`)
-- Search ignores the replacements of the invisible characters
+- It’s a one-line editable area in the status bar, colored by syntax, followed by any error
+- Fuzzy by default: the characters in order, with any gaps; `\` gives a character its regex
+  meaning
+- An initial `\R` forces regex (Perl syntax), `\F` fixed text, `\Z` fuzzy; `\I` ignores case,
+  `\C` matches it, `\S` uses smartcase (default). They can be combined; `\\` starts with a `\`
+- In fuzzy and fixed modes, a space also matches a line break inside a paragraph (comments and
+  strings included) or a statement, but not between a block's header and its body
+- In regex mode, a match can span the shown lines of one side: `\s` matches one or more
+  whitespace characters, and after a line break also the indentation and comment marker of the
+  next line; `\n` the same, but the whitespace must contain a line break
+- Incremental: while typing, matches are highlighted and the screen moves to the next one (the
+  previous one after `?`), without slowing typing down
+- Only shown content is searched, without the replacements of invisible characters
+- The status bar shows the match number and count before the percentage
 
-- `enter` save the current search pattern and return to review mode
-- `escape` doesn’t save the current search pattern, move back the cursor and screen position to what
-  it was before the search
-- `up`/`down` restore the previous/next search pattern
-- default emacs style editing works: `left`/`right`, `ctrl+w`/`alt+d`, `ctrl+b`/`ctrl+f`,
-  `alt+b`/`alt+f`, `ctrl+d`/`ctrl+h`, …
-- `alt+e` open the search pattern in the external editor
+- `enter` saves the pattern and returns to review mode
+- `escape` (or `ctrl+c`) doesn’t save the pattern, and moves the cursor and the screen back to
+  where they were before the search
+- `up`/`down` or `ctrl+p`/`ctrl+n` restore the previous/next pattern, `alt+<`/`alt+>` the
+  oldest/newest; the history is kept between sessions, and right after startup `n`/`N`/`p` use
+  the last pattern of the previous session
+- readline's editing keys
+- `alt+e` opens the pattern in the external editor; newlines become spaces, as when pasting
 
 Command mode:
 
@@ -427,7 +437,7 @@ Settings
 - A warning is displayed if an unknown key is used (displaying both the faulty key and its value)
 
 - There is a named action for each shortcut, and all of them can be remapped (and unmapped).
-- Incremental search can be toggled off
+- `incremental-search`: true
 - `scrolloff`: 5
     - The top `scrolloff` rows of the screen and the bottom `scrolloff` ones are inside the
     scrolloff margins
@@ -438,8 +448,10 @@ Settings
     scrolloff margins
     - Setting the cursor position ignores the scrolloff
 - external editor (by default `$VISUAL`, then `$EDITOR`) can be changed
-- search case setting can be set to smartcase (default), ignorecase, and noignorecase
-- search pattern setting can be set to perl regex (default) or literal
+- `search-case`: smartcase (default), ignorecase, noignorecase
+- `search-pattern`: fuzzy (default), regex, fixed
+- `search-result-direction`: `fixed` (default: `n` next, `p` previous) | `search-direction`
+  (`n` goes in the direction of `/` or `?`)
 - embedded editor style can be set to vim (default) / emacs / CUA / helix
 - tab width is 4 spaces by default
 - theme has light, dark, and monochrome variant (terminal theme by default, dark otherwise)
@@ -623,6 +635,8 @@ Colorscheme
 -----------
 
 - The syntax colors come from a helix theme (setting `syntax-theme`)
+- Matches use the theme's `ui.selection` color, the current match `ui.selection.primary`
+  (monochrome: underline / reverse)
 - The line between revisions is red (TODO: make it configurable, ideally re-use something from git
   colorscheme that would make sense)
 - `$hash`, `$author`, `$date`, `$tags` and `$branches` use git coloration

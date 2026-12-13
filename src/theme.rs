@@ -99,6 +99,13 @@ impl MoveStyle {
 
 const MONOCHROME_MOVE: MoveStyle = MoveStyle { line: Style::new(), number: Style::new() };
 
+/// The matches of the search without color, also without the colors of the theme of the syntax
+/// colors (see [`Theme::with_search_colors()`]).
+const MONOCHROME_SEARCH_MATCH: Style = Style::new().add_modifier(Modifier::UNDERLINED);
+
+/// The matches of the search starting on the row of the cursor, without color.
+const MONOCHROME_CURRENT_SEARCH_MATCH: Style = Style::new().add_modifier(Modifier::REVERSED);
+
 /// All the styles used by the rendering, and the markers of the modified lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
@@ -158,6 +165,12 @@ pub struct Theme {
     pub cursor_shade: Shade,
     /// The name of the review mode, in the status bar.
     pub review_mode: Style,
+    /// The name of the search mode, in the status bar.
+    pub search_mode: Style,
+    /// The text of the matches of the search, patching its style.
+    pub search_match: Style,
+    /// The text of the matches starting on the row of the cursor, patching its style.
+    pub current_search_match: Style,
     /// The status bar, behind the mode, the blank column after it and the content.
     pub status_bar: Style,
     /// The content of the status bar, after the mode.
@@ -174,6 +187,23 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The theme, whose matches of the search have the background `selection`, and those starting
+    /// on the row of the cursor `primary_selection`: like in monochrome without them.
+    pub fn with_search_colors(
+        self,
+        selection: Option<Color>,
+        primary_selection: Option<Color>,
+    ) -> Self {
+        Self {
+            search_match: selection.map_or(MONOCHROME_SEARCH_MATCH, |color| Style::new().bg(color)),
+            current_search_match: primary_selection
+                .map_or(MONOCHROME_CURRENT_SEARCH_MATCH, |color| {
+                    Style::new().bg(color)
+                }),
+            ..self
+        }
+    }
+
     /// The colors of git and of `delta` by default, for a dark background.
     pub fn dark() -> Self {
         Self {
@@ -229,6 +259,13 @@ impl Theme {
             cursor: Style::new().bg(Color::Indexed(235)),
             cursor_shade: Shade::Lighter,
             review_mode: Style::new().fg(Color::Black).bg(Color::Blue).bold(),
+            // Honey.
+            search_mode: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Rgb(0xeb, 0xa9, 0x37))
+                .bold(),
+            search_match: MONOCHROME_SEARCH_MATCH,
+            current_search_match: MONOCHROME_CURRENT_SEARCH_MATCH,
             status_bar: Style::new(),
             status_bar_content: Style::new().fg(Color::Indexed(248)),
             hidden_content: Style::new().fg(Color::Indexed(248)),
@@ -319,6 +356,9 @@ impl Theme {
             // Without background colors, the shade is never used.
             cursor_shade: Shade::Lighter,
             review_mode: Style::new().reversed().bold(),
+            search_mode: Style::new().reversed().bold(),
+            search_match: MONOCHROME_SEARCH_MATCH,
+            current_search_match: MONOCHROME_CURRENT_SEARCH_MATCH,
             status_bar: Style::new(),
             status_bar_content: Style::new(),
             hidden_content: Style::new().dim(),

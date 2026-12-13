@@ -47,7 +47,7 @@ const INSTRUCTIONS_THRESHOLD: f64 = 0.01;
 
 /// The degradation of a measure above which a remark is printed, as a fraction of its base value,
 /// and what the measure is.
-const THRESHOLDS: [(&str, f64, Kind); 12] = [
+const THRESHOLDS: [(&str, f64, Kind); 13] = [
     ("instructions", INSTRUCTIONS_THRESHOLD, Kind::Stable),
     ("cpu_time_s", 0.05, Kind::Seconds),
     ("wall_time_s", 0.05, Kind::Seconds),
@@ -58,6 +58,7 @@ const THRESHOLDS: [(&str, f64, Kind); 12] = [
     ("first_colored_screen_ms", 0.05, Kind::Milliseconds),
     ("whole_content_parsed_ms", 0.05, Kind::Milliseconds),
     ("longest_refresh_ms", 0.05, Kind::Milliseconds),
+    ("longest_search_jump_ms", 0.05, Kind::Milliseconds),
     // The fastest time of a bench, a wall time.
     ("fastest_s", 0.05, Kind::Seconds),
     // The wall time of the test suite.
@@ -121,13 +122,14 @@ impl Remark {
 const OPEN_SCENARIO: &str = "open";
 
 /// The targets of the README: the measure, the maximal value, and the scenarios it applies to.
-const TARGETS: [(&str, f64, Scenarios); 5] = [
+const TARGETS: [(&str, f64, Scenarios); 6] = [
     ("peak_memory_kb", 500.0 * 1024.0, Scenarios::All),
     ("wall_time_s", 0.2, Scenarios::Open),
     // The time to open.
     ("first_user_action_applied_ms", 1000.0, Scenarios::Open),
     ("first_full_screen_ms", 200.0, Scenarios::All),
     ("longest_refresh_ms", 500.0, Scenarios::All),
+    ("longest_search_jump_ms", 500.0, Scenarios::All),
 ];
 
 /// The scenarios a target applies to.

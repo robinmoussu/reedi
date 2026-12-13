@@ -278,6 +278,23 @@ impl Highlighting {
         &self.loader
     }
 
+    /// The syntax colors of the parts of the regular expression `regex`, in order: none unless
+    /// there is a theme and the grammar of regular expressions is built.
+    pub fn regex_colors(&self, regex: &str) -> Vec<(Range<usize>, Color)> {
+        let (Some(theme), Some(language)) = (&self.theme, self.loader.language_for_name("regex"))
+        else {
+            return Vec::new();
+        };
+        let Ok(parsed) = syntax::parse(regex, language, &self.loader, &mut BTreeSet::new()) else {
+            return Vec::new();
+        };
+        parsed
+            .foreground_spans(regex, 0..regex.len(), &self.loader, theme)
+            .into_iter()
+            .map(|span| (span.range, color(span.color)))
+            .collect()
+    }
+
     /// By line of `text`, whose parse is `parsed`, whether it joins the next line, as lines of a
     /// statement or of a paragraph (see `joins()`).
     pub fn text_joins(&self, parsed: &ParsedText, text: &str) -> Vec<bool> {
@@ -837,6 +854,15 @@ fn fetch_and_build(runtime: &Runtime, grammar: &GrammarConfiguration) -> BuildEv
         }
         Err(error) => failed(&error),
     }
+}
+
+/// The backgrounds of `ui.selection` and `ui.selection.primary` of `theme`, the colors of the
+/// matches of the search, if it has them.
+pub fn selection_colors(theme: &theme::Theme) -> (Option<Color>, Option<Color>) {
+    (
+        theme.scope_background("ui.selection").map(color),
+        theme.scope_background("ui.selection.primary").map(color),
+    )
 }
 
 /// The terminal color of the helix color `color`.

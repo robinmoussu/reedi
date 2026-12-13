@@ -1,5 +1,6 @@
 //! Replacement of the invisible characters by visible ones.
 
+use std::mem;
 use std::ops::Range;
 
 use icu_properties::CodePointSetDataBorrowed;
@@ -264,9 +265,15 @@ pub struct Pieces {
     text: String,
     /// Kind, segment index and end in `text` of each piece.
     ends: Vec<(Kind, usize, usize)>,
+    /// By piece, the position of the text it displays, in bytes, in the text of its clusters (see
+    /// [`Self::source`]).
+    sources: Vec<Range<usize>>,
     /// Index of the segment of the line the next pieces are part of. Pieces of different segments
     /// are never merged.
     pub segment_index: usize,
+    /// Position of the cluster the next pieces display, in bytes, in the text it was built from
+    /// (see [`Cluster::range`]).
+    pub source: Range<usize>,
     pub column: usize,
 }
 
@@ -276,7 +283,9 @@ impl Pieces {
         Self {
             text: String::new(),
             ends: Vec::new(),
+            sources: Vec::new(),
             segment_index: 0,
+            source: 0..0,
             column,
         }
     }
@@ -284,13 +293,17 @@ impl Pieces {
     fn push(&mut self, kind: Kind, text: &str) {
         self.column += text.width();
         self.text.push_str(text);
-        match self.ends.last_mut() {
-            Some((last_kind, last_segment_index, end))
+        match (self.ends.last_mut(), self.sources.last_mut()) {
+            (Some((last_kind, last_segment_index, end)), Some(source))
                 if *last_kind == kind && *last_segment_index == self.segment_index =>
             {
                 *end = self.text.len();
+                source.end = source.end.max(self.source.end);
             }
-            _ => self.ends.push((kind, self.segment_index, self.text.len())),
+            _ => {
+                self.ends.push((kind, self.segment_index, self.text.len()));
+                self.sources.push(self.source.clone());
+            }
         }
     }
 
@@ -298,8 +311,11 @@ impl Pieces {
         self.push(kind, c.encode_utf8(&mut [0; 4]));
     }
 
-    /// Remove the pieces, and return them with the index of their segment.
-    pub fn take(&mut self) -> Vec<(usize, Piece)> {
+    /// Remove the pieces, and return them with the index of their segment, and the position of
+    /// the text each one displays (see [`Self::source`]). Pieces of the same kind displaying
+    /// consecutive clusters of a segment are merged: the position of a piece of text spans the
+    /// replaced characters of its clusters, if any.
+    pub fn take(&mut self) -> (Vec<(usize, Piece)>, Vec<Range<usize>>) {
         let pieces = self
             .ends
             .iter()
@@ -311,12 +327,12 @@ impl Pieces {
             .collect();
         self.text.clear();
         self.ends.clear();
-        pieces
+        (pieces, mem::take(&mut self.sources))
     }
 
     /// The pieces, without the index of their segment.
     pub fn into_pieces(mut self) -> Vec<Piece> {
-        self.take().into_iter().map(|(_, piece)| piece).collect()
+        self.take().0.into_iter().map(|(_, piece)| piece).collect()
     }
 }
 

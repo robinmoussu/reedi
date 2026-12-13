@@ -54,6 +54,7 @@ changes, and with both staged and unstaged changes. On each of them:
     each user action (one key per action, a wheel turn down and up, a left click) then `q`;
   - `scroll`: `j` down the screen and 2.5 screens further, then `q`;
   - `half-page`: `d` until the last row is displayed, then `q`;
+  - `search`: `/`, a fuzzy pattern with a space, `enter`, then `n` 5 times, then `q`;
 
   the keys of `scroll` and `half-page` are replayed once the whole content is parsed
   (`--send-keys-after-parse`), every key drawn (`--draw-every-key`). Measures: instructions, CPU
@@ -61,9 +62,9 @@ changes, and with both staged and unstaged changes. On each of them:
   action applied (its result drawn; only in `open`: the longest median of the user actions, which
   `just measure` prints), to the first complete screen (the rows of all the revisions, wrapped), to
   the first colored screen (also with the syntax colors of the displayed revisions) and until the
-  whole content is parsed, and longest
-  refresh (`--timing`), the median of the 5 runs, except the longest refresh of `half-page`: for
-  each refresh, the fastest of the 5 runs, then the longest of these;
+  whole content is parsed, longest search jump (from a key to its result drawn, README target:
+  500 ms), and longest refresh (`--timing`), the median of the 5 runs, except the longest refresh
+  of `half-page`: for each refresh, the fastest of the 5 runs, then the longest of these;
 - the benchmarks, reading the repository from `$REEDI_PERFORMANCE_REPOSITORY`: the time of their
   fastest sample, which varies less than their median, their median allocations, and the fewest
   instructions executed by one of their calls, with those of the threads it starts.

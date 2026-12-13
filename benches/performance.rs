@@ -33,6 +33,7 @@ use reedi::view;
 use reedi::view::DisplayedRows;
 use reedi::view::Mode;
 use reedi::view::PairsCache;
+use reedi::view::SearchDisplay;
 use reedi::view::SplitRatio;
 use reedi::view::StickyFileNameCache;
 use reedi::viewport::Viewport;
@@ -219,6 +220,7 @@ fn draw(revisions: &Revisions, rows: &DisplayedRows, left_width: u16, screen: Sc
                 Mode::Review,
                 /* spinner */ None,
                 /* pending_count */ None,
+                &SearchDisplay::default(),
                 /* error_modal */ None,
                 &Theme::dark(),
                 &mut StickyFileNameCache::default(),

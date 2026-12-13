@@ -33,7 +33,9 @@ use nix::sys::signal;
 use nix::sys::signal::Signal;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event;
+use ratatui::crossterm::event::DisableBracketedPaste;
 use ratatui::crossterm::event::DisableMouseCapture;
+use ratatui::crossterm::event::EnableBracketedPaste;
 use ratatui::crossterm::event::EnableMouseCapture;
 use ratatui::crossterm::event::Event;
 use ratatui::crossterm::event::KeyCode;
@@ -45,6 +47,8 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal;
 use ratatui::crossterm::terminal::EnterAlternateScreen;
 use ratatui::layout::Size;
+use ratatui::style::Style;
+use ratatui::text::Line;
 use reedi_crossterm_compat::PointerShape;
 use reedi_crossterm_compat::SetPointerShape;
 use throbber_widgets_tui::Throbber;
@@ -65,6 +69,16 @@ use crate::model::HideableGroup;
 use crate::model::Revision;
 use crate::model::Revisions;
 use crate::model::Side;
+use crate::search;
+use crate::search::Direction;
+use crate::search::HistoryEntry;
+use crate::search::Pattern;
+use crate::search::ResultDirection;
+use crate::searching;
+use crate::searching::LineChange;
+use crate::searching::Search;
+use crate::searching::SearchInputs;
+use crate::searching::SearchLine;
 use crate::settings::Settings;
 use crate::state;
 use crate::state::State;
@@ -89,6 +103,7 @@ use crate::view::Mode;
 use crate::view::PairsCache;
 use crate::view::Row;
 use crate::view::RowsError;
+use crate::view::SearchDisplay;
 use crate::view::SplitRatio;
 use crate::view::StickyFileNameCache;
 use crate::viewport;
@@ -101,6 +116,9 @@ const ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How often the syntax colors computed and the grammars built in the background are checked.
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a jump to a match waits for the matches it needs before checking them again.
+const SEARCH_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// How long each symbol of the spinner is displayed.
 const SPINNER_STEP: Duration = Duration::from_millis(100);
@@ -157,6 +175,16 @@ enum Action {
     Suspend,
     /// `ctrl+l`.
     ClearScreen,
+    /// `/`.
+    SearchForward,
+    /// `?`.
+    SearchBackward,
+    /// `n`.
+    NextMatch,
+    /// `N` or `p`.
+    PreviousMatch,
+    /// `escape`.
+    HideMatches,
 }
 
 /// The number typed before a command, which repeats it (or is the row `g`, `G`, `H` and `L` go
@@ -292,7 +320,12 @@ fn navigate(
         | Action::ClearScreen
         | Action::Expand
         | Action::Collapse
-        | Action::ToggleFolding => {}
+        | Action::ToggleFolding
+        | Action::SearchForward
+        | Action::SearchBackward
+        | Action::NextMatch
+        | Action::PreviousMatch
+        | Action::HideMatches => {}
     }
 }
 
@@ -345,13 +378,15 @@ pub struct Timing {
     pub whole_content_parsed: Option<Duration>,
     /// From reading each user action until the next frame is drawn.
     pub refreshes: Vec<Duration>,
+    /// From reading each key making a jump to a match until the frame after the jump is drawn.
+    pub search_jumps: Vec<Duration>,
 }
 
 impl Timing {
     /// The durations in milliseconds, as JSON: `{"first_full_screen_ms": …,
     /// "first_user_action_applied_ms": …, "first_complete_screen_ms": …,
-    /// "first_colored_screen_ms": …, "whole_content_parsed_ms": …, "refresh_ms": […]}` (`null` for
-    /// what doesn't happen).
+    /// "first_colored_screen_ms": …, "whole_content_parsed_ms": …, "longest_search_jump_ms": …,
+    /// "refresh_ms": […]}` (`null` for what doesn't happen).
     pub fn to_json(&self) -> String {
         let milliseconds = |duration: &Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
         let first_full_screen = self
@@ -374,6 +409,11 @@ impl Timing {
             .whole_content_parsed
             .as_ref()
             .map_or("null".to_string(), milliseconds);
+        let longest_search_jump = self
+            .search_jumps
+            .iter()
+            .max()
+            .map_or("null".to_string(), milliseconds);
         let refreshes = self
             .refreshes
             .iter()
@@ -385,7 +425,8 @@ impl Timing {
              \"first_user_action_applied_ms\": {first_user_action_applied}, \
              \"first_complete_screen_ms\": {first_complete_screen}, \
              \"first_colored_screen_ms\": {first_colored_screen}, \
-             \"whole_content_parsed_ms\": {whole_content_parsed}, \"refresh_ms\": [{refreshes}]}}\n"
+             \"whole_content_parsed_ms\": {whole_content_parsed}, \
+             \"longest_search_jump_ms\": {longest_search_jump}, \"refresh_ms\": [{refreshes}]}}\n"
         )
     }
 }
@@ -455,11 +496,11 @@ pub fn run(
     let mut is_first_screen_drawn = false;
     let panic_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let _ = release_mouse();
+        let _ = release_input();
         panic_hook(info);
     }));
     let quit = |timing: Timing| {
-        let _ = release_mouse();
+        let _ = release_input();
         ratatui::restore();
         quit(timing)
     };
@@ -529,6 +570,21 @@ pub fn run(
             // Builds the missing rows of the displayed or rewrapped rows.
             let mut rows_job: Option<RowsJob> = None;
             let mut colorizer: Option<Colorizer> = None;
+            let search_inputs = SearchInputs {
+                revisions,
+                foldings: &foldings,
+                pairs_cache: &pairs_cache,
+                theme: &settings.theme,
+                dates: &settings.dates,
+            };
+            // The last search, its matches hidden until the first one.
+            let mut search: Option<Search> = None;
+            let mut search_mode: Option<SearchMode> = None;
+            let mut search_jump: Option<SearchJump> = None;
+            // Displayed in the status bar until the next key.
+            let mut search_message: Option<&'static str> = None;
+            // When the key of the last jump to a match done was read, until it is drawn.
+            let mut search_jump_read: Option<Instant> = None;
             loop {
                 let loaded_indexes = stream.try_loaded().map_err(io::Error::other)?;
                 for &revision_index in &loaded_indexes {
@@ -758,6 +814,56 @@ pub fn run(
                         )?
                     };
                 }
+                if let Some(search) = &mut search {
+                    search.poll(&foldings);
+                    if let Some(revision_index) = search.waiting_for() {
+                        stream.request(revision_index);
+                    }
+                }
+                if waiting.is_none()
+                    && let Some(jump) = search_jump
+                    && let Some(search) = &mut search
+                {
+                    let target = match jump_target(
+                        &jump,
+                        search,
+                        &mut displayed,
+                        &mut viewport,
+                        height,
+                        &RowsBuilder::new(rows_inputs, syntax, rows_job.as_ref()),
+                    ) {
+                        Ok(target) => target,
+                        Err(NotBuilt::NotLoaded(revision_index)) => {
+                            stream.request(revision_index);
+                            JumpTarget::Unknown
+                        }
+                        Err(NotBuilt::TooNarrow(error)) => return Err(io::Error::other(error)),
+                    };
+                    if target != JumpTarget::Unknown {
+                        search_jump = None;
+                        search_jump_read = Some(jump.read);
+                    }
+                    match (target, jump.wait) {
+                        (JumpTarget::Unknown, _) => {}
+                        (JumpTarget::Found(target), _) => {
+                            viewport = target;
+                            pinned_screen_row = None;
+                        }
+                        // While the pattern is typed, the cursor goes back to where it started.
+                        (JumpTarget::NoMatches | JumpTarget::NoMoreMatches, JumpWait::Nothing) => {
+                            viewport = viewport_at(
+                                &displayed.rows,
+                                search_mode.as_ref().and_then(|mode| mode.start),
+                            );
+                        }
+                        (JumpTarget::NoMatches, JumpWait::Events) => {
+                            search_message = Some("no matches");
+                        }
+                        (JumpTarget::NoMoreMatches, JumpWait::Events) => {
+                            search_message = Some("no more matches");
+                        }
+                    }
+                }
                 // Like after a move, only built rows are displayed (the screen may be taller), once
                 // they fill it. Nothing is drawn while a movement waits.
                 let mut is_screen_built = false;
@@ -830,6 +936,8 @@ pub fn run(
                 let poll_interval = if !all_loaded
                     || highlighting.is_some()
                     || rows_job.is_some()
+                    || search_jump.is_some()
+                    || search.as_ref().is_some_and(Search::is_busy)
                     || pending_rows.contains(&true)
                     || colorizer
                         .as_ref()
@@ -848,6 +956,33 @@ pub fn run(
                     && (drawing == Drawing::EveryKey
                         || !event_waiting(&mut sent_events, parsing, &pending_events)?)
                 {
+                    if let Some(mode) = &mut search_mode
+                        && mode.pattern_colors.is_none()
+                        && let Some(colorizer) = &colorizer
+                    {
+                        mode.pattern_colors =
+                            Some(mode.pattern.as_ref().map_or_else(Vec::new, |pattern| {
+                                let (regex, _) = pattern.regex();
+                                searching::typed_colors(
+                                    pattern,
+                                    &colorizer.highlighting.regex_colors(regex),
+                                )
+                            }));
+                    }
+                    let search_display = search_display(
+                        search.as_mut(),
+                        search_mode.as_ref(),
+                        search_message,
+                        rows,
+                        viewport,
+                        height,
+                        &settings.theme,
+                    );
+                    let mode = if search_mode.is_some() {
+                        Mode::Search
+                    } else {
+                        Mode::Review
+                    };
                     terminal.draw(|frame| {
                         view::draw(
                             frame,
@@ -857,9 +992,10 @@ pub fn run(
                             &mut viewport,
                             pinned_screen_row,
                             widths.left_width,
-                            Mode::Review,
+                            mode,
                             spinner.symbol(Instant::now(), is_busy),
                             count.pending(),
+                            &search_display,
                             error_modal.as_ref(),
                             &settings.theme,
                             &mut sticky_file_name_cache,
@@ -895,6 +1031,9 @@ pub fn run(
                             .get_or_insert(drawn - start);
                         timing.refreshes.push(drawn - read);
                     }
+                    if let Some(read) = search_jump_read.take() {
+                        timing.search_jumps.push(drawn - read);
+                    }
                 }
                 let is_loading_needed = waiting.is_some() || !is_screen_built;
                 if is_loading_needed && !all_loaded {
@@ -918,6 +1057,29 @@ pub fn run(
                                 waiting = None;
                             }
                         }
+                    }
+                    continue;
+                }
+                // While a jump to a match waits, `ctrl+c` cancels it, and quitting quits at once,
+                // unless every key is drawn.
+                if search_jump.is_some_and(|jump| jump.wait == JumpWait::Events) {
+                    if drawing == Drawing::Seen {
+                        if let Some(event) =
+                            read_event(&mut sent_events, parsing, Some(SEARCH_POLL_INTERVAL))?
+                        {
+                            if is_user_action(&event) {
+                                user_action_read.get_or_insert_with(Instant::now);
+                            }
+                            if is_ctrl_c(&event) {
+                                search_jump = None;
+                            } else if action(&event) == Some(Action::Quit) {
+                                return Ok(quit(timing));
+                            } else {
+                                pending_events.push_back(event);
+                            }
+                        }
+                    } else {
+                        thread::sleep(SEARCH_POLL_INTERVAL);
                     }
                     continue;
                 }
@@ -954,6 +1116,105 @@ pub fn run(
                     }
                     close_on_key_press_or_click(&event, &mut error_modal);
                     continue;
+                }
+                if let Some(mode) = &mut search_mode {
+                    let change = match &event {
+                        Event::Key(key) if key.is_press() => mode.line.apply(*key),
+                        Event::Paste(text) => {
+                            mode.line.paste(text);
+                            LineChange::Edited
+                        }
+                        _ => LineChange::Unchanged,
+                    };
+                    let read = Instant::now();
+                    let direction = mode.line.direction;
+                    let from_revision_index = mode
+                        .start_anchor()
+                        .map_or(0, |anchor| anchor.revision_index);
+                    match change {
+                        LineChange::Unchanged => {}
+                        LineChange::Edited => {
+                            mode.pattern =
+                                Pattern::new(mode.line.text(), settings.search).map(Arc::new);
+                            mode.pattern_colors = None;
+                            search_jump = None;
+                            if settings.search.incremental {
+                                search = start_search(
+                                    scope,
+                                    search_inputs,
+                                    mode.pattern.clone(),
+                                    mode.line.text(),
+                                    direction,
+                                    from_revision_index,
+                                );
+                                if search.is_some() {
+                                    search_jump = Some(SearchJump {
+                                        direction,
+                                        from: mode.start_anchor(),
+                                        start_row: StartRow::Included,
+                                        count: 1,
+                                        wait: JumpWait::Nothing,
+                                        read,
+                                    });
+                                } else {
+                                    viewport = viewport_at(&displayed.rows, mode.start);
+                                }
+                            }
+                        }
+                        LineChange::Accepted => {
+                            let mode = search_mode.take().expect("in search mode");
+                            let typed = mode.line.text();
+                            if mode.pattern.is_none() {
+                                // The last results are shown again, without moving.
+                                search_jump = None;
+                                viewport = viewport_at(&displayed.rows, mode.start);
+                                search = mode.previous.or_else(|| {
+                                    last_history_search(
+                                        scope,
+                                        search_inputs,
+                                        settings,
+                                        from_revision_index,
+                                    )
+                                });
+                            } else {
+                                search::save_in_history(HistoryEntry {
+                                    direction,
+                                    pattern: typed.to_string(),
+                                });
+                                if search.as_ref().is_none_or(|search| search.typed != typed) {
+                                    search = start_search(
+                                        scope,
+                                        search_inputs,
+                                        mode.pattern.clone(),
+                                        typed,
+                                        direction,
+                                        from_revision_index,
+                                    );
+                                }
+                                search_jump = Some(SearchJump {
+                                    direction,
+                                    from: mode.start_anchor(),
+                                    start_row: StartRow::Included,
+                                    count: 1,
+                                    wait: JumpWait::Events,
+                                    read,
+                                });
+                            }
+                            if let Some(search) = &mut search {
+                                search.is_shown = true;
+                            }
+                        }
+                        LineChange::Cancelled => {
+                            let mode = search_mode.take().expect("in search mode");
+                            search_jump = None;
+                            viewport = viewport_at(&displayed.rows, mode.start);
+                            search = mode.previous;
+                        }
+                    }
+                    continue;
+                }
+                if matches!(&event, Event::Key(key) if key.is_press()) {
+                    search_message = None;
                 }
                 let builder = RowsBuilder::new(rows_inputs, syntax, rows_job.as_ref());
                 if let Event::Mouse(mouse_event) = event {
@@ -1014,7 +1275,58 @@ pub fn run(
                         displayed_pointer_shape = PointerShape::Default;
                     }
                     // The next frame draws the whole screen.
-                    Some((Action::ClearScreen, _)) => clear_screen(terminal)?,
+                    Some((Action::ClearScreen, _)) => {
+                        clear_screen(terminal)?;
+                        hide_matches(search.as_mut(), &mut search_jump);
+                    }
+                    Some((Action::HideMatches, _)) => {
+                        hide_matches(search.as_mut(), &mut search_jump);
+                    }
+                    Some((action @ (Action::SearchForward | Action::SearchBackward), _)) => {
+                        let direction = if action == Action::SearchForward {
+                            Direction::Forward
+                        } else {
+                            Direction::Backward
+                        };
+                        search_jump = None;
+                        let start = displayed
+                            .rows
+                            .get(viewport.cursor)
+                            .map(|row| (row.anchor(), viewport.cursor - viewport.top));
+                        search_mode = Some(SearchMode {
+                            line: SearchLine::new(direction, search::read_history()),
+                            start,
+                            previous: search.take(),
+                            pattern: None,
+                            pattern_colors: None,
+                        });
+                    }
+                    Some((action @ (Action::NextMatch | Action::PreviousMatch), count)) => {
+                        let from = displayed.rows.get(viewport.cursor).map(Row::anchor);
+                        if search.is_none() {
+                            search = last_history_search(
+                                scope,
+                                search_inputs,
+                                settings,
+                                from.map_or(0, |anchor| anchor.revision_index),
+                            );
+                        }
+                        if let Some(search) = &mut search {
+                            search.is_shown = true;
+                            search_jump = Some(SearchJump {
+                                direction: jump_direction(
+                                    action,
+                                    search.direction,
+                                    settings.search.result_direction,
+                                ),
+                                from,
+                                start_row: StartRow::Excluded,
+                                count: count.unwrap_or(1),
+                                wait: JumpWait::Events,
+                                read: Instant::now(),
+                            });
+                        }
+                    }
                     Some((action @ (Action::Expand | Action::Collapse), count)) => {
                         waiting = fold_or_wait(
                             action,
@@ -1138,8 +1450,9 @@ fn with_terminal<R>(f: impl FnOnce(&mut DefaultTerminal) -> io::Result<R>) -> io
             error
         }
     })?;
-    let result = execute!(io::stdout(), EnableMouseCapture).and_then(|()| f(&mut terminal));
-    let released = release_mouse();
+    let result = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)
+        .and_then(|()| f(&mut terminal));
+    let released = release_input();
     ratatui::restore();
     result.and_then(|value| released.map(|()| value))
 }
@@ -1265,6 +1578,292 @@ fn navigate_or_wait(
         }
         Err(NotBuilt::TooNarrow(error)) => Err(io::Error::other(error)),
     }
+}
+
+/// Whether a match starting on the row a jump starts from is a result of the jump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartRow {
+    Included,
+    Excluded,
+}
+
+/// What waits for a jump to a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpWait {
+    /// Nothing: the pattern is being typed.
+    Nothing,
+    /// The events after `enter`, `n` or `p`, until `ctrl+c` cancels the jump.
+    Events,
+}
+
+/// A jump of the cursor to a match, waiting for the matches it needs.
+#[derive(Debug, Clone, Copy)]
+struct SearchJump {
+    direction: Direction,
+    /// The row the jump starts from, if there are rows.
+    from: Option<Anchor>,
+    start_row: StartRow,
+    /// The number of stops the cursor goes over, the last one included.
+    count: usize,
+    wait: JumpWait,
+    /// When the key making the jump was read.
+    read: Instant,
+}
+
+/// Where a jump goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpTarget {
+    /// Not known yet: the matches it needs are not all known.
+    Unknown,
+    /// The cursor and the screen go there.
+    Found(Viewport),
+    /// There is no match.
+    NoMatches,
+    /// There is no match in the direction of the jump.
+    NoMoreMatches,
+}
+
+/// The search mode: the search line, and what `escape` restores.
+struct SearchMode {
+    line: SearchLine,
+    /// The row of the cursor when the search mode started, if there are rows, and its row on the
+    /// screen.
+    start: Option<(Anchor, usize)>,
+    /// The search before the search mode started.
+    previous: Option<Search>,
+    /// The pattern of the search line, unless it is empty.
+    pattern: Option<Arc<Pattern>>,
+    /// The colors of the pattern, by byte of the search line, once computed.
+    pattern_colors: Option<Vec<(Range<usize>, Style)>>,
+}
+
+impl SearchMode {
+    /// The row the search starts from, if there are rows.
+    fn start_anchor(&self) -> Option<Anchor> {
+        self.start.map(|(anchor, _)| anchor)
+    }
+}
+
+/// The viewport whose cursor is on the row of `start`, which is on the row of the screen `start`
+/// gives, the first row if there is none, in `rows`.
+fn viewport_at(rows: &DisplayedRows, start: Option<(Anchor, usize)>) -> Viewport {
+    start.map_or_else(Viewport::default, |(anchor, screen_row)| {
+        let cursor = view::find(rows, anchor);
+        Viewport {
+            cursor,
+            top: cursor.saturating_sub(screen_row),
+        }
+    })
+}
+
+/// Whether `event` is a press of `ctrl+c`.
+fn is_ctrl_c(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key)
+            if key.is_press()
+                && key.code == KeyCode::Char('c')
+                && key.modifiers == KeyModifiers::CONTROL
+    )
+}
+
+/// Hide the matches of `search`, if any, and cancel `jump`.
+fn hide_matches(search: Option<&mut Search>, jump: &mut Option<SearchJump>) {
+    if let Some(search) = search {
+        search.is_shown = false;
+    }
+    *jump = None;
+}
+
+/// What `search` and `mode` display on the rows around the screen of `viewport`, `height` rows
+/// tall, and in the status bar, with `message`, in the styles of `theme`.
+fn search_display(
+    search: Option<&mut Search>,
+    mode: Option<&SearchMode>,
+    message: Option<&'static str>,
+    rows: &DisplayedRows,
+    viewport: Viewport,
+    height: usize,
+    theme: &Theme,
+) -> SearchDisplay {
+    let (marks, match_count) = match search {
+        Some(search) => (
+            // The screen may scroll before being drawn.
+            search.marks(
+                rows,
+                viewport.top.saturating_sub(height)..viewport.top + 2 * height,
+                viewport.cursor,
+            ),
+            search.match_count(rows, viewport.cursor),
+        ),
+        None => Default::default(),
+    };
+    SearchDisplay {
+        marks,
+        line: mode.map(|mode| {
+            searching::search_line_content(
+                &mode.line,
+                mode.pattern.as_deref(),
+                mode.pattern_colors.as_deref().unwrap_or_default(),
+                theme,
+            )
+        }),
+        message: message.map(|message| Line::styled(message, theme.status_bar_content)),
+        match_count,
+    }
+}
+
+/// The search of `pattern`, typed as `typed`, in `direction` from the revision `revision_index`,
+/// in a thread of `scope`, if `pattern` isn't empty.
+fn start_search<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    inputs: SearchInputs<'env>,
+    pattern: Option<Arc<Pattern>>,
+    typed: &str,
+    direction: Direction,
+    revision_index: usize,
+) -> Option<Search> {
+    pattern.map(|pattern| {
+        Search::start(
+            scope,
+            inputs,
+            pattern,
+            typed.to_string(),
+            direction,
+            revision_index,
+        )
+    })
+}
+
+/// The search of the last pattern of the history, in its direction, from the revision
+/// `revision_index`, searched as `settings` says in a thread of `scope`, if any.
+fn last_history_search<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    inputs: SearchInputs<'env>,
+    settings: &Settings,
+    revision_index: usize,
+) -> Option<Search> {
+    let entry = search::read_history().pop()?;
+    let pattern = Pattern::new(&entry.pattern, settings.search).map(Arc::new);
+    start_search(
+        scope,
+        inputs,
+        pattern,
+        &entry.pattern,
+        entry.direction,
+        revision_index,
+    )
+}
+
+/// The direction `n` (`NextMatch`) or `p` (`PreviousMatch`) goes in, after a search in
+/// `search_direction`, as `result_direction` says.
+fn jump_direction(
+    action: Action,
+    search_direction: Direction,
+    result_direction: ResultDirection,
+) -> Direction {
+    let next = match result_direction {
+        ResultDirection::Fixed => Direction::Forward,
+        ResultDirection::SearchDirection => search_direction,
+    };
+    if action == Action::NextMatch {
+        next
+    } else {
+        next.reversed()
+    }
+}
+
+/// Where `jump` goes with the matches of `search` in the rows of `displayed`, on a screen `height`
+/// rows tall: to the stop `jump.count` stops away in its direction, in the middle of the screen
+/// (unless the first or last row is displayed), once the matches of the revisions displayed there
+/// are known. The rows it needs are built at once with `builder`, moving `viewport` with the rows
+/// it is on.
+///
+/// Fails like [`WrappedRows::build_around()`].
+fn jump_target(
+    jump: &SearchJump,
+    search: &mut Search,
+    displayed: &mut WrappedRows,
+    viewport: &mut Viewport,
+    height: usize,
+    builder: &RowsBuilder,
+) -> Result<JumpTarget, NotBuilt> {
+    let revisions_count = displayed.rows.revisions_count();
+    let from_revision_index = jump.from.map_or(0, |anchor| anchor.revision_index);
+    let revision_indexes: Vec<usize> = match jump.direction {
+        Direction::Forward => (from_revision_index..revisions_count).collect(),
+        Direction::Backward => (0..=from_revision_index.min(revisions_count.saturating_sub(1)))
+            .rev()
+            .collect(),
+    };
+    let mut remaining_count = jump.count.max(1);
+    let mut target = None;
+    for revision_index in revision_indexes {
+        if !search.is_searched_or_searched_next(revision_index) {
+            return Ok(JumpTarget::Unknown);
+        }
+        if !search.has_matches(revision_index) {
+            continue;
+        }
+        displayed.build_now(revision_index, viewport, builder)?;
+        let stops = search
+            .stops(&displayed.rows, revision_index)
+            .expect("the revision is searched and built");
+        let from_row = jump
+            .from
+            .filter(|anchor| anchor.revision_index == revision_index)
+            .map(|anchor| view::find(&displayed.rows, anchor));
+        let is_result = |row: usize| match (from_row, jump.direction, jump.start_row) {
+            (None, ..) => true,
+            (Some(from), Direction::Forward, StartRow::Included) => row >= from,
+            (Some(from), Direction::Forward, StartRow::Excluded) => row > from,
+            (Some(from), Direction::Backward, StartRow::Included) => row <= from,
+            (Some(from), Direction::Backward, StartRow::Excluded) => row < from,
+        };
+        let results: Vec<usize> = match jump.direction {
+            Direction::Forward => stops.into_iter().filter(|&row| is_result(row)).collect(),
+            Direction::Backward => stops
+                .into_iter()
+                .rev()
+                .filter(|&row| is_result(row))
+                .collect(),
+        };
+        if let Some(&row) = results.get(remaining_count - 1) {
+            target = Some(displayed.rows[row].anchor());
+            break;
+        }
+        remaining_count -= results.len();
+    }
+    let Some(target) = target else {
+        return Ok(if search.has_some_match() {
+            JumpTarget::NoMoreMatches
+        } else if search.is_busy() {
+            JumpTarget::Unknown
+        } else {
+            JumpTarget::NoMatches
+        });
+    };
+    // The upper one of the two middle rows of an even height, like `M`.
+    let middle = height.max(1).saturating_sub(1) / 2;
+    let row = view::find(&displayed.rows, target);
+    displayed.build_around(
+        row,
+        /* above_count */ middle,
+        /* below_count */ height - middle,
+        viewport,
+        builder,
+    )?;
+    let cursor = view::find(&displayed.rows, target);
+    let top = cursor
+        .saturating_sub(middle)
+        .min(displayed.rows.len().saturating_sub(height));
+    let unsearched_count = displayed_revision_indexes_between(&displayed.rows, top, top + height)
+        .filter(|&revision_index| !search.is_searched_or_searched_next(revision_index))
+        .count();
+    if unsearched_count > 0 {
+        return Ok(JumpTarget::Unknown);
+    }
+    Ok(JumpTarget::Found(Viewport { cursor, top }))
 }
 
 /// Whether `action` is applied by [`fold()`].
@@ -1778,11 +2377,13 @@ fn drop_movements_before_jump(pending_events: &mut VecDeque<Event>) -> bool {
     kept_count == 0
 }
 
-/// Stop receiving the mouse events, and give the mouse pointer its default shape back.
-fn release_mouse() -> io::Result<()> {
+/// Stop receiving the mouse events and the pasted texts, and give the mouse pointer its default
+/// shape back.
+fn release_input() -> io::Result<()> {
     execute!(
         io::stdout(),
         DisableMouseCapture,
+        DisableBracketedPaste,
         SetPointerShape(PointerShape::Default)
     )
 }
@@ -3421,6 +4022,14 @@ fn action(event: &Event) -> Option<Action> {
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => Some(Action::Quit),
         (KeyCode::Char('z'), KeyModifiers::CONTROL) => Some(Action::Suspend),
         (KeyCode::Char('l'), KeyModifiers::CONTROL) => Some(Action::ClearScreen),
+        (KeyCode::Char('/'), KeyModifiers::NONE) => Some(Action::SearchForward),
+        (KeyCode::Char('?'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            Some(Action::SearchBackward)
+        }
+        (KeyCode::Char('n'), KeyModifiers::NONE) => Some(Action::NextMatch),
+        (KeyCode::Char('N'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+        | (KeyCode::Char('p'), KeyModifiers::NONE) => Some(Action::PreviousMatch),
+        (KeyCode::Esc, KeyModifiers::NONE) => Some(Action::HideMatches),
         _ => None,
     }
 }
@@ -3430,12 +4039,17 @@ fn action(event: &Event) -> Option<Action> {
 /// In raw mode, `ctrl+z` is received as a key instead of sending `SIGTSTP`, so the terminal is
 /// restored and `SIGTSTP` is sent manually.
 fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
-    release_mouse()?;
+    release_input()?;
     ratatui::try_restore()?;
     signal::raise(Signal::SIGTSTP)?;
     // The process is stopped until it receives `SIGCONT`.
     terminal::enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     // The content of the alternate screen may have been modified while suspended.
     clear_screen(terminal)
 }
@@ -3464,6 +4078,7 @@ mod tests {
     use crate::model::RevisionGroups;
     use crate::model::TodoEntry;
     use crate::model::WorkingDirectory;
+    use crate::search::SearchSettings;
     use crate::settings::SCROLLOFF;
     use crate::test_support::fifty_fifty_left_width;
     use crate::test_support::file_name_row_indexes;
@@ -4687,7 +5302,6 @@ mod tests {
     #[test]
     fn any_other_key_cancels_the_pending_number() {
         for event in &[
-            key(KeyCode::Esc),
             key(KeyCode::Enter),
             key(KeyCode::Tab),
             press(KeyCode::BackTab, KeyModifiers::SHIFT),
@@ -6013,12 +6627,14 @@ mod tests {
             first_colored_screen: Some(Duration::from_micros(300_000)),
             whole_content_parsed: Some(Duration::from_micros(345_678)),
             refreshes: vec![Duration::from_micros(1_500), Duration::from_millis(2)],
+            search_jumps: vec![Duration::from_micros(4_500), Duration::from_millis(3)],
         };
         assert_eq!(
             timing.to_json(),
             "{\"first_full_screen_ms\": 123.456, \"first_user_action_applied_ms\": 200.000, \
              \"first_complete_screen_ms\": 234.567, \"first_colored_screen_ms\": 300.000, \
-             \"whole_content_parsed_ms\": 345.678, \"refresh_ms\": [1.500, 2.000]}\n"
+             \"whole_content_parsed_ms\": 345.678, \"longest_search_jump_ms\": 4.500, \
+             \"refresh_ms\": [1.500, 2.000]}\n"
         );
     }
 
@@ -6028,7 +6644,8 @@ mod tests {
             Timing::default().to_json(),
             "{\"first_full_screen_ms\": null, \"first_user_action_applied_ms\": null, \
              \"first_complete_screen_ms\": null, \"first_colored_screen_ms\": null, \
-             \"whole_content_parsed_ms\": null, \"refresh_ms\": []}\n"
+             \"whole_content_parsed_ms\": null, \"longest_search_jump_ms\": null, \
+             \"refresh_ms\": []}\n"
         );
     }
 
@@ -6056,6 +6673,198 @@ mod tests {
         };
         assert_eq!(next(Parsing::InProgress), None);
         assert_eq!(next(Parsing::Done), Some(key(KeyCode::Char('G'))));
+    }
+
+    /// The rows of `rows` whose right half displays `text`.
+    fn rows_displaying(rows: &DisplayedRows, text: &str) -> Vec<usize> {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| match &row.content {
+                Content::Split { right, .. } => right.to_string().contains(text),
+                _ => false,
+            })
+            .map(|(row_index, _)| row_index)
+            .collect()
+    }
+
+    /// Where `jump` goes, once known, with the matches of `typed` in the rows `rows` of
+    /// `revisions`, displayed on a screen `height` rows tall.
+    fn jumped(
+        revisions: &[Revision],
+        rows: &mut WrappedRows,
+        typed: &str,
+        jump: &SearchJump,
+        height: usize,
+    ) -> JumpTarget {
+        with_loaded_inputs(&Revisions::from(revisions.to_vec()), |inputs| {
+            thread::scope(|scope| {
+                let search_inputs = SearchInputs {
+                    revisions: inputs.revisions,
+                    foldings: inputs.foldings,
+                    pairs_cache: inputs.pairs_cache,
+                    theme: inputs.theme,
+                    dates: inputs.dates,
+                };
+                let pattern = Pattern::new(typed, SearchSettings::default()).map(Arc::new);
+                let mut search = start_search(
+                    scope,
+                    search_inputs,
+                    pattern,
+                    typed,
+                    jump.direction,
+                    /* revision_index */ 0,
+                )
+                .unwrap();
+                let builder =
+                    RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    search.poll(inputs.foldings);
+                    let target = jump_target(
+                        jump,
+                        &mut search,
+                        rows,
+                        &mut Viewport::default(),
+                        height,
+                        &builder,
+                    )
+                    .unwrap();
+                    if target != JumpTarget::Unknown {
+                        return target;
+                    }
+                    assert!(Instant::now() < deadline, "the matches are known");
+                    thread::sleep(SEARCH_POLL_INTERVAL);
+                }
+            })
+        })
+    }
+
+    /// A jump of `count` stops in `direction` from the row `from` of `rows`, `start_row` saying
+    /// whether a match starting on it is a result.
+    fn jump_from(
+        rows: &WrappedRows,
+        from: usize,
+        direction: Direction,
+        start_row: StartRow,
+        count: usize,
+    ) -> SearchJump {
+        SearchJump {
+            direction,
+            from: Some(rows.rows[from].anchor()),
+            start_row,
+            count,
+            wait: JumpWait::Events,
+            read: Instant::now(),
+        }
+    }
+
+    /// Revisions whose only file is [`file_with_two_hunks()`], whose line `LINE 10` is added once
+    /// per revision.
+    fn revisions_with_one_match_each() -> Vec<Revision> {
+        vec![commit_with_two_hunks(); 3]
+    }
+
+    #[test]
+    fn next_match_goes_to_the_next_stop_in_the_middle_of_the_screen() {
+        let revisions = revisions_with_one_match_each();
+        let mut rows = WrappedRows::new(
+            rows_of_revisions(&revisions, /* width */ 110),
+            fifty_fifty(/* width */ 110),
+        );
+        let stops = rows_displaying(&rows.rows, "LINE 10");
+        assert_eq!(stops.len(), 3);
+        let jump = jump_from(&rows, stops[0], Direction::Forward, StartRow::Excluded, 1);
+        assert_eq!(
+            jumped(
+                &revisions, &mut rows, "LINE 10", &jump, /* height */ 11
+            ),
+            JumpTarget::Found(Viewport { cursor: stops[1], top: stops[1] - 5 })
+        );
+    }
+
+    #[test]
+    fn a_count_goes_over_as_many_stops() {
+        let revisions = revisions_with_one_match_each();
+        let mut rows = WrappedRows::new(
+            rows_of_revisions(&revisions, /* width */ 110),
+            fifty_fifty(/* width */ 110),
+        );
+        let stops = rows_displaying(&rows.rows, "LINE 10");
+        let jump = jump_from(
+            &rows,
+            /* from */ 0,
+            Direction::Forward,
+            StartRow::Excluded,
+            2,
+        );
+        let JumpTarget::Found(viewport) = jumped(
+            &revisions, &mut rows, "LINE 10", &jump, /* height */ 11,
+        ) else {
+            panic!("the second stop is found");
+        };
+        assert_eq!(viewport.cursor, stops[1]);
+    }
+
+    #[test]
+    fn search_from_a_stop_includes_it_and_next_match_does_not() {
+        let revisions = revisions_with_one_match_each();
+        let mut rows = WrappedRows::new(
+            rows_of_revisions(&revisions, /* width */ 110),
+            fifty_fifty(/* width */ 110),
+        );
+        let stops = rows_displaying(&rows.rows, "LINE 10");
+        for (start_row, expected) in [
+            (StartRow::Included, stops[1]),
+            (StartRow::Excluded, stops[0]),
+        ] {
+            let jump = jump_from(&rows, stops[1], Direction::Backward, start_row, 1);
+            let JumpTarget::Found(viewport) = jumped(
+                &revisions, &mut rows, "LINE 10", &jump, /* height */ 11,
+            ) else {
+                panic!("a stop is found");
+            };
+            assert_eq!(viewport.cursor, expected, "{start_row:?}");
+        }
+    }
+
+    #[test]
+    fn jump_beyond_the_last_stop_finds_no_more_matches_and_without_any_no_matches() {
+        let revisions = revisions_with_one_match_each();
+        let mut rows = WrappedRows::new(
+            rows_of_revisions(&revisions, /* width */ 110),
+            fifty_fifty(/* width */ 110),
+        );
+        let stops = rows_displaying(&rows.rows, "LINE 10");
+        let jump = jump_from(&rows, stops[2], Direction::Forward, StartRow::Excluded, 1);
+        assert_eq!(
+            jumped(
+                &revisions, &mut rows, "LINE 10", &jump, /* height */ 11
+            ),
+            JumpTarget::NoMoreMatches
+        );
+        assert_eq!(
+            jumped(
+                &revisions, &mut rows, "LINE 99", &jump, /* height */ 11
+            ),
+            JumpTarget::NoMatches
+        );
+    }
+
+    #[test]
+    fn next_match_direction_follows_the_setting() {
+        for (result_direction, expected) in [
+            (ResultDirection::Fixed, Direction::Forward),
+            (ResultDirection::SearchDirection, Direction::Backward),
+        ] {
+            assert_eq!(
+                jump_direction(Action::NextMatch, Direction::Backward, result_direction),
+                expected
+            );
+            assert_eq!(
+                jump_direction(Action::PreviousMatch, Direction::Backward, result_direction),
+                expected.reversed()
+            );
+        }
     }
 
     /// Number of lines `+` displays in the tests: fewer than the lines around the hunks of

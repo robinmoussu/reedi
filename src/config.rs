@@ -17,6 +17,8 @@ use serde::de::MapAccess;
 use serde::de::Visitor;
 use toml::Spanned;
 
+use crate::search;
+
 /// The colorscheme set in the config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +48,11 @@ pub struct Config {
     pub build_grammars: Option<bool>,
     /// Number of unchanged lines `+` on a hunk displays, and `-` hides at least.
     pub expand_context: Option<NonZeroUsize>,
+    /// Whether the matches are searched while the pattern is typed.
+    pub incremental_search: Option<bool>,
+    pub search_case: Option<search::Case>,
+    pub search_pattern: Option<search::Syntax>,
+    pub search_result_direction: Option<search::ResultDirection>,
 }
 
 /// A setting of the config file that reedi does not know, with its value.

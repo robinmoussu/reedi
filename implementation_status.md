@@ -776,7 +776,7 @@ version 0.0.15: improved navigation
     without grammar
   - not compared as a whole: a block header joined with its body, two statements joined on one
     line, two paragraphs joined across their blank line
-- [ ] search: fuzzy/regex/fixed, prefixes, closing of unclosed parts, multi-line space,
+- [x] search: fuzzy/regex/fixed, prefixes, closing of unclosed parts, multi-line space,
   incremental without slowdown, match count, persistent history, pattern and match colors,
   search settings, the `search` performance scenario
 

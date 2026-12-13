@@ -1,6 +1,7 @@
 //! The settings of `reedi`, read once at startup.
 
 use crate::date::DateDisplay;
+use crate::search::SearchSettings;
 use crate::syntax::SyntaxSettings;
 use crate::theme::Theme;
 
@@ -37,4 +38,5 @@ pub struct Settings {
     pub dates: DateDisplay,
     /// Number of unchanged lines `+` on a hunk displays, and `-` hides at least.
     pub expand_context: usize,
+    pub search: SearchSettings,
 }

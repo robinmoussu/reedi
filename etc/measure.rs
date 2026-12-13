@@ -51,6 +51,8 @@ const RUNS_COUNT: usize = 5;
 /// The number of half screens the screen scrolls after the cursor went down the whole screen, one
 /// `j` per row, each of them drawn: 2.5 screens.
 const SCROLLED_HALF_SCREENS_COUNT: usize = 5;
+/// The number of `n` after the search of [`Scenario::Search`].
+const SEARCH_NEXT_COUNT: usize = 5;
 /// The option replaying keys once the whole content is parsed, which the revisions measured before
 /// it don't have: they replay the keys with `--send-keys` instead.
 const SEND_KEYS_AFTER_PARSE: &str = "--send-keys-after-parse";
@@ -75,9 +77,17 @@ enum Scenario {
     /// Move half a screen down until the last row is displayed, then quit, once the whole content
     /// is parsed.
     HalfPage,
+    /// Search a fuzzy pattern with a space, go to the next match [`SEARCH_NEXT_COUNT`] times, then
+    /// quit, once the whole content is parsed.
+    Search,
 }
 
-const SCENARIOS: [Scenario; 3] = [Scenario::Open, Scenario::Scroll, Scenario::HalfPage];
+const SCENARIOS: [Scenario; 4] = [
+    Scenario::Open,
+    Scenario::Scroll,
+    Scenario::HalfPage,
+    Scenario::Search,
+];
 
 impl Scenario {
     fn name(self) -> &'static str {
@@ -85,6 +95,7 @@ impl Scenario {
             Scenario::Open => "open",
             Scenario::Scroll => "scroll",
             Scenario::HalfPage => "half-page",
+            Scenario::Search => "search",
         }
     }
 }
@@ -454,6 +465,11 @@ fn keys(scenario: Scenario, repository: &Path, (width, height): (u16, u16)) -> (
             let half_page = (height - 1) / 2;
             ("d".repeat(rows_count.div_ceil(half_page) + 1) + "q", true)
         }
+        // The messages of the generated commits start with `Revision <number>:`.
+        Scenario::Search => (
+            format!("/rev<Space>1<CR>{}q", "n".repeat(SEARCH_NEXT_COUNT)),
+            true,
+        ),
     }
 }
 
@@ -548,6 +564,10 @@ fn run(
             timing["whole_content_parsed_ms"].as_f64(),
         ),
         ("longest_refresh_ms", longest_refresh),
+        (
+            "longest_search_jump_ms",
+            timing["longest_search_jump_ms"].as_f64(),
+        ),
     ]);
     Run { measures, refreshes }
 }

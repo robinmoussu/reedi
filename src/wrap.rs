@@ -61,6 +61,9 @@ pub struct TextRow {
     pub columns_count: usize,
     /// The displayed pieces, with the index of their segment.
     pub pieces: Vec<(usize, Piece)>,
+    /// By piece, the position of the text it displays, in bytes, in the concatenation of the
+    /// segments of the line (see [`Pieces::take()`]).
+    pub sources: Vec<Range<usize>>,
 }
 
 /// Where a line can be broken.
@@ -291,13 +294,16 @@ fn text_row(
     pieces.column = 0;
     for (i, item) in items.iter().enumerate() {
         pieces.segment_index = item.segment_index;
+        pieces.source = item.cluster.range.clone();
         let room = width.saturating_sub(pieces.column);
         item.cluster.push(pieces, breaks.wrap(items, i), room);
     }
+    let (row_pieces, sources) = pieces.take();
     TextRow {
         start_byte: items.first().map_or(0, |item| item.cluster.range.start),
         columns_count: pieces.column,
-        pieces: pieces.take(),
+        pieces: row_pieces,
+        sources,
     }
 }
 
@@ -673,6 +679,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::single_range_in_vec_init, reason = "a list of ranges")]
     fn segments_are_wrapped_as_a_single_line() {
         let segments = ["abc ", "de", "f gh"].map(Segment::new);
         let rows = wrap(&segments, Breaks::Words, FinalCr::Shown, /* width */ 8).unwrap();
@@ -688,11 +695,13 @@ mod tests {
                         (1, piece("de", Kind::Text)),
                         (2, piece("f ", Kind::Text)),
                     ],
+                    sources: vec![0..3, 3..4, 4..6, 6..8],
                 },
                 TextRow {
                     start_byte: 8,
                     columns_count: 2,
                     pieces: vec![(2, piece("gh", Kind::Text))],
+                    sources: vec![8..10],
                 },
             ]
         );
@@ -716,6 +725,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::single_range_in_vec_init, reason = "a list of ranges")]
     fn spaces_of_markup_are_never_replaced() {
         // At the end of a segment, of the line, and before and after a break.
         let segments = [
@@ -737,11 +747,13 @@ mod tests {
                         (1, piece(" (", Kind::Text)),
                         (2, piece("b  ", Kind::Text)),
                     ],
+                    sources: vec![0..1, 1..2, 2..4, 4..7],
                 },
                 TextRow {
                     start_byte: 7,
                     columns_count: 4,
                     pieces: vec![(3, piece("  c ", Kind::Text))],
+                    sources: vec![7..11],
                 },
             ]
         );

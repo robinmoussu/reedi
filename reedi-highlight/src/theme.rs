@@ -244,6 +244,8 @@ pub struct Theme {
     scopes: Vec<String>,
     /// The foreground color of each scope, `None` if it has none or it cannot be parsed.
     foregrounds: Vec<Option<Color>>,
+    /// The background color of each scope, like [`Self::foregrounds`].
+    backgrounds: Vec<Option<Color>>,
     /// The background color of the theme.
     background: Option<Color>,
 }
@@ -265,6 +267,12 @@ impl Theme {
         &self.scopes
     }
 
+    /// The background color of the scope `scope` (like `ui.selection`), if it has one.
+    pub fn scope_background(&self, scope: &str) -> Option<Color> {
+        let index = self.scopes.iter().position(|name| name == scope)?;
+        self.backgrounds[index]
+    }
+
     fn from_toml(value: Value) -> Self {
         let Value::Table(mut values) = value else {
             return Self::default();
@@ -278,14 +286,16 @@ impl Theme {
         let background = values
             .get(BACKGROUND_KEY)
             .and_then(|value| palette.parse_color_attribute(value, "bg"));
-        let (scopes, foregrounds) = values
+        let (scopes, colors): (Vec<_>, Vec<_>) = values
             .into_iter()
             .map(|(name, value)| {
                 let foreground = palette.parse_foreground(&value);
-                (name, foreground)
+                let background = palette.parse_color_attribute(&value, "bg");
+                (name, (foreground, background))
             })
             .unzip();
-        Self { scopes, foregrounds, background }
+        let (foregrounds, backgrounds) = colors.into_iter().unzip();
+        Self { scopes, foregrounds, backgrounds, background }
     }
 }
 

@@ -17,6 +17,7 @@ use reedi::theme::Theme;
 use reedi::view;
 use reedi::view::ErrorModal;
 use reedi::view::Mode;
+use reedi::view::SearchDisplay;
 use reedi::view::StickyFileNameCache;
 use reedi::viewport::Viewport;
 
@@ -49,6 +50,7 @@ fn screen(
                 Mode::Review,
                 /* spinner */ None,
                 /* pending_count */ None,
+                &SearchDisplay::default(),
                 Some(error_modal),
                 &theme,
                 &mut StickyFileNameCache::default(),

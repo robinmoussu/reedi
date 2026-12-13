@@ -13,6 +13,8 @@ pub mod git;
 pub mod invisible;
 pub mod log;
 pub mod model;
+pub mod search;
+pub mod searching;
 pub mod settings;
 pub mod state;
 pub mod syntax;

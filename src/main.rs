@@ -28,6 +28,7 @@ use reedi::date::DateFormat;
 use reedi::date::Environment;
 use reedi::git;
 use reedi::log;
+use reedi::search::SearchSettings;
 use reedi::settings::DEFAULT_EXPAND_CONTEXT;
 use reedi::settings::Settings;
 use reedi::state;
@@ -148,6 +149,11 @@ fn settings(
             path: path.clone(),
             problem: Problem::Invalid(error.to_string()),
         })?;
+    let (selection, primary_selection) = syntax
+        .as_ref()
+        .and_then(|syntax| syntax.theme.as_ref())
+        .map_or((None, None), syntax::selection_colors);
+    let theme = theme.with_search_colors(selection, primary_selection);
     let settings = Settings {
         theme,
         syntax,
@@ -156,6 +162,7 @@ fn settings(
             .config
             .expand_context
             .map_or(DEFAULT_EXPAND_CONTEXT, NonZeroUsize::get),
+        search: search_settings(&file.config),
     };
     let unknown_settings = if file.unknown_settings.is_empty() {
         None
@@ -163,6 +170,19 @@ fn settings(
         Some((path, file.unknown_settings))
     };
     Ok((settings, unknown_settings))
+}
+
+/// The settings of the search in `config`, the defaults for those unset.
+fn search_settings(config: &Config) -> SearchSettings {
+    let default = SearchSettings::default();
+    SearchSettings {
+        syntax: config.search_pattern.unwrap_or(default.syntax),
+        case: config.search_case.unwrap_or(default.case),
+        result_direction: config
+            .search_result_direction
+            .unwrap_or(default.result_direction),
+        incremental: config.incremental_search.unwrap_or(default.incremental),
+    }
 }
 
 /// Whether the missing grammars are built (`build-grammars`, by default).
