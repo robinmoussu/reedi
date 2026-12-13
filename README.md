@@ -228,8 +228,8 @@ Review mode:
 
 - `/` starts search mode
 - `?` starts search mode backward
-- `n`/`p` (or `n`/`N`) jump to the next/previous match and put it in the middle of the screen,
-  `no more matches` after the last/first one
+- `n`/`p` (or `n`/`N`) jump to the next/previous match, `no more matches` after the last/first one
+- A match the cursor jumps to is put in the middle of the screen, unless it is already displayed
 - `/` or `?` then `enter` with an empty pattern shows the last results again
 - While the cursor waits for a search result, `ctrl+c` cancels the search and the cursor stays
 - `ctrl+l` (or `escape`) clears the screen and hides the match highlights and count; `n`/`p`
@@ -296,7 +296,7 @@ Search mode:
 - In regex mode, a match can span the shown lines of one side: `\s` matches one or more
   whitespace characters, and after a line break also the indentation and comment marker of the
   next line; `\n` the same, but the whitespace must contain a line break
-- Incremental: while typing, matches are highlighted and the screen moves to the next one (the
+- Incremental: while typing, matches are highlighted and the cursor jumps to the next one (the
   previous one after `?`), without slowing typing down
 - Only shown content is searched, without the replacements of invisible characters
 - The status bar shows the match number and count before the percentage

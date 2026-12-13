@@ -1772,11 +1772,12 @@ fn jump_direction(
     }
 }
 
-/// Where `jump` goes with the matches of `search` in the rows of `displayed`, on a screen `height`
-/// rows tall: to the stop `jump.count` stops away in its direction, in the middle of the screen
-/// (unless the first or last row is displayed), once the matches of the revisions displayed there
-/// are known. The rows it needs are built at once with `builder`, moving `viewport` with the rows
-/// it is on.
+/// Where `jump` goes with the matches of `search` in the rows of `displayed`, on the screen of
+/// `viewport`, `height` rows tall: to the stop `jump.count` stops away in its direction, the screen
+/// staying still if the stop is displayed on it (not under its sticky header), otherwise moving to
+/// put the stop in its middle (unless the first or last row is displayed), once the matches of the
+/// revisions displayed there are known. The rows it needs are built at once with `builder`, moving
+/// `viewport` with the rows it is on.
 ///
 /// Fails like [`WrappedRows::build_around()`].
 fn jump_target(
@@ -1853,9 +1854,18 @@ fn jump_target(
         builder,
     )?;
     let cursor = view::find(&displayed.rows, target);
-    let top = cursor
-        .saturating_sub(middle)
-        .min(displayed.rows.len().saturating_sub(height));
+    let covered_rows_count = view::sticky_header(&displayed.rows, *viewport, height)
+        .map_or(0, |header| header.rule_row + 1);
+    let is_displayed = cursor
+        .checked_sub(viewport.top)
+        .is_some_and(|screen_row| (covered_rows_count..height).contains(&screen_row));
+    let top = if is_displayed {
+        viewport.top
+    } else {
+        cursor
+            .saturating_sub(middle)
+            .min(displayed.rows.len().saturating_sub(height))
+    };
     let unsearched_count = displayed_revision_indexes_between(&displayed.rows, top, top + height)
         .filter(|&revision_index| !search.is_searched_or_searched_next(revision_index))
         .count();
@@ -6687,12 +6697,13 @@ mod tests {
     }
 
     /// Where `jump` goes, once known, with the matches of `typed` in the rows `rows` of
-    /// `revisions`, displayed on a screen `height` rows tall.
+    /// `revisions`, displayed on the screen of `viewport`, `height` rows tall.
     fn jumped(
         revisions: &[Revision],
         rows: &mut WrappedRows,
         typed: &str,
         jump: &SearchJump,
+        viewport: Viewport,
         height: usize,
     ) -> JumpTarget {
         with_loaded_inputs(&Revisions::from(revisions.to_vec()), |inputs| {
@@ -6717,17 +6728,12 @@ mod tests {
                 let builder =
                     RowsBuilder::new(inputs, /* syntax */ None, /* rows_job */ None);
                 let deadline = Instant::now() + Duration::from_secs(10);
+                let mut viewport = viewport;
                 loop {
                     search.poll(inputs.foldings);
-                    let target = jump_target(
-                        jump,
-                        &mut search,
-                        rows,
-                        &mut Viewport::default(),
-                        height,
-                        &builder,
-                    )
-                    .unwrap();
+                    let target =
+                        jump_target(jump, &mut search, rows, &mut viewport, height, &builder)
+                            .unwrap();
                     if target != JumpTarget::Unknown {
                         return target;
                     }
@@ -6775,7 +6781,51 @@ mod tests {
         let jump = jump_from(&rows, stops[0], Direction::Forward, StartRow::Excluded, 1);
         assert_eq!(
             jumped(
-                &revisions, &mut rows, "LINE 10", &jump, /* height */ 11
+                &revisions,
+                &mut rows,
+                "LINE 10",
+                &jump,
+                Viewport::default(),
+                /* height */ 11
+            ),
+            JumpTarget::Found(Viewport { cursor: stops[1], top: stops[1] - 5 })
+        );
+    }
+
+    #[test]
+    fn match_displayed_on_the_screen_does_not_move_it_even_inside_the_scrolloff_margin() {
+        let revisions = revisions_with_one_match_each();
+        let mut rows = WrappedRows::new(
+            rows_of_revisions(&revisions, /* width */ 110),
+            fifty_fifty(/* width */ 110),
+        );
+        let stops = rows_displaying(&rows.rows, "LINE 10");
+        let jump = jump_from(&rows, stops[0], Direction::Forward, StartRow::Excluded, 1);
+        // The next stop is on the last row of the screen.
+        let viewport = Viewport { cursor: stops[0], top: stops[1] - 10 };
+        assert_eq!(
+            jumped(
+                &revisions, &mut rows, "LINE 10", &jump, viewport, /* height */ 11
+            ),
+            JumpTarget::Found(Viewport { cursor: stops[1], top: viewport.top })
+        );
+    }
+
+    #[test]
+    fn match_under_the_sticky_header_goes_to_the_middle_of_the_screen() {
+        let revisions = revisions_with_one_match_each();
+        let mut rows = WrappedRows::new(
+            rows_of_revisions(&revisions, /* width */ 110),
+            fifty_fifty(/* width */ 110),
+        );
+        let stops = rows_displaying(&rows.rows, "LINE 10");
+        let jump = jump_from(&rows, stops[0], Direction::Forward, StartRow::Excluded, 1);
+        // The next stop is on the first row of the screen, inside its file.
+        let viewport = Viewport { cursor: stops[1], top: stops[1] };
+        assert!(view::sticky_header(&rows.rows, viewport, /* height */ 11).is_some());
+        assert_eq!(
+            jumped(
+                &revisions, &mut rows, "LINE 10", &jump, viewport, /* height */ 11
             ),
             JumpTarget::Found(Viewport { cursor: stops[1], top: stops[1] - 5 })
         );
@@ -6797,7 +6847,12 @@ mod tests {
             2,
         );
         let JumpTarget::Found(viewport) = jumped(
-            &revisions, &mut rows, "LINE 10", &jump, /* height */ 11,
+            &revisions,
+            &mut rows,
+            "LINE 10",
+            &jump,
+            Viewport::default(),
+            /* height */ 11,
         ) else {
             panic!("the second stop is found");
         };
@@ -6818,7 +6873,12 @@ mod tests {
         ] {
             let jump = jump_from(&rows, stops[1], Direction::Backward, start_row, 1);
             let JumpTarget::Found(viewport) = jumped(
-                &revisions, &mut rows, "LINE 10", &jump, /* height */ 11,
+                &revisions,
+                &mut rows,
+                "LINE 10",
+                &jump,
+                Viewport::default(),
+                /* height */ 11,
             ) else {
                 panic!("a stop is found");
             };
@@ -6837,13 +6897,23 @@ mod tests {
         let jump = jump_from(&rows, stops[2], Direction::Forward, StartRow::Excluded, 1);
         assert_eq!(
             jumped(
-                &revisions, &mut rows, "LINE 10", &jump, /* height */ 11
+                &revisions,
+                &mut rows,
+                "LINE 10",
+                &jump,
+                Viewport::default(),
+                /* height */ 11
             ),
             JumpTarget::NoMoreMatches
         );
         assert_eq!(
             jumped(
-                &revisions, &mut rows, "LINE 99", &jump, /* height */ 11
+                &revisions,
+                &mut rows,
+                "LINE 99",
+                &jump,
+                Viewport::default(),
+                /* height */ 11
             ),
             JumpTarget::NoMatches
         );
