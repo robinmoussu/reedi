@@ -143,6 +143,9 @@ fn hunks(before: &str, after: &str, context: usize) -> Vec<Hunk> {
             kind,
             text: text.to_string(),
             missing_newline,
+            // Known from the syntax of the file, once it is parsed.
+            joins_next: false,
+            continuation_start_len: 0,
         }
     };
     // The lines of `range` in the version of the file of `kind`.

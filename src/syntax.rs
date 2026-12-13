@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -28,6 +29,7 @@ use reedi_highlight::grammar::GrammarConfiguration;
 use reedi_highlight::runtime::Runtime;
 use reedi_highlight::syntax;
 use reedi_highlight::syntax::Context;
+use reedi_highlight::syntax::Highlights;
 use reedi_highlight::syntax::Language;
 use reedi_highlight::syntax::Loader;
 use reedi_highlight::syntax::ParsedText;
@@ -36,6 +38,7 @@ use reedi_highlight::theme::ThemeError;
 use reediif::model::FileChange;
 use reediif::model::FileDiff;
 use reediif::model::LineKind;
+use reediif::model::LineNumbers;
 
 use crate::config;
 use crate::config::APPLICATION_DIRECTORY;
@@ -267,9 +270,7 @@ impl Highlighting {
     /// The language of `text`, the content of the file at `path` (relative to the root of the
     /// repository), if it is detected.
     fn language(&self, path: &[u8], text: &str) -> Option<Language> {
-        // The languages are detected from absolute paths.
-        let path = PathBuf::from("/").join(path.to_str_lossy().as_ref());
-        self.loader.language_for_file(&path, text)
+        language(&self.loader, path, text)
     }
 
     /// The loader of the languages.
@@ -280,7 +281,14 @@ impl Highlighting {
     /// By line of `text`, whose parse is `parsed`, whether it joins the next line, as lines of a
     /// statement or of a paragraph (see `joins()`).
     pub fn text_joins(&self, parsed: &ParsedText, text: &str) -> Vec<bool> {
-        self.joins(parsed, &line_starts(text), text)
+        let line_starts = line_starts(text);
+        joins(
+            &self.loader,
+            parsed,
+            &line_starts,
+            text,
+            0..line_starts.len(),
+        )
     }
 
     /// Parse the versions of `file`.
@@ -352,52 +360,6 @@ impl Highlighting {
         }
     }
 
-    /// By line of `text`, whose parse is `parsed`, whether it joins the next line: both are lines
-    /// of a statement, of a paragraph of comments or of a string, or of a paragraph captured as a
-    /// statement (like in Markdown). A line never joins a blank line. Outside comments and
-    /// strings, it never joins the first line of a statement (like a block's header and its
-    /// body), nor the line after the end of a statement.
-    fn joins(&self, parsed: &ParsedText, line_starts: &[usize], text: &str) -> Vec<bool> {
-        let lines = lines(text, line_starts);
-        let is_blank: Vec<_> = lines
-            .iter()
-            .zip(line_starts)
-            .map(|(line, &line_start)| {
-                line[ignored_len(parsed, line, line_start)..]
-                    .trim()
-                    .is_empty()
-            })
-            .collect();
-        let statement_joins = statement_joins(text, &parsed.statements(&self.loader), line_starts);
-        let is_prose = |index: usize| {
-            let line = lines[index];
-            let line_start = line_starts[index];
-            let start_prose = |line_start: usize, line: &str| {
-                let indentation_len = line.len() - line.trim_start().len();
-                parsed.prose_at(line_start + indentation_len)
-            };
-            let next_line_prose = start_prose(line_starts[index + 1], lines[index + 1]);
-            let is_comment = |prose: &Option<(Context, Range<usize>)>| {
-                prose
-                    .as_ref()
-                    .is_some_and(|(context, _)| *context == Context::Comment)
-            };
-            // The line break and the start of the next line are in the same comment or string (a
-            // line comment can end with the line break), or both lines start in a comment.
-            let break_prose = parsed.prose_at(line_start + line.len());
-            break_prose.is_some() && break_prose == next_line_prose
-                || is_comment(&start_prose(line_start, line)) && is_comment(&next_line_prose)
-        };
-        (0..lines.len())
-            .map(|index| {
-                index + 1 < lines.len()
-                    && !is_blank[index]
-                    && !is_blank[index + 1]
-                    && (statement_joins[index] || is_prose(index))
-            })
-            .collect()
-    }
-
     /// Set, in `lines`, the syntax colors of `theme` of the lines `numbers` (starting at 1) of
     /// `text`, whose parse is `parsed`.
     fn color_lines(
@@ -440,6 +402,198 @@ impl Highlighting {
     }
 }
 
+/// The language of `text`, the content of the file at `path` (relative to the root of the
+/// repository), among those of `loader`, if it is detected.
+fn language(loader: &Loader, path: &[u8], text: &str) -> Option<Language> {
+    // The languages are detected from absolute paths.
+    let path = PathBuf::from("/").join(path.to_str_lossy().as_ref());
+    loader.language_for_file(&path, text)
+}
+
+/// Sets which lines of the hunks of the files are compared as a whole, from the syntax of their
+/// versions.
+#[derive(Debug)]
+pub struct LineJoiner {
+    runtime: Runtime,
+    /// The loader parsing the versions for their structure only, made at its first use; `None` if
+    /// the languages cannot be read.
+    loader: OnceLock<Option<Loader>>,
+}
+
+impl LineJoiner {
+    /// The line joiner of the languages whose grammars are built in `runtime`.
+    pub fn new(runtime: Runtime) -> Self {
+        Self { runtime, loader: OnceLock::new() }
+    }
+
+    /// Set, in each line of the hunks of `files`, whether it joins the next line of its version,
+    /// and the length of its start ignored when it continues the previous one (see
+    /// [`reediif::model::DiffLine::joins_next`]). The lines of a version whose language is
+    /// detected, but whose grammar isn't built, join no line.
+    pub fn join_lines(&self, files: &mut [FileDiff]) {
+        let loader = self.loader.get_or_init(|| {
+            Loader::with_highlights(self.runtime.clone(), Vec::new(), Highlights::Skipped).ok()
+        });
+        let Some(loader) = loader else {
+            return;
+        };
+        for file in files {
+            let numbers: Vec<_> = file.hunks.iter().map(|hunk| hunk.line_numbers()).collect();
+            // The indexes of the lines of the hunks in their version.
+            let line_indexes = |kinds: &[LineKind], number: fn(&LineNumbers) -> Option<usize>| {
+                file.hunks
+                    .iter()
+                    .zip(&numbers)
+                    .flat_map(|(hunk, numbers)| hunk.lines.iter().zip(numbers))
+                    .filter(|(line, _)| kinds.contains(&line.kind))
+                    .filter_map(|(_, numbers)| Some(number(numbers)? - 1))
+                    .collect::<Vec<_>>()
+            };
+            let before = VersionStructure::new(
+                loader,
+                before_path(file),
+                &file.texts.before,
+                &line_indexes(&[LineKind::Removed], |numbers| numbers.before),
+            );
+            let after = VersionStructure::new(
+                loader,
+                &file.path,
+                &file.texts.after,
+                &line_indexes(&[LineKind::Unchanged, LineKind::Added], |numbers| {
+                    numbers.after
+                }),
+            );
+            for (hunk, numbers) in file.hunks.iter_mut().zip(numbers) {
+                for (line, numbers) in hunk.lines.iter_mut().zip(numbers) {
+                    let (structure, number) = match line.kind {
+                        LineKind::Removed => (&before, numbers.before),
+                        LineKind::Unchanged | LineKind::Added => (&after, numbers.after),
+                    };
+                    if let (Some(structure), Some(number)) = (structure, number) {
+                        line.joins_next = structure.joins.get(number - 1) == Some(&true);
+                        line.continuation_start_len =
+                            structure.continuation_start_len(&line.text, number);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which lines of a version of a file join the next line, and what tells the start of a line
+/// ignored when it continues the previous one.
+struct VersionStructure {
+    /// By line, whether it joins the next line; `false` for the lines whose joins aren't computed.
+    joins: Vec<bool>,
+    /// The parse of the version, `None` if its language isn't detected.
+    parsed: Option<ParsedVersion>,
+}
+
+impl VersionStructure {
+    /// The structure of `text`, the content of the file at `path` (relative to the root of the
+    /// repository), parsed with `loader`, with the joins of the lines `line_indexes` only (all of
+    /// them if the language isn't detected). `None` if the file doesn't exist, or if its language
+    /// is detected but it cannot be parsed.
+    fn new(
+        loader: &Loader,
+        path: &[u8],
+        text: &Option<String>,
+        line_indexes: &[usize],
+    ) -> Option<Self> {
+        let text = text.as_deref()?;
+        let Some(language) = language(loader, path, text) else {
+            return Some(Self {
+                joins: plain_text_joins(text),
+                parsed: None,
+            });
+        };
+        let parsed = syntax::parse(text, language, loader, &mut BTreeSet::new()).ok()?;
+        let line_starts = line_starts(text);
+        Some(Self {
+            joins: joins(
+                loader,
+                &parsed,
+                &line_starts,
+                text,
+                line_indexes.iter().copied(),
+            ),
+            parsed: Some(ParsedVersion { parsed, line_starts }),
+        })
+    }
+
+    /// The length of the start of the line `number` (starting at 1), whose text is `line`, ignored
+    /// when it continues the previous line (see
+    /// [`reediif::model::DiffLine::continuation_start_len`]).
+    fn continuation_start_len(&self, line: &str, number: usize) -> usize {
+        let line_start = self
+            .parsed
+            .as_ref()
+            .and_then(|parsed| Some((parsed, *parsed.line_starts.get(number - 1)?)));
+        match line_start {
+            Some((parsed, line_start)) => ignored_len(&parsed.parsed, line, line_start),
+            None => line.len() - line.trim_start().len(),
+        }
+    }
+}
+
+/// By line of `text`, whose parse with `loader` is `parsed`, and whose lines start at the bytes
+/// `line_starts`, whether it joins the next line, computed for the lines `line_indexes` only
+/// (`false` for the others): both are lines of a statement, of a paragraph of comments or of a
+/// string, or of a paragraph captured as a statement (like in Markdown). A line never joins a blank
+/// line, and a line starting in a comment only joins another one. Outside comments and strings, a
+/// line never joins the first line of a statement (like a block's header and its body), nor the
+/// line after the end of a statement.
+fn joins(
+    loader: &Loader,
+    parsed: &ParsedText,
+    line_starts: &[usize],
+    text: &str,
+    line_indexes: impl IntoIterator<Item = usize>,
+) -> Vec<bool> {
+    let lines = lines(text, line_starts);
+    let is_blank = |index: usize| {
+        let line = lines[index];
+        line[ignored_len(parsed, line, line_starts[index])..]
+            .trim()
+            .is_empty()
+    };
+    let statement_joins = statement_joins(text, &parsed.statements(loader), line_starts);
+    // The comment or string the line `index` starts in, after its indentation, if any.
+    let start_prose = |index: usize| {
+        let line = lines[index];
+        let indentation_len = line.len() - line.trim_start().len();
+        parsed.prose_at(line_starts[index] + indentation_len)
+    };
+    let starts_in_comment = |prose: &Option<(Context, Range<usize>)>| {
+        prose
+            .as_ref()
+            .is_some_and(|(context, _)| *context == Context::Comment)
+    };
+    let joins_next = |index: usize| {
+        if index + 1 >= lines.len() || is_blank(index) || is_blank(index + 1) {
+            return false;
+        }
+        let (prose, next_prose) = (start_prose(index), start_prose(index + 1));
+        match (starts_in_comment(&prose), starts_in_comment(&next_prose)) {
+            (true, true) => true,
+            // The line break and the start of the next line are in the same comment or string (a
+            // line comment can end with the line break).
+            (false, false) => {
+                statement_joins[index] || {
+                    let break_prose = parsed.prose_at(line_starts[index] + lines[index].len());
+                    break_prose.is_some() && break_prose == next_prose
+                }
+            }
+            _ => false,
+        }
+    };
+    let mut joins = vec![false; lines.len()];
+    for index in line_indexes {
+        joins[index] = joins_next(index);
+    }
+    joins
+}
+
 /// The byte offset of the start of each line of `text`.
 fn line_starts(text: &str) -> Vec<usize> {
     iter::once(0)
@@ -453,6 +607,19 @@ fn lines<'a>(text: &'a str, line_starts: &[usize]) -> Vec<&'a str> {
         .iter()
         .zip(line_starts.iter().skip(1).copied().chain([text.len()]))
         .map(|(&start, end)| text[start..end].trim_end_matches('\n'))
+        .collect()
+}
+
+/// By line of `text`, whose language isn't detected, whether it joins the next line: both are
+/// lines of a paragraph, not blank.
+fn plain_text_joins(text: &str) -> Vec<bool> {
+    let lines: Vec<_> = text.split('\n').collect();
+    (0..lines.len())
+        .map(|index| {
+            lines
+                .get(index + 1)
+                .is_some_and(|next| !lines[index].trim().is_empty() && !next.trim().is_empty())
+        })
         .collect()
 }
 
@@ -816,6 +983,8 @@ pub fn build_grammars(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::slice;
+
     use reedi_highlight::test_support::runtime_in;
     use reedi_highlight::test_support::rust_grammar;
     use reediif::model::Hunk;
@@ -1102,11 +1271,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn line_of_code_and_comment_line_of_a_statement_do_not_join() {
+        let directory = tempfile::tempdir().unwrap();
+        let highlighting = rust_highlighting(directory.path());
+        let text = "fn a() {\n    b(c,\n        // d\n        e);\n}\n";
+        assert_eq!(joined_rust_line_indexes(&highlighting, text), []);
+    }
+
+    #[test]
     fn lines_of_a_paragraph_of_a_string_join() {
         let directory = tempfile::tempdir().unwrap();
         let highlighting = rust_highlighting(directory.path());
         let text = "const A: &str = \"a\nb\n\nc\";\n";
         assert_eq!(joined_rust_line_indexes(&highlighting, text), [0]);
+    }
+
+    /// A line joiner with a runtime in `directory`, and the Rust grammar of the tests.
+    pub(crate) fn rust_line_joiner(directory: &Path) -> LineJoiner {
+        let runtime = runtime_in(directory);
+        runtime.write_built_in_files().unwrap();
+        let mut loader =
+            Loader::with_highlights(runtime.clone(), Vec::new(), Highlights::Skipped).unwrap();
+        loader.set_grammar("rust", rust_grammar());
+        LineJoiner {
+            runtime,
+            loader: OnceLock::from(Some(loader)),
+        }
+    }
+
+    /// For each line of the hunks of `file`, once joined by `line_joiner`: whether it joins the
+    /// next line, and the length of its start ignored when it continues the previous one.
+    fn joined_lines(line_joiner: &LineJoiner, mut file: FileDiff) -> Vec<(bool, usize)> {
+        line_joiner.join_lines(slice::from_mut(&mut file));
+        file.hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| (line.joins_next, line.continuation_start_len))
+            .collect()
+    }
+
+    /// The file at `path`, added with the content `text`, in a single hunk of all its lines.
+    fn added_file(path: &str, text: &str) -> FileDiff {
+        FileDiff {
+            hunks: vec![Hunk {
+                before_first_line: 1,
+                after_first_line: 1,
+                lines: text
+                    .lines()
+                    .map(|text| line(LineKind::Added, text))
+                    .collect(),
+            }],
+            ..file(path, None, Some(text))
+        }
+    }
+
+    #[test]
+    fn lines_of_a_paragraph_of_a_text_without_language_join() {
+        let directory = tempfile::tempdir().unwrap();
+        let line_joiner = rust_line_joiner(directory.path());
+        let text = "a\n  b\n\nc\nd\n";
+        assert_eq!(
+            joined_lines(&line_joiner, added_file("notes", text)),
+            [(true, 0), (false, 2), (false, 0), (true, 0), (false, 0)]
+        );
+    }
+
+    #[test]
+    fn continuation_of_a_comment_line_starts_after_its_punctuation() {
+        let directory = tempfile::tempdir().unwrap();
+        let line_joiner = rust_line_joiner(directory.path());
+        let text = "fn a() {\n    // b\n    // c\n}\n";
+        assert_eq!(
+            joined_lines(&line_joiner, added_file(RUST_PATH, text)),
+            [(false, 0), (true, 6), (false, 6), (false, 0)]
+        );
+    }
+
+    #[test]
+    fn removed_lines_join_in_the_version_before() {
+        let directory = tempfile::tempdir().unwrap();
+        let line_joiner = rust_line_joiner(directory.path());
+        let before = "fn a() {\n    b(c,\n        d);\n}\n";
+        let file = FileDiff {
+            hunks: vec![Hunk {
+                before_first_line: 1,
+                after_first_line: 1,
+                lines: before
+                    .lines()
+                    .map(|text| line(LineKind::Removed, text))
+                    .collect(),
+            }],
+            ..file(RUST_PATH, Some(before), None)
+        };
+        assert_eq!(
+            joined_lines(&line_joiner, file),
+            [(false, 0), (true, 4), (false, 8), (false, 0)]
+        );
+    }
+
+    #[test]
+    fn lines_of_a_language_whose_grammar_is_not_built_join_no_line() {
+        let directory = tempfile::tempdir().unwrap();
+        let line_joiner = rust_line_joiner(directory.path());
+        let text = "a = (1,\n     2)\n";
+        assert_eq!(
+            joined_lines(&line_joiner, added_file("a.py", text)),
+            [(false, 0), (false, 0)]
+        );
     }
 
     #[test]

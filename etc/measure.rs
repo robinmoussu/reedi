@@ -21,6 +21,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
@@ -439,9 +440,12 @@ fn keys(scenario: Scenario, repository: &Path, (width, height): (u16, u16)) -> (
             true,
         ),
         Scenario::HalfPage => {
+            let line_joiner = reedi::syntax::runtime()
+                .map(|runtime| Arc::new(reedi::syntax::LineJoiner::new(runtime)));
             let revisions = reedi::log::revisions_shown_at_startup(
                 &reedi::cli::Cli::parse_from(["reedi"]),
                 repository,
+                line_joiner,
             )
             .unwrap();
             let rows_count = reedi::test_support::rows_of_revisions(&revisions, width).len();

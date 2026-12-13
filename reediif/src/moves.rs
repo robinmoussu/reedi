@@ -15,6 +15,7 @@ use crate::pairing::is_similar;
 use crate::pairing::prepared;
 use crate::pairing::tokenized;
 use crate::pairing::tokens_distance;
+use crate::pairing::unpaired_lines;
 
 /// The number of alphanumeric characters (counted on the left side) a block of moved lines needs,
 /// like git.
@@ -55,11 +56,12 @@ impl Moves {
 /// The moved lines of the revision of `files`, whose lines are displayed as `pairs` says (by file,
 /// then by hunk).
 ///
-/// A removed line and an added line that aren't displayed side by side are compared ignoring the
-/// whitespace at both ends of each one, and the start of each line given by `ignored_lens` (by
-/// file, hunk and line, its length in bytes; none for the lines missing from it), like the prefix
-/// of a doc comment, so that a block moved from documentation to code (or back) is matched. They are similar
-/// if they are at most `max_distance` apart (see [`crate::pairing::pairs()`]), and matched if:
+/// A removed line and an added line of unpaired units (see [`unpaired_lines()`]) are compared
+/// ignoring the whitespace at both ends of each one, and the start of each line given by
+/// `ignored_lens` (by file, hunk and line, its length in bytes; none for the lines missing from
+/// it), like the prefix of a doc comment, so that a block moved from documentation to code (or
+/// back) is matched. They are similar if they are at most `max_distance` apart (see
+/// [`crate::pairing::pairs()`]), and matched if:
 /// - they are identical, and their text is rare (see [`MAX_RARE_LINES_COUNT`]),
 /// - or they are similar and in the same file (identical lines with a frequent text excepted),
 /// - or they are similar, and their closest non-blank lines above or below are matched with each
@@ -450,16 +452,19 @@ impl Candidates {
                 .enumerate()
                 .flat_map(|(file_index, (file, file_pairs))| {
                     file.hunks.iter().zip(file_pairs).enumerate().flat_map(
-                        move |(hunk_index, (_, hunk_pairs))| {
-                            hunk_pairs.iter().filter_map(move |pair| {
-                                match (kind, pair.before, pair.after) {
-                                    (LineKind::Removed, Some(line_index), None)
-                                    | (LineKind::Added, None, Some(line_index)) => {
-                                        Some(LineId { file_index, hunk_index, line_index })
-                                    }
-                                    _ => None,
-                                }
-                            })
+                        move |(hunk_index, (hunk, hunk_pairs))| {
+                            unpaired_lines(hunk, hunk_pairs)
+                                .into_iter()
+                                .zip(&hunk.lines)
+                                .enumerate()
+                                .filter(move |(_, (is_unpaired, line))| {
+                                    *is_unpaired && line.kind == kind
+                                })
+                                .map(move |(line_index, _)| LineId {
+                                    file_index,
+                                    hunk_index,
+                                    line_index,
+                                })
                         },
                     )
                 })

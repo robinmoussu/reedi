@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
@@ -19,6 +20,7 @@ use reedi::config;
 use reedi::config::Colorscheme;
 use reedi::config::Config;
 use reedi::config::ConfigError;
+use reedi::config::ConfigFile;
 use reedi::config::Problem;
 use reedi::config::UnknownSetting;
 use reedi::date::DateDisplay;
@@ -30,11 +32,13 @@ use reedi::settings::DEFAULT_EXPAND_CONTEXT;
 use reedi::settings::Settings;
 use reedi::state;
 use reedi::syntax;
+use reedi::syntax::LineJoiner;
 use reedi::syntax::SyntaxSettings;
 use reedi::theme;
 use reedi::theme::ColorEnvironment;
 use reedi::theme::Theme;
 use reedi_gix_compat::locale::Locale;
+use reedi_highlight::runtime::Runtime;
 
 fn main() -> ExitCode {
     match run() {
@@ -67,9 +71,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             GrammarAction::Build => syntax::build_grammars(&runtime),
         };
     }
+    let config_path = config::file_path()
+        .ok_or("cannot locate the config file: no $XDG_CONFIG_HOME nor home directory")?;
+    let config_file = config::read(&config_path)?;
+    let runtime = syntax::runtime();
+    // Written before the revisions are loaded, which parses them with the built-in queries.
+    // Without them, there are no syntax colors.
+    if let Some(runtime) = &runtime
+        && builds_grammars(&config_file.config)
+    {
+        let _ = runtime.write_built_in_files();
+    }
+    let line_joiner = runtime
+        .clone()
+        .map(|runtime| Arc::new(LineJoiner::new(runtime)));
     // Loaded in the background while the settings are read.
-    let revisions = log::revisions_stream(&cli, &std::env::current_dir()?)?;
-    let (settings, unknown_settings) = settings(&cli)?;
+    let revisions = log::revisions_stream(&cli, &std::env::current_dir()?, line_joiner)?;
+    let (settings, unknown_settings) = settings(&cli, config_path, config_file, runtime)?;
     let sent_events = SentEvents::new(
         cli.send_keys.unwrap_or_default().0,
         cli.send_keys_after_parse.unwrap_or_default().0,
@@ -105,27 +123,31 @@ fn run() -> Result<(), Box<dyn Error>> {
 /// The path of the config file, and its unrecognized settings (at least one).
 type UnknownSettings = (PathBuf, Vec<UnknownSetting>);
 
-/// The settings, read from the command line and the config file, and the path and unrecognized
-/// settings of the config file, if there are any.
+/// The settings, read from the command line and `file`, the config file at `path`, with the
+/// runtime directories `runtime`, if they can be located, and the path and unrecognized settings
+/// of the config file, if there are any.
 ///
 /// If neither `--color` nor the environment disables colors and the colorscheme is unset, the
 /// terminal background is detected before entering the alternate screen.
 ///
 /// Fails if the config file cannot be used.
-fn settings(cli: &Cli) -> Result<(Settings, Option<UnknownSettings>), Box<dyn Error>> {
-    let path = config::file_path()
-        .ok_or("cannot locate the config file: no $XDG_CONFIG_HOME nor home directory")?;
-    let file = config::read(&path)?;
+fn settings(
+    cli: &Cli,
+    path: PathBuf,
+    file: ConfigFile,
+    runtime: Option<Runtime>,
+) -> Result<(Settings, Option<UnknownSettings>), Box<dyn Error>> {
     let theme = Theme::from_color_mode_and_colorscheme(
         cli.color_mode,
         ColorEnvironment::current(),
         file.config.colorscheme,
         theme::detect,
     );
-    let syntax = syntax_settings(&file.config, theme.colorscheme).map_err(|error| ConfigError {
-        path: path.clone(),
-        problem: Problem::Invalid(error.to_string()),
-    })?;
+    let syntax =
+        syntax_settings(&file.config, theme.colorscheme, runtime).map_err(|error| ConfigError {
+            path: path.clone(),
+            problem: Problem::Invalid(error.to_string()),
+        })?;
     let settings = Settings {
         theme,
         syntax,
@@ -143,23 +165,25 @@ fn settings(cli: &Cli) -> Result<(Settings, Option<UnknownSettings>), Box<dyn Er
     Ok((settings, unknown_settings))
 }
 
-/// What the syntax is computed with, for the reedi `colorscheme` (see [`syntax::theme()`]): without
-/// colors in monochrome or without theme, `None` without runtime directory. If the missing grammars
-/// are built (`build-grammars`, by default), the built-in queries and themes are written first.
+/// Whether the missing grammars are built (`build-grammars`, by default).
+fn builds_grammars(config: &Config) -> bool {
+    config.build_grammars.unwrap_or(true)
+}
+
+/// What the syntax is computed with, with the runtime directories `runtime`, for the reedi
+/// `colorscheme` (see [`syntax::theme()`]): without colors in monochrome or without theme, `None`
+/// without runtime directories.
 ///
 /// Fails if `syntax-theme` names no theme.
 fn syntax_settings(
     config: &Config,
     colorscheme: Colorscheme,
+    runtime: Option<Runtime>,
 ) -> Result<Option<SyntaxSettings>, syntax::UnknownThemeError> {
-    let Some(runtime) = syntax::runtime() else {
+    let Some(runtime) = runtime else {
         return Ok(None);
     };
-    let build_grammars = config.build_grammars.unwrap_or(true);
-    if build_grammars {
-        // Without them, there are no syntax colors.
-        let _ = runtime.write_built_in_files();
-    }
+    let build_grammars = builds_grammars(config);
     let loader = syntax::theme_loader(&runtime);
     let theme = match syntax::theme(
         config.syntax_theme.as_ref(),

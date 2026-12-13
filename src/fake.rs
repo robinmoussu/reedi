@@ -26,6 +26,8 @@ const RTL_THEN_LTR_SUMMARY: &str = "rtl_then_ltr_summary";
 const LTR_THEN_RTL_SUMMARY: &str = "ltr_then_rtl_summary";
 #[cfg(any(test, feature = "test-support"))]
 const MOVED_LINES: &str = "moved_lines";
+#[cfg(any(test, feature = "test-support"))]
+const LINE_JOINING: &str = "line_joining";
 
 /// All the fake commits, in topological order (oldest first): the folders of
 /// `etc/fake_commits/`, from the highest index to `00`.
@@ -129,6 +131,13 @@ pub fn moved_lines() -> Commit {
     named(MOVED_LINES)
 }
 
+/// A commit rewrapping the lines of paragraphs and statements, with and without real changes (see
+/// its body).
+#[cfg(any(test, feature = "test-support"))]
+pub fn line_joining() -> Commit {
+    named(LINE_JOINING)
+}
+
 #[cfg(test)]
 mod tests {
     use reediif::model::FileChange;
@@ -178,6 +187,7 @@ mod tests {
             rtl_summary(),
             rtl_then_ltr_summary(),
             ltr_then_rtl_summary(),
+            line_joining(),
         ] {
             assert!(hashes.contains(&commit.hash), "{}", commit.subject);
         }

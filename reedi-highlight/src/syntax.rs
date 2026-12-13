@@ -94,7 +94,8 @@ impl LanguageData {
             .unwrap_or(&self.config.language_id)
     }
 
-    /// Loads the grammar and compiles the highlights, injections and locals for the language.
+    /// Loads the grammar and compiles the highlights (unless the loader skips them), injections and
+    /// locals for the language.
     pub fn compile_syntax_config(
         &self,
         loader: &Loader,
@@ -106,9 +107,13 @@ impl LanguageData {
         else {
             return Ok(None);
         };
-        let highlight_query_text = loader.read_query(name, "highlights.scm");
+        let read_highlights = |query_filename| match loader.highlights {
+            Highlights::Compiled => loader.read_query(name, query_filename),
+            Highlights::Skipped => String::new(),
+        };
+        let highlight_query_text = read_highlights("highlights.scm");
         let injection_query_text = loader.read_query(name, "injections.scm");
-        let local_query_text = loader.read_query(name, "locals.scm");
+        let local_query_text = read_highlights("locals.scm");
         let config = SyntaxConfig::new(
             grammar,
             &highlight_query_text,
@@ -193,9 +198,18 @@ fn reconfigure_highlights(config: &SyntaxConfig, recognized_names: &[String]) {
     });
 }
 
+/// Whether a loader compiles the highlights of the languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Highlights {
+    Compiled,
+    /// The texts are parsed faster, for their structure only: they can't be highlighted.
+    Skipped,
+}
+
 #[derive(Debug)]
 pub struct Loader {
     runtime: Runtime,
+    highlights: Highlights,
     languages: Vec<LanguageData>,
     languages_by_extension: HashMap<String, Language>,
     languages_by_shebang: HashMap<String, Language>,
@@ -210,6 +224,16 @@ pub struct Loader {
 impl Loader {
     /// A loader of the built-in languages, whose highlights are the `scopes` of a theme.
     pub fn new(runtime: Runtime, scopes: Vec<String>) -> Result<Self, globset::Error> {
+        Self::with_highlights(runtime, scopes, Highlights::Compiled)
+    }
+
+    /// A loader of the built-in languages, whose highlights, if `highlights` are compiled, are
+    /// the `scopes` of a theme.
+    pub fn with_highlights(
+        runtime: Runtime,
+        scopes: Vec<String>,
+        highlights: Highlights,
+    ) -> Result<Self, globset::Error> {
         let config = Configuration::built_in();
         let mut languages = Vec::with_capacity(config.language.len());
         let mut languages_by_extension = HashMap::new();
@@ -238,6 +262,7 @@ impl Loader {
 
         Ok(Self {
             runtime,
+            highlights,
             languages,
             languages_by_extension,
             languages_by_shebang,
@@ -572,28 +597,35 @@ impl ParsedText {
             .map_or(Context::Code, |(context, _)| context)
     }
 
-    /// The innermost comment or string containing the byte `index` of the parsed text, in the
-    /// innermost language at it, with its bytes, if any.
+    /// The innermost comment or string containing the byte `index` of the parsed text, with its
+    /// bytes, if any: in the innermost language at it, or in the language it is injected in, like
+    /// a comment whose text is parsed as a language of its own.
     pub fn prose_at(&self, index: usize) -> Option<(Context, Range<usize>)> {
         let index = u32::try_from(index).unwrap_or(u32::MAX);
-        let mut node = self
-            .syntax
-            .descendant_for_byte_range(index, index.saturating_add(1));
-        while let Some(current) = node {
-            // The kinds are named by each grammar, like `line_comment` or `string_literal`.
-            let kind = current.kind();
-            let range = current.start_byte() as usize..current.end_byte() as usize;
-            if kind.contains("comment") {
-                return Some((Context::Comment, range));
+        let end = index.saturating_add(1);
+        let layers: Vec<_> = self.syntax.layers_for_byte_range(index, end).collect();
+        // From the innermost language.
+        for layer in layers.into_iter().rev() {
+            let Some(tree) = self.syntax.layer(layer).tree() else {
+                continue;
+            };
+            let mut node = tree.root_node().descendant_for_byte_range(index, end);
+            while let Some(current) = node {
+                // The kinds are named by each grammar, like `line_comment` or `string_literal`.
+                let kind = current.kind();
+                let range = current.start_byte() as usize..current.end_byte() as usize;
+                if kind.contains("comment") {
+                    return Some((Context::Comment, range));
+                }
+                if kind.contains("string") {
+                    return Some((Context::String, range));
+                }
+                // The code of an interpolation, like `{a}` in `f"{a}"`, isn't in its string.
+                if kind.contains("interpolation") || kind.contains("substitution") {
+                    return None;
+                }
+                node = current.parent();
             }
-            if kind.contains("string") {
-                return Some((Context::String, range));
-            }
-            // The code of an interpolation, like `{a}` in `f"{a}"`, isn't in its string.
-            if kind.contains("interpolation") || kind.contains("substitution") {
-                return None;
-            }
-            node = current.parent();
         }
         None
     }

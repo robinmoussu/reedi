@@ -31,21 +31,52 @@ pub struct Pair {
 
 /// The rows of `hunk`, in order.
 ///
-/// An unchanged line is displayed in both halves. The removed and added lines between two
-/// unchanged lines are paired greedily: each removed line is paired with the first following added
-/// line that is similar enough, and the added lines skipped to find it are unpaired. A removed line
-/// with no similar added line is unpaired.
+/// An unchanged line is displayed in both halves. Between two unchanged lines, the removed lines
+/// and the added lines are split into units: the runs of lines each joining the next one (see
+/// [`DiffLine::joins_next`]), compared as a whole (see [`UnitText`]). The units are paired
+/// greedily: each removed unit is paired with the first following added unit that is similar
+/// enough, and the added units skipped to find it are unpaired. A removed unit with no similar
+/// added unit is unpaired. The lines of two paired units are displayed side by side, in order, the
+/// extra lines of the longer unit alone.
 ///
-/// Two lines are similar enough if their distance is at most `max_distance`: the distance is the
+/// Two units are similar enough if their distance is at most `max_distance`: the distance is the
 /// proportion of their text that is modified, between 0 (identical) and 1 (nothing in common), with
 /// each tab counting as `tab_width` spaces.
 pub fn pairs(hunk: &Hunk, max_distance: f64, tab_width: usize) -> Vec<Pair> {
+    runs(hunk)
+        .into_iter()
+        .flat_map(|run| match run {
+            Run::Unchanged(indexes) => indexes
+                .into_iter()
+                .map(|index| Pair { before: Some(index), after: Some(index) })
+                .collect(),
+            Run::Modified { removed, added } => {
+                pair_units(&hunk.lines, &removed, &added, max_distance, tab_width)
+            }
+        })
+        .collect()
+}
+
+/// The lines of a hunk between two unchanged lines, or between two modified lines.
+enum Run {
+    /// The indexes of the unchanged lines.
+    Unchanged(Vec<usize>),
+    /// The units of the removed lines and of the added lines (see [`pairs()`]), each one the
+    /// indexes of its lines.
+    Modified {
+        removed: Vec<Vec<usize>>,
+        added: Vec<Vec<usize>>,
+    },
+}
+
+/// The runs of the lines of `hunk`, in order.
+fn runs(hunk: &Hunk) -> Vec<Run> {
     let lines: Vec<_> = hunk.lines.iter().enumerate().collect();
     lines
         .chunk_by(|(_, a), (_, b)| {
             (a.kind == LineKind::Unchanged) == (b.kind == LineKind::Unchanged)
         })
-        .flat_map(|group| {
+        .map(|group| {
             let indexes = |kind| {
                 group
                     .iter()
@@ -53,34 +84,56 @@ pub fn pairs(hunk: &Hunk, max_distance: f64, tab_width: usize) -> Vec<Pair> {
                     .map(|(index, _)| *index)
                     .collect::<Vec<_>>()
             };
-            let unchanged = indexes(LineKind::Unchanged)
-                .into_iter()
-                .map(|index| Pair { before: Some(index), after: Some(index) });
-            let modified = pair_modified(
-                &hunk.lines,
-                &indexes(LineKind::Removed),
-                &indexes(LineKind::Added),
-                max_distance,
-                tab_width,
-            );
-            unchanged.chain(modified)
+            // The removed (or added) lines of a run are consecutive lines of their version.
+            let units = |kind| {
+                indexes(kind)
+                    .chunk_by(|&previous, _| hunk.lines[previous].joins_next)
+                    .map(<[usize]>::to_vec)
+                    .collect()
+            };
+            if group[0].1.kind == LineKind::Unchanged {
+                Run::Unchanged(indexes(LineKind::Unchanged))
+            } else {
+                Run::Modified {
+                    removed: units(LineKind::Removed),
+                    added: units(LineKind::Added),
+                }
+            }
         })
         .collect()
 }
 
-/// The rows displaying the `removed` and `added` lines (indexes in `lines`), see [`pairs()`].
-fn pair_modified(
+/// By line of `hunk`, the index of the unit it is in among `units` (see [`pairs()`]), whose lines
+/// are added to it, `None` for an unchanged line.
+fn unit_indexes(hunk: &Hunk, units: &mut Vec<Vec<usize>>) -> Vec<Option<usize>> {
+    let mut unit_indexes = vec![None; hunk.lines.len()];
+    for run in runs(hunk) {
+        if let Run::Modified { removed, added } = run {
+            for unit in removed.into_iter().chain(added) {
+                for &index in &unit {
+                    unit_indexes[index] = Some(units.len());
+                }
+                units.push(unit);
+            }
+        }
+    }
+    unit_indexes
+}
+
+/// The rows displaying the `removed` and `added` units of lines (indexes in `lines`), see
+/// [`pairs()`].
+fn pair_units(
     lines: &[DiffLine],
-    removed: &[usize],
-    added: &[usize],
+    removed: &[Vec<usize>],
+    added: &[Vec<usize>],
     max_distance: f64,
     tab_width: usize,
 ) -> Vec<Pair> {
-    // Each line is compared with several others: it is prepared and tokenized once.
-    let prepare = |indexes: &[usize]| {
-        indexes
+    // Each unit is compared with several others: it is prepared and tokenized once.
+    let prepare = |units: &[Vec<usize>]| {
+        units
             .iter()
-            .map(|&index| prepared(&lines[index].text, tab_width))
+            .map(|unit| prepared(&UnitText::new(lines, unit).text, tab_width))
             .collect::<Vec<_>>()
     };
     let (removed_texts, added_texts) = (prepare(removed), prepare(added));
@@ -93,35 +146,183 @@ fn pair_modified(
         .iter()
         .map(|text| tokenized(text, &mut ids))
         .collect();
+    // The rows of the lines of an unpaired unit.
+    let alone = |unit: &[usize]| {
+        unit.iter()
+            .map(|&index| {
+                if lines[index].kind == LineKind::Removed {
+                    Pair { before: Some(index), after: None }
+                } else {
+                    Pair { before: None, after: Some(index) }
+                }
+            })
+            .collect::<Vec<_>>()
+    };
     let mut next = 0;
     let mut pairs: Vec<_> = removed
         .iter()
         .zip(&removed_tokens)
-        .flat_map(|(&before, before_tokens)| {
+        .flat_map(|(before, before_tokens)| {
             let similar = added_tokens[next..]
                 .iter()
                 .position(|after_tokens| is_similar(before_tokens, after_tokens, max_distance));
             let rows: Vec<_> = match similar {
-                Some(skipped) => added[next..next + skipped]
-                    .iter()
-                    .map(|&after| Pair { before: None, after: Some(after) })
-                    .chain(iter::once(Pair {
-                        before: Some(before),
-                        after: Some(added[next + skipped]),
-                    }))
-                    .collect(),
-                None => vec![Pair { before: Some(before), after: None }],
+                Some(skipped) => {
+                    let after = &added[next + skipped];
+                    added[next..next + skipped]
+                        .iter()
+                        .flat_map(|unit| alone(unit))
+                        .chain((0..before.len().max(after.len())).map(|position| Pair {
+                            before: before.get(position).copied(),
+                            after: after.get(position).copied(),
+                        }))
+                        .collect()
+                }
+                None => alone(before),
             };
             next += similar.map_or(0, |skipped| skipped + 1);
             rows
         })
         .collect();
-    pairs.extend(
-        added[next..]
-            .iter()
-            .map(|&after| Pair { before: None, after: Some(after) }),
-    );
+    pairs.extend(added[next..].iter().flat_map(|unit| alone(unit)));
     pairs
+}
+
+/// The text of a unit of lines compared as a whole (see [`pairs()`]): its lines separated by a
+/// space, without the whitespace ending each line but the last, nor the continuation start of each
+/// line but the first (see [`DiffLine::continuation_start_len`]) and the whitespace after it.
+struct UnitText {
+    text: String,
+    /// By line of the unit, its part of [`Self::text`].
+    parts: Vec<UnitPart>,
+}
+
+/// The part of a line in the text of its unit (see [`UnitText`]).
+struct UnitPart {
+    /// The byte the part starts at in the text of the unit.
+    text_start: usize,
+    /// The byte the part starts at in the line.
+    line_start: usize,
+    len: usize,
+}
+
+impl UnitText {
+    /// The text of the unit of the lines `unit` (indexes in `lines`).
+    fn new(lines: &[DiffLine], unit: &[usize]) -> Self {
+        let mut text = String::new();
+        let parts = unit
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| {
+                let line = &lines[index];
+                let start = if position == 0 {
+                    0
+                } else {
+                    // An invalid start is ignored.
+                    let start = line.continuation_start_len;
+                    let rest = line.text.get(start..).unwrap_or(&line.text);
+                    line.text.len() - rest.trim_start().len()
+                };
+                let end = if position + 1 == unit.len() {
+                    line.text.len()
+                } else {
+                    start + line.text[start..].trim_end().len()
+                };
+                if position > 0 {
+                    text.push(' ');
+                }
+                let part = UnitPart {
+                    text_start: text.len(),
+                    line_start: start,
+                    len: end - start,
+                };
+                text.push_str(&line.text[start..end]);
+                part
+            })
+            .collect();
+        Self { text, parts }
+    }
+
+    /// By line of the unit, the parts of the byte ranges `ranges` of the text of the unit that are
+    /// in the line, as byte ranges of the line.
+    fn line_ranges(&self, ranges: &[Range<usize>]) -> Vec<Vec<Range<usize>>> {
+        self.parts
+            .iter()
+            .map(|part| {
+                let part_end = part.text_start + part.len;
+                let line_byte = |text_byte: usize| text_byte - part.text_start + part.line_start;
+                ranges
+                    .iter()
+                    .filter_map(|range| {
+                        let start = range.start.max(part.text_start);
+                        let end = range.end.min(part_end);
+                        if start < end {
+                            Some(line_byte(start)..line_byte(end))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// By line of `hunk`, displayed as `pairs` says (see [`pairs()`]), the byte ranges of its words
+/// that differ from the unit its unit is paired with (see [`changed_ranges()`]): `None` for an
+/// unchanged line, and for a line of an unpaired unit.
+pub fn changed_ranges_by_line(hunk: &Hunk, pairs: &[Pair]) -> Vec<Option<Vec<Range<usize>>>> {
+    let mut units = Vec::new();
+    let unit_indexes = unit_indexes(hunk, &mut units);
+    let mut ranges = vec![None; hunk.lines.len()];
+    for pair in pairs {
+        let (Some(before), Some(after)) = (pair.before, pair.after) else {
+            continue;
+        };
+        let (Some(removed_unit), Some(added_unit)) = (unit_indexes[before], unit_indexes[after])
+        else {
+            continue;
+        };
+        // The first row of two paired units displays their first lines.
+        if units[removed_unit][0] != before {
+            continue;
+        }
+        let (removed, added) = (&units[removed_unit], &units[added_unit]);
+        let removed_text = UnitText::new(&hunk.lines, removed);
+        let added_text = UnitText::new(&hunk.lines, added);
+        let (removed_ranges, added_ranges) = changed_ranges(&removed_text.text, &added_text.text);
+        for (indexes, text, unit_ranges) in [
+            (removed, removed_text, removed_ranges),
+            (added, added_text, added_ranges),
+        ] {
+            for (&index, line_ranges) in indexes.iter().zip(text.line_ranges(&unit_ranges)) {
+                ranges[index] = Some(line_ranges);
+            }
+        }
+    }
+    ranges
+}
+
+/// By line of `hunk`, displayed as `pairs` says, whether it is a line of an unpaired unit (see
+/// [`pairs()`]).
+pub fn unpaired_lines(hunk: &Hunk, pairs: &[Pair]) -> Vec<bool> {
+    let mut units = Vec::new();
+    let unit_indexes = unit_indexes(hunk, &mut units);
+    let mut is_paired = vec![false; units.len()];
+    for pair in pairs {
+        if let (Some(before), Some(after)) = (pair.before, pair.after) {
+            for unit_index in [unit_indexes[before], unit_indexes[after]]
+                .into_iter()
+                .flatten()
+            {
+                is_paired[unit_index] = true;
+            }
+        }
+    }
+    unit_indexes
+        .iter()
+        .map(|unit_index| unit_index.is_some_and(|unit_index| !is_paired[unit_index]))
+        .collect()
 }
 
 /// The tokens of `line`: its words, and each grapheme cluster between them.
@@ -651,5 +852,116 @@ mod tests {
                 (None, Some(3))
             ]
         );
+    }
+
+    /// A line of `kind` joining the next one (see [`DiffLine::joins_next`]), whose first
+    /// `continuation_start_len` bytes are ignored when it continues the previous one.
+    fn joined(kind: LineKind, text: &str, continuation_start_len: usize) -> DiffLine {
+        DiffLine {
+            joins_next: true,
+            continuation_start_len,
+            ..line(kind, text)
+        }
+    }
+
+    /// A line of `kind` ending its unit, whose first `continuation_start_len` bytes are ignored
+    /// when it continues the previous one.
+    fn last(kind: LineKind, text: &str, continuation_start_len: usize) -> DiffLine {
+        DiffLine {
+            continuation_start_len,
+            ..line(kind, text)
+        }
+    }
+
+    fn hunk_of(lines: Vec<DiffLine>) -> Hunk {
+        Hunk {
+            before_first_line: 1,
+            after_first_line: 1,
+            lines,
+        }
+    }
+
+    /// The pairs, as `(before, after)` tuples.
+    fn tuples(pairs: &[Pair]) -> Vec<(Option<usize>, Option<usize>)> {
+        pairs.iter().map(|pair| (pair.before, pair.after)).collect()
+    }
+
+    /// The texts of the changed ranges of each line of `hunk`, displayed as `pairs` says.
+    fn changes<'a>(hunk: &'a Hunk, pairs: &[Pair]) -> Vec<Vec<&'a str>> {
+        changed_ranges_by_line(hunk, pairs)
+            .into_iter()
+            .zip(&hunk.lines)
+            .map(|(ranges, line)| texts(&line.text, &ranges.unwrap_or_default()))
+            .collect()
+    }
+
+    #[test]
+    fn rewrapped_statement_has_no_changes() {
+        // The continuation lines are indented differently.
+        let hunk = hunk_of(vec![
+            joined(Removed, "call(first, second,", 0),
+            last(Removed, "    third);", 4),
+            joined(Added, "call(first,", 0),
+            last(Added, "        second, third);", 8),
+        ]);
+        let pairs = pairs(&hunk, MAX_DISTANCE, TAB_WIDTH);
+        assert_eq!(tuples(&pairs), [(Some(0), Some(2)), (Some(1), Some(3))]);
+        assert_eq!(changes(&hunk, &pairs), vec![Vec::<&str>::new(); 4]);
+    }
+
+    #[test]
+    fn rewrapped_comment_ignores_the_comment_markers() {
+        let hunk = hunk_of(vec![
+            joined(Removed, "// one two three", 0),
+            last(Removed, "// four", 2),
+            joined(Added, "// one two", 0),
+            last(Added, "// three four", 2),
+        ]);
+        let pairs = pairs(&hunk, MAX_DISTANCE, TAB_WIDTH);
+        assert_eq!(changes(&hunk, &pairs), vec![Vec::<&str>::new(); 4]);
+    }
+
+    #[test]
+    fn changes_of_a_rewrapped_statement_are_in_their_lines() {
+        let hunk = hunk_of(vec![
+            joined(Removed, "call(first, second,", 0),
+            last(Removed, "    third);", 4),
+            joined(Added, "call(first,", 0),
+            last(Added, "    Second, third,);", 4),
+        ]);
+        let pairs = pairs(&hunk, MAX_DISTANCE, TAB_WIDTH);
+        assert_eq!(
+            changes(&hunk, &pairs),
+            [vec!["second"], vec![], vec![], vec!["Second", ","]]
+        );
+    }
+
+    #[test]
+    fn extra_lines_of_a_paired_unit_are_alone_but_paired() {
+        let hunk = hunk_of(vec![
+            joined(Removed, "one two", 0),
+            joined(Removed, "three four", 0),
+            last(Removed, "five", 0),
+            joined(Added, "one two three", 0),
+            last(Added, "four five", 0),
+        ]);
+        let pairs = pairs(&hunk, MAX_DISTANCE, TAB_WIDTH);
+        assert_eq!(
+            tuples(&pairs),
+            [(Some(0), Some(3)), (Some(1), Some(4)), (Some(2), None)]
+        );
+        assert_eq!(unpaired_lines(&hunk, &pairs), [false; 5]);
+    }
+
+    #[test]
+    fn dissimilar_units_are_unpaired() {
+        let hunk = hunk_of(vec![
+            joined(Removed, "one two", 0),
+            last(Removed, "three", 0),
+            last(Added, "four", 0),
+        ]);
+        let pairs = pairs(&hunk, MAX_DISTANCE, TAB_WIDTH);
+        assert_eq!(unpaired_lines(&hunk, &pairs), [true; 3]);
+        assert_eq!(changed_ranges_by_line(&hunk, &pairs), [None, None, None]);
     }
 }

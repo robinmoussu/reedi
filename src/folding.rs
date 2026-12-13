@@ -402,24 +402,20 @@ pub fn collapse(
 
 #[cfg(test)]
 mod tests {
-    use reediif::model::DiffLine;
+    use reediif::test_support::line;
 
     use super::*;
 
     /// A hunk starting at the line `first_line` of both versions, with `context` unchanged lines
     /// around one removed and one added line.
     fn hunk(first_line: usize, context: usize) -> Hunk {
-        let line = |kind| DiffLine {
-            kind,
-            text: String::new(),
-            missing_newline: false,
-        };
-        let unchanged = || (0..context).map(|_| line(LineKind::Unchanged));
+        let empty = |kind| line(kind, "");
+        let unchanged = || (0..context).map(|_| empty(LineKind::Unchanged));
         Hunk {
             before_first_line: first_line,
             after_first_line: first_line,
             lines: unchanged()
-                .chain([line(LineKind::Removed), line(LineKind::Added)])
+                .chain([empty(LineKind::Removed), empty(LineKind::Added)])
                 .chain(unchanged())
                 .collect(),
         }
@@ -496,11 +492,7 @@ mod tests {
     fn segments_are_the_extra_context_lines_and_the_hunks_in_order() {
         let mut hunks = two_hunks();
         // The second hunk adds a line: the lines after it are one number further after the change.
-        hunks[1].lines.push(DiffLine {
-            kind: LineKind::Added,
-            text: String::new(),
-            missing_newline: false,
-        });
+        hunks[1].lines.push(line(LineKind::Added, ""));
         let displayed = DisplayedHunk { hunk_indexes: 0..2, above: 2, below: 3 };
         assert_eq!(
             segments(&hunks, &displayed),

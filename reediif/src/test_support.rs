@@ -14,6 +14,8 @@ pub fn line(kind: LineKind, text: &str) -> DiffLine {
         kind,
         text: text.to_string(),
         missing_newline: false,
+        joins_next: false,
+        continuation_start_len: 0,
     }
 }
 

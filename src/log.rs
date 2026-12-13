@@ -73,6 +73,8 @@ use crate::model::Side;
 use crate::model::TodoEntry;
 use crate::model::WorkingDirectory;
 use crate::settings::DEFAULT_HUNK_CONTEXT;
+use crate::syntax::LineJoiner;
+use crate::view;
 
 /// The files that may hold the message prepared for the next commit, relative to the git
 /// directory, in the order they are looked for: the message of a merge (also written by a
@@ -213,15 +215,21 @@ fn unreadable(error: impl fmt::Display) -> LogError {
 }
 
 /// The revisions to display: the fake commits with `--fake`, otherwise the commits of the
-/// repository containing `directory` (see the [module documentation](self)).
+/// repository containing `directory` (see the [module documentation](self)), without joined
+/// lines (see [`revisions_stream()`]).
 pub fn displayed_revisions(cli: &Cli, directory: &Path) -> Result<Vec<Revision>, LogError> {
-    revisions_stream(cli, directory)?.into_revisions()
+    revisions_stream(cli, directory, /* line_joiner */ None)?.into_revisions()
 }
 
 /// The revisions of [`displayed_revisions()`] shown at startup: without the hideable groups (see
-/// [`RevisionGroups::hideable()`]).
-pub fn revisions_shown_at_startup(cli: &Cli, directory: &Path) -> Result<Vec<Revision>, LogError> {
-    revisions_stream(cli, directory)?.into_revisions_shown_at_startup()
+/// [`RevisionGroups::hideable()`]), the lines of their displayed files joined by `line_joiner`, if
+/// any.
+pub fn revisions_shown_at_startup(
+    cli: &Cli,
+    directory: &Path,
+    line_joiner: Option<Arc<LineJoiner>>,
+) -> Result<Vec<Revision>, LogError> {
+    revisions_stream(cli, directory, line_joiner)?.into_revisions_shown_at_startup()
 }
 
 /// The revisions of [`displayed_revisions()`], loaded by threads: a revision waited for first (see
@@ -245,8 +253,12 @@ pub struct RevisionStream {
 }
 
 impl RevisionStream {
-    /// The stream of `revisions`, already loaded.
-    fn loaded(revisions: Vec<Revision>) -> Self {
+    /// The stream of `revisions`, already loaded once the lines of their displayed files are
+    /// joined by `line_joiner`, if any.
+    fn loaded(mut revisions: Vec<Revision>, line_joiner: Option<&LineJoiner>) -> Self {
+        for revision in &mut revisions {
+            join_lines(line_joiner, revision);
+        }
         let (sender, receiver) = mpsc::channel();
         for index in 0..revisions.len() {
             sender.send(Ok(index)).expect("the receiver is not dropped");
@@ -558,24 +570,34 @@ fn lock(tasks: &Mutex<LoadTasks>) -> MutexGuard<'_, LoadTasks> {
         .expect("no thread panics while holding the lock")
 }
 
-/// The revisions of [`displayed_revisions()`], loaded in the background.
-pub fn revisions_stream(cli: &Cli, directory: &Path) -> Result<RevisionStream, LogError> {
+/// The revisions of [`displayed_revisions()`], loaded in the background: a revision is loaded
+/// once the lines of its displayed files are joined by `line_joiner`, if any.
+pub fn revisions_stream(
+    cli: &Cli,
+    directory: &Path,
+    line_joiner: Option<Arc<LineJoiner>>,
+) -> Result<RevisionStream, LogError> {
     if cli.fake {
         return Ok(RevisionStream::loaded(
             fake::all().into_iter().map(Revision::Commit).collect(),
+            line_joiner.as_deref(),
         ));
     }
     if cli.fake_small {
-        return Ok(RevisionStream::loaded(vec![
-            Revision::Commit(fake::small()),
-        ]));
+        return Ok(RevisionStream::loaded(
+            vec![Revision::Commit(fake::small())],
+            line_joiner.as_deref(),
+        ));
     }
     if cli.fake_dirty_directory {
         let (index, working_directory) = fake::dirty_directory();
-        return Ok(RevisionStream::loaded(vec![
-            Revision::Index(index),
-            Revision::WorkingDirectory(working_directory),
-        ]));
+        return Ok(RevisionStream::loaded(
+            vec![
+                Revision::Index(index),
+                Revision::WorkingDirectory(working_directory),
+            ],
+            line_joiner.as_deref(),
+        ));
     }
     let repository = gix::discover(directory).map_err(|error| {
         if error.is_not_found() {
@@ -619,7 +641,14 @@ pub fn revisions_stream(cli: &Cli, directory: &Path) -> Result<RevisionStream, L
             .map(|item| todo_entry_to_load(&repository, item)),
     );
     let groups = RevisionGroups::new(commits_count, uncommitted_count, todo_entries_count);
-    stream_of(&repository, revisions_to_load, groups)
+    stream_of(&repository, revisions_to_load, groups, line_joiner)
+}
+
+/// Join the lines of the displayed files of `revision` with `line_joiner`, if any.
+fn join_lines(line_joiner: Option<&LineJoiner>, revision: &mut Revision) {
+    if let Some(line_joiner) = line_joiner {
+        line_joiner.join_lines(view::displayed_files_mut(revision));
+    }
 }
 
 /// A revision, loaded or to load.
@@ -983,7 +1012,8 @@ fn commits_of(repository: &gix::Repository) -> Result<Vec<Commit>, LogError> {
         .map(|id| ToLoad::Commit { id, todo_action: None })
         .collect::<Vec<_>>();
     let groups = RevisionGroups::new(revisions_to_load.len(), 0, 0);
-    stream_of(repository, revisions_to_load, groups)?
+    let line_joiner = None;
+    stream_of(repository, revisions_to_load, groups, line_joiner)?
         .into_revisions()?
         .into_iter()
         .map(|revision| match revision {
@@ -1024,18 +1054,21 @@ fn commit_ids_of(repository: &gix::Repository) -> Result<Vec<ObjectId>, LogError
 }
 
 /// The revisions of `groups`, `revisions_to_load`, of `repository`, the commits being loaded in
-/// the background.
+/// the background. A revision is loaded once the lines of its displayed files are joined by
+/// `line_joiner`, if any.
 fn stream_of(
     repository: &gix::Repository,
     revisions_to_load: Vec<ToLoad>,
     groups: RevisionGroups,
+    line_joiner: Option<Arc<LineJoiner>>,
 ) -> Result<RevisionStream, LogError> {
     let revisions = Arc::new(Revisions::unloaded(groups));
     let (sender, receiver) = mpsc::channel();
     let mut commits = HashMap::new();
     for (index, revision) in revisions_to_load.into_iter().enumerate() {
         match revision {
-            ToLoad::Loaded(revision) => {
+            ToLoad::Loaded(mut revision) => {
+                join_lines(line_joiner.as_deref(), &mut revision);
                 revisions.set(index, revision);
                 sender.send(Ok(index)).expect("the receiver is not dropped");
             }
@@ -1086,6 +1119,7 @@ fn stream_of(
         }),
         revisions: Arc::clone(&revisions),
         repository: repository.clone().into_sync(),
+        line_joiner,
         sender,
     });
     let threads = loader.start_threads();
@@ -1108,6 +1142,8 @@ struct CommitsLoader {
     /// Where the loaded commits are set.
     revisions: Arc<Revisions>,
     repository: gix::ThreadSafeRepository,
+    /// Joins the lines of the displayed files of each commit before it is set as loaded, if any.
+    line_joiner: Option<Arc<LineJoiner>>,
     /// Sends the index of each revision loaded, or the error of a revision that can't be.
     sender: Sender<Result<usize, LogError>>,
 }
@@ -1164,11 +1200,12 @@ impl CommitsLoader {
                 let (id, decorations, todo_action) = &self.commits[&index];
                 let commit = commit(&repository, *id, decorations.clone(), &mut attributes);
                 let loaded = commit.map(|commit| {
-                    let commit = Commit {
+                    let mut revision = Revision::Commit(Commit {
                         todo_action: todo_action.clone(),
                         ..commit
-                    };
-                    self.revisions.set(index, Revision::Commit(commit));
+                    });
+                    join_lines(self.line_joiner.as_deref(), &mut revision);
+                    self.revisions.set(index, revision);
                     index
                 });
                 let is_error = loaded.is_err();
@@ -1719,7 +1756,7 @@ mod tests {
         git.commit_all(b"Second unpushed");
         git.write("a.txt", WORKING_DIRECTORY_CONTENT);
         let cli = Cli::parse_from(["reedi"]);
-        let mut stream = revisions_stream(&cli, git.path()).unwrap();
+        let mut stream = revisions_stream(&cli, git.path(), /* line_joiner */ None).unwrap();
         let revisions = stream.revisions();
         let commits = revisions.groups().commits.clone();
         assert_eq!(commits.len(), 2);
@@ -2292,7 +2329,8 @@ mod tests {
         git.commit_all(b"Unpushed");
         git.write("a.txt", WORKING_DIRECTORY_CONTENT);
         let cli = Cli::parse_from(["reedi"]);
-        let revisions = revisions_shown_at_startup(&cli, git.path()).unwrap();
+        let revisions =
+            revisions_shown_at_startup(&cli, git.path(), /* line_joiner */ None).unwrap();
         assert!(
             matches!(
                 revisions[..],

@@ -768,8 +768,8 @@ version 0.0.15: improved navigation
 
 - [x] a spinner replaces the left space of the mode name while work runs in the background
 - [x] statements (and the bodies of their blocks) are recognized in every language that has them
-- [ ] word-level diff compares a paragraph or a statement split over several lines as a whole
-- [ ] `--fake`: a commit whose message has a paragraph wrapped over several lines, rewrapping,
+- [x] word-level diff compares a paragraph or a statement split over several lines as a whole
+- [x] `--fake`: a commit whose message has a paragraph wrapped over several lines, rewrapping,
   each without and with a real change (`b` -> `B`, an added `,`):
   - a call's argument list and a method chain (Rust), a long condition (Python)
   - a markdown paragraph, a comment paragraph (`//` and `#`), a docstring, a paragraph of a file

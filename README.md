@@ -11,6 +11,9 @@ reedi
 - The general interface is the same as `delta`, but commit messages, author, date and hunks are
   editable.
 - All hunks have syntax and diff-aware coloration (including word-level diff)
+- Inside a paragraph or a statement, changes of line breaks and indentation are ignored: the
+  removed and added lines are compared as a whole, and only the tokens that really change are
+  highlighted
 - When saving all changes are applied, as-if an interactive rebase was done (note: maybe using `jj`
   instead of `git rebase` would lead to a better UX).
 - In review mode the closest editable area is highlighted and the cursor visible (if the cursor is

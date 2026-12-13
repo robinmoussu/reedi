@@ -85,6 +85,14 @@ pub struct DiffLine {
     /// Whether the line is the last one of its version of the file, and the file doesn't end with
     /// a newline.
     pub missing_newline: bool,
+    /// Whether the line and the next line of its version (the version after the commit for an
+    /// unchanged line) are lines of one paragraph or one statement: the modified lines are compared
+    /// as a whole (see [`crate::pairing::pairs()`]).
+    pub joins_next: bool,
+    /// The length of the start of the line ignored when it is compared as the continuation of the
+    /// previous line: its indentation, with the punctuation starting a comment line or a doctest
+    /// prefix starting a line of a string.
+    pub continuation_start_len: usize,
 }
 
 /// The line numbers of a line of a hunk, in the versions of the file it is in.

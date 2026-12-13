@@ -1,0 +1,20 @@
+# Lines rewrapped inside a paragraph or a statement, compared as a whole: each case is rewrapped
+# once without changing its text, and once with a real change (a word changed, a `,` added).
+# Not compared as a whole: a block header joined with its body, two statements joined on one line,
+# two paragraphs joined across their blank line.
+hash = "2b7d5e9c1a4f08b36d2e7c9a5f1b3d8e0c6a4f27"
+parents = ["9e4c1a7f3b0d58e2c6a9f1b4d7e03c8a5b2f6d19"]
+author = "Léa Fontaine"
+email = "lea.fontaine@example.org"
+date = "2026-09-08 17:24:51 +0200"
+subject = "Rewrap the weekly report code, comments and documentation"
+body = """
+Rewrap the lines of the paragraphs and statements of the weekly report to the width of each file,
+and fix a few words on the way: the diff shows only these words, not the lines whose breaks or
+indentation changed.
+
+- src/report.rs: the arguments of entries_between(), totals_by_project() and format!(), two method
+  chains and two comment paragraphs; summary() splits a block and two statements
+- scripts/check.py: two long conditions, two comment paragraphs and a docstring
+- docs/report.md: two paragraphs, then two paragraphs joined into one
+- notes/rates.xyz (no grammar): two paragraphs"""

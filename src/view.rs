@@ -1040,29 +1040,26 @@ fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 /// The emphasized byte ranges of each line of `hunk`, displayed as `pairs` says: the changed words
-/// of the lines displayed side by side (see [`pairing::changed_ranges()`]), and those of the other
-/// modified lines (see [`alone_line_range()`]). A moved line is emphasized from its matches
+/// of the lines of paired units (see [`pairing::changed_ranges_by_line()`]), and those of the
+/// other modified lines (see [`alone_line_range()`]). A moved line is emphasized from its matches
 /// instead (see [`HunkMoves::emphasis()`]).
 fn hunk_emphasis(hunk: &Hunk, pairs: &[Pair]) -> Vec<Vec<Range<usize>>> {
-    let mut emphasis = vec![Vec::new(); hunk.lines.len()];
-    for pair in pairs {
-        match (pair.before, pair.after) {
-            (Some(before), Some(after)) if before != after => {
-                let (removed, added) =
-                    pairing::changed_ranges(&hunk.lines[before].text, &hunk.lines[after].text);
-                emphasis[before] = removed;
-                emphasis[after] = added;
-            }
-            (Some(index), None) | (None, Some(index)) => {
-                let range = alone_line_range(&hunk.lines[index].text);
-                if !range.is_empty() {
-                    emphasis[index] = vec![range];
+    pairing::changed_ranges_by_line(hunk, pairs)
+        .into_iter()
+        .zip(&hunk.lines)
+        .map(|(changed_ranges, line)| match changed_ranges {
+            Some(changed_ranges) => changed_ranges,
+            None if line.kind == LineKind::Unchanged => Vec::new(),
+            None => {
+                let range = alone_line_range(&line.text);
+                if range.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![range]
                 }
             }
-            _ => {}
-        }
-    }
-    emphasis
+        })
+        .collect()
 }
 
 /// The rows displaying `MISSING_NEWLINE` in a half of a split row, `width` columns wide, with the
@@ -1112,6 +1109,17 @@ pub fn displayed_files(revision: &Revision) -> &[FileDiff] {
         Revision::Index(index) => &index.files,
         Revision::WorkingDirectory(working_directory) => &working_directory.files,
         Revision::TodoEntry(_) => &[],
+    }
+}
+
+/// The files whose diff is displayed for `revision` (see [`displayed_files()`]), to modify.
+pub fn displayed_files_mut(revision: &mut Revision) -> &mut [FileDiff] {
+    match revision {
+        Revision::Commit(commit) if !has_displayed_diff(commit) => &mut [],
+        Revision::Commit(commit) => &mut commit.files,
+        Revision::Index(index) => &mut index.files,
+        Revision::WorkingDirectory(working_directory) => &mut working_directory.files,
+        Revision::TodoEntry(_) => &mut [],
     }
 }
 
@@ -3823,7 +3831,6 @@ mod tests {
     use ratatui::style::Color;
     use ratatui::style::Modifier;
     use reediif::diff::unmerged;
-    use reediif::model::DiffLine;
     use reediif::model::Texts;
     use reediif::test_support::line;
     use reediif::test_support::modified;
@@ -4856,14 +4863,8 @@ mod tests {
         // The leading spaces of the removed line show that the marker replaces the space of the
         // layout, not one of the text.
         let mut hunk = hunk("  aaaa", "bbbb");
-        hunk.lines.insert(
-            /* index */ 0,
-            DiffLine {
-                kind: LineKind::Unchanged,
-                text: "z".to_string(),
-                missing_newline: false,
-            },
-        );
+        hunk.lines
+            .insert(/* index */ 0, line(LineKind::Unchanged, "z"));
         let rows = new_rows(
             /* width */ 30,
             &Theme::monochrome(),
@@ -4907,14 +4908,8 @@ mod tests {
     #[test]
     fn line_numbers_are_colored_like_delta() {
         let mut hunk = hunk("aaaa bbbb", "aaaa");
-        hunk.lines.insert(
-            /* index */ 0,
-            DiffLine {
-                kind: LineKind::Unchanged,
-                text: "z".to_string(),
-                missing_newline: false,
-            },
-        );
+        hunk.lines
+            .insert(/* index */ 0, line(LineKind::Unchanged, "z"));
         let halves = |row: &Row| match &row.content {
             Content::Split { left, right } => (left.clone(), right.clone()),
             _ => panic!("hunk rows are split"),
@@ -5039,17 +5034,61 @@ mod tests {
         }
     }
 
+    /// The emphasized texts of the lines of the hunks of the file at `path` in `commit`, in order.
+    fn file_emphasized_texts<'a>(commit: &'a Commit, path: &str) -> Vec<&'a str> {
+        file_at(commit, path)
+            .hunks
+            .iter()
+            .flat_map(|hunk| {
+                let pairs = pairing::pairs(hunk, MAX_PAIRING_DISTANCE, TAB_WIDTH);
+                hunk_emphasis(hunk, &pairs)
+                    .into_iter()
+                    .zip(&hunk.lines)
+                    .flat_map(|(ranges, line)| ranges.into_iter().map(|range| &line.text[range]))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rewrapped_paragraphs_and_statements_emphasize_only_their_real_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut commit = fake::line_joining();
+        crate::syntax::tests::rust_line_joiner(directory.path()).join_lines(&mut commit.files);
+        assert_eq!(
+            file_emphasized_texts(&commit, "src/report.rs"),
+            [
+                // write(): the changes of its comment, of the arguments of totals_by_project() and
+                // of its method chain, in the removed lines, then in the added ones.
+                "billable",
+                "QuarterHour",
+                "amount",
+                "invoiced",
+                ", or without hours,",
+                "HalfHour",
+                ",",
+                "invoiced",
+                // summary(): its block and its statements, joined differently, are not compared as
+                // a whole.
+                " return String::new(); }",
+                " let amount = total_amount(entries);",
+                "return String::new();",
+                "}",
+                "let amount = total_amount(entries);",
+            ]
+        );
+        // Without grammar.
+        assert_eq!(
+            file_emphasized_texts(&commit, "notes/rates.xyz"),
+            ["team", "company", ", in its first week"]
+        );
+    }
+
     #[test]
     fn unchanged_lines_and_fillers_have_no_background() {
         let mut hunk = hunk("aaaa", "bbbb");
-        hunk.lines.insert(
-            /* index */ 0,
-            DiffLine {
-                kind: LineKind::Unchanged,
-                text: "z".to_string(),
-                missing_newline: false,
-            },
-        );
+        hunk.lines
+            .insert(/* index */ 0, line(LineKind::Unchanged, "z"));
         for theme in &themes() {
             let rows = new_rows(/* width */ 40, theme, &DateDisplay::for_snapshots())
                 .hunk_rows(&hunk, FinalCr::Hidden)
@@ -5122,11 +5161,7 @@ mod tests {
     fn missing_newline_is_displayed_below_the_lines_added_after_it() {
         let mut hunk = hunk("aaaa", "aaaa");
         hunk.lines[0].missing_newline = true;
-        hunk.lines.push(DiffLine {
-            kind: LineKind::Added,
-            text: "bbbb".to_string(),
-            missing_newline: false,
-        });
+        hunk.lines.push(line(LineKind::Added, "bbbb"));
         let rows = new_rows(
             /* width */ 80,
             &Theme::monochrome(),

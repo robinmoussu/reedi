@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -20,6 +21,8 @@ use reedi::date::DateDisplay;
 use reedi::log;
 use reedi::model::Revision;
 use reedi::model::Revisions;
+use reedi::syntax;
+use reedi::syntax::LineJoiner;
 use reedi::test_git::Directory;
 use reedi::test_git::Git;
 use reedi::test_support::NOT_CANCELLED;
@@ -166,10 +169,12 @@ fn instructions_of<T>(measured: impl FnOnce() -> T) -> (T, Option<u64>) {
     (measured(), None)
 }
 
-/// The revisions shown at startup: those loaded before the first frame.
+/// The revisions shown at startup: those loaded before the first frame, with the lines joined as
+/// reedi does.
 fn load_revisions() -> Vec<Revision> {
     let cli = Cli::parse_from(["reedi"]);
-    log::revisions_shown_at_startup(&cli, REPOSITORY_PATH.get().unwrap()).unwrap()
+    let line_joiner = syntax::runtime().map(|runtime| Arc::new(LineJoiner::new(runtime)));
+    log::revisions_shown_at_startup(&cli, REPOSITORY_PATH.get().unwrap(), line_joiner).unwrap()
 }
 
 /// Width of the left half of the split rows on a screen `width` columns wide, as at startup.
